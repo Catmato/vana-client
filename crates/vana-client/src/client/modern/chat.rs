@@ -7,8 +7,9 @@ use super::super::combat::is_battle;
 use super::super::{World, cfgapply, event, fep};
 use super::{Modern, Panels, Show, chatsel, paint};
 use crate::dat::font::{CODE_BASE, code_table};
+use egui::epaint::RectShape;
 use egui::text::{LayoutJob, TextFormat};
-use egui::{Color32, FontId, Id, Order, Rect, Sense, Ui, Vec2, pos2, vec2};
+use egui::{Color32, CornerRadius, FontId, Id, Order, Rect, Sense, Shape, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 
 /// The tabs: retail's full log's (FUN_10138700 / FUN_101299f0; MODLOG "The full log's tabs"): every line, then each
 /// channel's chat modes, our echo with the others' (Shout with Yell, Party with the trusts').
@@ -394,6 +395,8 @@ pub struct ChatView<'a> {
     pub lines: Vec<(String, &'a str, [u8; 4], u16, bool, usize)>,
     pub input: Option<InputView>,
     pub waiting: bool,
+    /// The lines of the message's open page while it waits (their indices in the log): what the key is for.
+    pub held: Vec<usize>,
     /// The lines each tab has had since it was last shown (rChat's unread markers).
     pub unread: [u32; 11],
 }
@@ -493,7 +496,10 @@ fn view_of(w: &World, ks: impl IntoIterator<Item = usize>) -> ChatView<'_> {
             let mode = w.chat.mode(k)?;
             Some((stamp_of(stamps, time, chat), line.as_str(), *c, mode, incoming(mode) && mentions(line, &w.name), k))
         })
-        .collect();
+        .collect::<Vec<(String, &str, [u8; 4], u16, bool, usize)>>();
+    let waiting = event::prompt(w);
+    // The open page's rows carry the log's mark 1 (what the classic log's rem4line frames).
+    let held = if waiting { lines.iter().map(|l| l.5).filter(|&k| w.chat.mark(k) == 1).collect() } else { Vec::new() };
     let input = w.typing.then(|| InputView {
         channel: channel(super::super::chatctrl::line_mode(&w.chat_input, w.chat_mode)),
         pieces: fep::pieces(w, &w.chat_input),
@@ -503,7 +509,7 @@ fn view_of(w: &World, ks: impl IntoIterator<Item = usize>) -> ChatView<'_> {
         preedit: w.ime_preedit.clone(),
         cmds: super::super::cmdhint::hint(w),
     });
-    ChatView { lines, input, waiting: event::prompt(w), unread: [0; 11] }
+    ChatView { lines, input, waiting, held, unread: [0; 11] }
 }
 
 /// The chat line in the pack's focused input at `r`: the channel, the text (phrases in their blue) at `size` and the
@@ -687,6 +693,13 @@ pub(super) fn candidates(ui: &mut Ui, m: &Modern, cands: &[String], sel: usize, 
                     }
                 });
         });
+}
+
+/// Whether the waiting page is pinned: of the lines shown (`shown`, newest first) it is there, and a line newer than
+/// it has come in under it. While it is the newest itself nothing is pinned.
+fn pinned(shown: impl IntoIterator<Item = usize>, held: &[usize]) -> bool {
+    let mut shown = shown.into_iter();
+    shown.next().is_some_and(|k| !held.contains(&k)) && shown.any(|k| held.contains(&k))
 }
 
 /// What the rule gives the window this frame (logwin::LogAnim): its height in rows over its chrome (eased; below 0 the
@@ -1089,9 +1102,32 @@ fn full(p: &mut Panels, w: &mut World) {
     chatsel::apply(m, w);
 }
 
+/// How far the pinned page's frame reaches around its lines (sideways and below), how far above them (more: the
+/// fallback faces' glyphs, kanji, stand higher in the row), and the gap between it and the lines above.
+const PIN_PAD: Vec2 = vec2(6.0, 3.0);
+const PIN_TOP: f32 = 6.0;
+const PIN_GAP: f32 = 3.0;
+
+/// The frame of the pinned page at `r`: a shadow under it, an opaque body, a bronze outline and a light top edge, so
+/// it reads as standing over the log.
+fn pin_frame(m: &Modern, r: Rect) -> Shape {
+    let round = CornerRadius::same(4);
+    let shadow = egui::epaint::Shadow { offset: [0, 2], blur: 12, spread: 1, color: Color32::from_black_alpha(210) };
+    Shape::Vec(vec![
+        Shape::Rect(shadow.as_shape(r, round)),
+        Shape::Rect(RectShape::filled(r, round, m.theme.color("surface"))),
+        Shape::Rect(RectShape::stroke(r, round, Stroke::new(1.0, m.theme.color("bronze")), StrokeKind::Inside)),
+        Shape::line_segment(
+            [pos2(r.min.x + 4.0, r.min.y + 1.5), pos2(r.max.x - 4.0, r.min.y + 1.5)],
+            Stroke::new(1.0, Color32::from_white_alpha(26)),
+        ),
+    ])
+}
+
 /// The chat window for the rule's frame `s`: the tabs, the rows from the displayed one up, the chat line in the bottom
 /// row with an empty row above it as retail leaves (`lift`), the Enter key cap after the newest line while a message
-/// waits (retail's arrow).
+/// waits (retail's arrow). Once other lines come in under the waiting page it stays at the bottom in a raised frame
+/// (retail's rem4line) with the key cap, and the newer lines run above it.
 pub fn draw(p: &mut Panels, v: &ChatView, s: Shown, lift: bool) {
     let m = p.m;
     let tab = m.chat_tab.get();
@@ -1154,13 +1190,38 @@ pub fn draw(p: &mut Panels, v: &ChatView, s: Shown, lift: bool) {
                 pos2(area.min.x - 10.0, top),
                 pos2(area.max.x + 8.0, input_r.map_or(floor + if s.slide == 0 { 4.0 } else { 0.0 }, |r| r.min.y)),
             );
-            let painter = ui.painter().with_clip_rect(clip.intersect(ui.clip_rect()));
-            let mut y = base + s.pending as f32 * row;
-            let mut newest = None;
             let sel = *m.log_sel.borrow();
             let mut drawn: chatsel::Drawn = Vec::new();
+            // The waiting page with newer lines under it: its lines stand where they stood as the newest (not
+            // sliding), in a frame that reaches a little around them.
+            let held: &[usize] = if v.waiting { &v.held } else { &[] };
+            let shown = || v.lines.iter().rev().filter(|l| shows(tab, l.3, battle_in_all));
+            let mut pin = Vec::new();
+            let mut callout = None;
+            if pinned(shown().map(|l| l.5), held) {
+                let bottom = floor - if lift { 2.0 * row } else { 0.0 };
+                let mut y = bottom;
+                for (st, line, c, _, _, k) in shown().filter(|l| held.contains(&l.5)) {
+                    let galley = ui.painter().layout_job(line_job((st, m.theme.color("muted")), line, *c, &font, wrap));
+                    y -= galley.size().y;
+                    drawn.push((*k, pos2(area.min.x, y), galley.clone()));
+                    pin.push((*k, pos2(area.min.x, y), galley, *line));
+                }
+                callout = Some(Rect::from_min_max(
+                    pos2(area.min.x - PIN_PAD.x, y - PIN_TOP),
+                    pos2(area.max.x + PIN_PAD.x, bottom + PIN_PAD.y),
+                ));
+            }
+            // The other lines end above the frame, a gap over it.
+            let (clip, pin_h) = match callout {
+                Some(r) => (Rect::from_min_max(clip.min, pos2(clip.max.x, r.min.y)), r.height() - PIN_PAD.y + PIN_GAP),
+                None => (clip, 0.0),
+            };
+            let painter = ui.painter().with_clip_rect(clip.intersect(ui.clip_rect()));
+            let mut y = base + s.pending as f32 * row - pin_h;
+            let mut newest = None;
             for (st, line, c, mode, named, k) in v.lines.iter().rev() {
-                if !shows(tab, *mode, battle_in_all) {
+                if !shows(tab, *mode, battle_in_all) || (callout.is_some() && held.contains(k)) {
                     continue;
                 }
                 if y <= clip.min.y {
@@ -1193,6 +1254,24 @@ pub fn draw(p: &mut Panels, v: &ChatView, s: Shown, lift: bool) {
             if newest.is_none() && tab != 0 {
                 empty_tab(&painter, m, tab, pos2(area.min.x, base - row), size);
             }
+            // The key cap is drawn past the lines' clip when it is the frame's.
+            let mut painter = painter;
+            if let Some(r) = callout {
+                let bottom = input_r.map_or(floor + 4.0, |r| r.min.y);
+                let all = Rect::from_min_max(pos2(clip.min.x, area.min.y), pos2(clip.max.x, bottom));
+                painter = ui.painter().with_clip_rect(all.intersect(ui.clip_rect()));
+                painter.add(pin_frame(m, r));
+                for (k, at, galley, line) in &pin {
+                    if let Some(span) = sel.and_then(|s| s.span(*k, galley.text().chars().count())) {
+                        chatsel::wash(&painter, m, galley, *at, span);
+                    }
+                    painter.galley(*at, galley.clone(), m.theme.color("text"));
+                    icons(&painter, m, line, galley, *at);
+                }
+                newest = pin.first().and_then(|(_, at, g, _)| {
+                    g.rows.last().map(|r| pos2(at.x + r.rect().max.x, at.y + r.rect().center().y))
+                });
+            }
             if v.waiting
                 && let (Some(at), Some(k)) = (newest, m.art.sprite("controls/key_enter"))
             {
@@ -1223,7 +1302,7 @@ pub fn draw(p: &mut Panels, v: &ChatView, s: Shown, lift: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::{fitting, mentions, tab_shown};
+    use super::{fitting, mentions, pinned, tab_shown};
 
     /// Tabs past the settings button are left out, but the open one stays (the ones before it give way).
     #[test]
@@ -1236,6 +1315,22 @@ mod tests {
         // All stays whatever is hidden.
         let hidden = vec!["All".to_string(), "Say".to_string()];
         assert!(tab_shown(&hidden, 0) && !tab_shown(&hidden, 1) && tab_shown(&hidden, 2));
+    }
+
+    /// The waiting page is pinned only once a shown line is newer than it (the lines newest first).
+    #[test]
+    fn page_pinned_under_newer_lines() {
+        // Nothing waits.
+        assert!(!pinned([9, 8, 7], &[]));
+        // The page is the newest: as it always was.
+        assert!(!pinned([8, 7, 6], &[7, 8]));
+        // A line came in under it.
+        assert!(pinned([9, 8, 7, 6], &[7, 8]));
+        // The newer line is one the tab doesn't show (left out of `shown`).
+        assert!(!pinned([8, 7, 6], &[7, 8]));
+        // The page is no longer among the lines kept.
+        assert!(!pinned([9, 8], &[2, 3]));
+        assert!(!pinned([], &[2, 3]));
     }
 
     #[test]
