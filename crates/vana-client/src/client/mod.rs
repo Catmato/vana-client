@@ -175,6 +175,7 @@ mod tilt;
 mod timers;
 mod trade;
 mod treasure;
+mod trusts;
 mod unity;
 mod viewhouse;
 mod voicechat;

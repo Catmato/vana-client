@@ -122,8 +122,8 @@
 ---@field mpp integer
 ---@field zone integer
 ---@field in_zone boolean
----@field main_job integer
----@field main_level integer
+---@field main_job integer for a trust the server sends 0 for, the client's list
+---@field main_level integer 0 for a trust's jobs from that list
 ---@field sub_job integer
 ---@field sub_level integer
 ---@field leader boolean

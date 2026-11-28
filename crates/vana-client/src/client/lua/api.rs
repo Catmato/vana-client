@@ -2120,10 +2120,11 @@ fn party(lua: &Lua) -> mlua::Result<Table> {
         t.set("mpp", m.mpp)?;
         t.set("zone", m.zone)?;
         t.set("in_zone", m.away == 0)?;
-        t.set("main_job", m.jobs[0])?;
-        t.set("main_level", m.jobs[1])?;
-        t.set("sub_job", m.jobs[2])?;
-        t.set("sub_level", m.jobs[3])?;
+        let jobs = super::super::trusts::shown(w, m);
+        t.set("main_job", jobs[0])?;
+        t.set("main_level", jobs[1])?;
+        t.set("sub_job", jobs[2])?;
+        t.set("sub_level", jobs[3])?;
         t.set("leader", s.leaders.get(slot / 6).is_some_and(|l| *l == m.id))?;
         t.set("alliance_leader", s.alliance_leader == m.id)?;
         let buffs: Vec<u16> = w
