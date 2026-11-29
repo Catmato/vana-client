@@ -498,7 +498,8 @@ fn view_of(w: &World, ks: impl IntoIterator<Item = usize>) -> ChatView<'_> {
         })
         .collect::<Vec<(String, &str, [u8; 4], u16, bool, usize)>>();
     let waiting = event::prompt(w);
-    // The open page's rows carry the log's mark 1 (what the classic log's rem4line frames).
+    // The open page's rows are the lines carrying the log's mark 1 (ChatLog `marks`; retail's record +0x12, which it
+    // sets to 1 on lines printed in the event message modes 0x98 / 0xbe).
     let held = if waiting { lines.iter().map(|l| l.5).filter(|&k| w.chat.mark(k) == 1).collect() } else { Vec::new() };
     let input = w.typing.then(|| InputView {
         channel: channel(super::super::chatctrl::line_mode(&w.chat_input, w.chat_mode)),
@@ -1137,7 +1138,10 @@ fn pin_frame(m: &Modern, r: Rect) -> Shape {
 /// The chat window for the rule's frame `s`: the tabs, the rows from the displayed one up, the chat line in the bottom
 /// row with an empty row above it as retail leaves (`lift`), the Enter key cap after the newest line while a message
 /// waits (retail's arrow). Once other lines come in under the waiting page it stays at the bottom in a raised frame
-/// (retail's rem4line) with the key cap, and the newer lines run above it.
+/// with the key cap, and the newer lines run above it. The frame is the modern chat's own, not retail's rem4line:
+/// that shows the page (4 rows of it at most) only once a log at its max lines has drawn down to a row that is
+/// still the page's, at the log's top (MODLOG "rem4line / rem4li2 and spoolmsg / splmsg2"). Ours is at the bottom
+/// from the first newer line, and only while the page waits for a key.
 pub fn draw(p: &mut Panels, v: &ChatView, s: Shown, lift: bool) {
     let m = p.m;
     let tab = m.chat_tab.get();
