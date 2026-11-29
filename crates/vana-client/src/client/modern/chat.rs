@@ -1102,11 +1102,21 @@ fn full(p: &mut Panels, w: &mut World) {
     chatsel::apply(m, w);
 }
 
-/// How far the pinned page's frame reaches around its lines (sideways and below), how far above them (more: the
-/// fallback faces' glyphs, kanji, stand higher in the row), and the gap between it and the lines above.
-const PIN_PAD: Vec2 = vec2(6.0, 3.0);
-const PIN_TOP: f32 = 6.0;
+/// How far the pinned page's frame reaches around its text (to the right; above and below what is drawn of it, see
+/// `ink`), how far to the left (more: a line naming us has its mention bar there), how far the mention wash reaches
+/// above and below the text, and the gap between the frame and the lines above.
+const PIN_PAD: Vec2 = vec2(6.0, 5.0);
+const PIN_LEFT: f32 = 11.0;
+const PIN_WASH: f32 = 2.0;
 const PIN_GAP: f32 = 3.0;
+
+/// From where to where down a laid out line its text is drawn (from the line's top): the face's own letters' reach
+/// (`band`: a capital's top to a descender's bottom, whatever the line's letters), further where its glyphs go
+/// further (the fallback faces' kanji stand higher in the row).
+fn ink(galley: &egui::Galley, band: (f32, f32)) -> (f32, f32) {
+    let (first, last) = (galley.rows.first().map_or(0.0, |r| r.pos.y), galley.rows.last().map_or(0.0, |r| r.pos.y));
+    ((first + band.0).min(galley.mesh_bounds.min.y), (last + band.1).max(galley.mesh_bounds.max.y))
+}
 
 /// The frame of the pinned page at `r`: a shadow under it, an opaque body, a bronze outline and a light top edge, so
 /// it reads as standing over the log.
@@ -1198,23 +1208,31 @@ pub fn draw(p: &mut Panels, v: &ChatView, s: Shown, lift: bool) {
             let shown = || v.lines.iter().rev().filter(|l| shows(tab, l.3, battle_in_all));
             let mut pin = Vec::new();
             let mut callout = None;
+            let bottom = floor - if lift { 2.0 * row } else { 0.0 };
             if pinned(shown().map(|l| l.5), held) {
-                let bottom = floor - if lift { 2.0 * row } else { 0.0 };
-                let mut y = bottom;
-                for (st, line, c, _, _, k) in shown().filter(|l| held.contains(&l.5)) {
+                let band = ui.painter().layout_no_wrap("Hg".into(), font.clone(), Color32::WHITE).mesh_bounds;
+                let (mut y, mut reach) = (bottom, (f32::INFINITY, f32::NEG_INFINITY));
+                let snap = |v: f32| (v * ppp).round() / ppp;
+                for (st, line, c, _, named, k) in shown().filter(|l| held.contains(&l.5)) {
                     let galley = ui.painter().layout_job(line_job((st, m.theme.color("muted")), line, *c, &font, wrap));
                     y -= galley.size().y;
+                    let ink = ink(&galley, (band.min.y, band.max.y));
+                    let ink = (snap(y + ink.0), snap(y + ink.1));
+                    reach = (reach.0.min(ink.0), reach.1.max(ink.1));
                     drawn.push((*k, pos2(area.min.x, y), galley.clone()));
-                    pin.push((*k, pos2(area.min.x, y), galley, *line));
+                    let wash = (ink.0 - snap(PIN_WASH), ink.1 + snap(PIN_WASH));
+                    pin.push((*k, pos2(area.min.x, y), galley, *line, named.then_some(wash)));
                 }
+                // The same space over the text as under it, in whole pixels (fractions rounded one way above and
+                // the other below).
                 callout = Some(Rect::from_min_max(
-                    pos2(area.min.x - PIN_PAD.x, y - PIN_TOP),
-                    pos2(area.max.x + PIN_PAD.x, bottom + PIN_PAD.y),
+                    pos2(area.min.x - PIN_LEFT, reach.0 - snap(PIN_PAD.y)),
+                    pos2(area.max.x + PIN_PAD.x, reach.1 + snap(PIN_PAD.y)),
                 ));
             }
             // The other lines end above the frame, a gap over it.
             let (clip, pin_h) = match callout {
-                Some(r) => (Rect::from_min_max(clip.min, pos2(clip.max.x, r.min.y)), r.height() - PIN_PAD.y + PIN_GAP),
+                Some(r) => (Rect::from_min_max(clip.min, pos2(clip.max.x, r.min.y)), bottom - r.min.y + PIN_GAP),
                 None => (clip, 0.0),
             };
             let painter = ui.painter().with_clip_rect(clip.intersect(ui.clip_rect()));
@@ -1257,18 +1275,25 @@ pub fn draw(p: &mut Panels, v: &ChatView, s: Shown, lift: bool) {
             // The key cap is drawn past the lines' clip when it is the frame's.
             let mut painter = painter;
             if let Some(r) = callout {
-                let bottom = input_r.map_or(floor + 4.0, |r| r.min.y);
-                let all = Rect::from_min_max(pos2(clip.min.x, area.min.y), pos2(clip.max.x, bottom));
+                let bottom = input_r.map_or((floor + 4.0).max(r.max.y + 2.0), |r| r.min.y);
+                // As far past the frame's left edge as the lines' clip is past its right one.
+                let left = r.min.x - (clip.max.x - r.max.x);
+                let all = Rect::from_min_max(pos2(left, area.min.y), pos2(clip.max.x, bottom));
                 painter = ui.painter().with_clip_rect(all.intersect(ui.clip_rect()));
                 painter.add(pin_frame(m, r));
-                for (k, at, galley, line) in &pin {
+                for (k, at, galley, line, named) in &pin {
+                    if let Some((top, bottom)) = *named {
+                        // Over the text as the frame is, not over the row.
+                        let (min, max) = (pos2(at.x, top), pos2(at.x + galley.size().x, bottom));
+                        mention_mark(&painter, m, Rect::from_min_max(min, max));
+                    }
                     if let Some(span) = sel.and_then(|s| s.span(*k, galley.text().chars().count())) {
                         chatsel::wash(&painter, m, galley, *at, span);
                     }
                     painter.galley(*at, galley.clone(), m.theme.color("text"));
                     icons(&painter, m, line, galley, *at);
                 }
-                newest = pin.first().and_then(|(_, at, g, _)| {
+                newest = pin.first().and_then(|(_, at, g, _, _)| {
                     g.rows.last().map(|r| pos2(at.x + r.rect().max.x, at.y + r.rect().center().y))
                 });
             }
