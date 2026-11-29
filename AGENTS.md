@@ -7,7 +7,7 @@ vana-client is retail-parity first. Read the topic you are working on:
 - [MODLOG fragments](docs/agents/modlog.md): where RE findings go and what a fragment holds.
 - [Branches, commits and PRs](docs/agents/pull-requests.md): topic branches, attribution, dependencies.
 - [Checks and tests](docs/agents/checks.md): what must pass before a push; never fake a test.
-- [Code style](docs/agents/code-style.md): comments and spelling.
+- [Code style](docs/agents/code-style.md): comments, spelling, short top-level docs.
 - [Reviewing PRs](docs/agents/reviews.md): how to write review findings.
 
 Enforced for Claude Code by `.claude/settings.json` (which also loads this file at session start):
