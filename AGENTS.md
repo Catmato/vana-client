@@ -2,7 +2,7 @@
 
 vana-client is retail-parity first. Read the topic you are working on:
 
-- [Retail parity](docs/agents/retail-parity.md): match retail, cite address and build, flag deviations.
+- [Retail parity](docs/agents/retail-parity.md): match retail, cite address and build, retail captures over LSB.
 - [Core or mod](docs/agents/core-or-mod.md): what goes in core, what ships as a mod, what needs clearing first.
 - [MODLOG fragments](docs/agents/modlog.md): where RE findings go and what a fragment holds.
 - [Branches, commits and PRs](docs/agents/pull-requests.md): topic branches, attribution, dependencies.
