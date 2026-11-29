@@ -30,6 +30,9 @@ Where PipeWire's headers are too old for cpal's PipeWire bindings (Ubuntu 22.04 
 On macOS the Xcode command line tools are enough (`xcode-select --install`). For a native Windows build with MSVC and
 VS Code, see [docs/building-windows.md](building-windows.md).
 
+Neural Rendering's engine (`upscale-engine.so`, Linux only) is built on its own with `engine/build.sh`; see
+[engine/README.md](../engine/README.md).
+
 The binary is `target/release/vana-client` (`vana-client.exe` on Windows). Release builds are incremental, without link-time optimisation; for a binary to hand out, `cargo build --profile dist` (fat LTO, one codegen unit) writes `target/dist/vana-client`.
 
 Published releases are built with `release/build-linux.sh` (in the Steam Runtime 3 "sniper" SDK container, so one binary runs on every current distro); `release/fetch-ci-builds.sh` runs the Release builds workflow on GitHub for Linux on ARM (the SDK's arm64 image), macOS (Apple Silicon and Intel) and Windows (MSVC, the C runtime linked in) and downloads those. Then `release/publish.sh VERSION` tags them, signs each with the release key (Ed25519, kept outside the repo; its public half is `release/signing-key.pub`, built into the client) and creates the GitHub release that the in-app Update offers. The client installs a release only when its signature checks.

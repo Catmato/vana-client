@@ -33,7 +33,7 @@ XInput page. Pick a function and press the button for it (on a Movement, Camera 
 that device the whole stick); Button Combination Settings are the buttons used while Button Combination is held. It also
 has the tool's Enable Gamepad and background options, the stick dead zone, the XInput setup and Copy Assignment. What it
 saves goes to config.json (`gamepad_padsin`, `gamepad_padexsin`) and wins over the registry; Use Retail Settings clears
-them again. Force feedback and the device choice (`padguid000`) are not used yet.
+them again. Its controller list picks the controller that plays (`padguid000`, saved as `gamepad_padguid`).
 
 Many desktops do not count pad input as activity, so while the pad is in use the client keeps the screen awake
 (Linux: the screen saver inhibit, or the desktop portal's; Windows: the display timer; macOS: IOKit power assertions).
@@ -47,3 +47,6 @@ Five minutes after the pad's last input it lets go, and the desktop's timeout ap
 | `gamepad_rumble` | `true` | The pad rumbles with effects' quakes and the chat `<call>` |
 | `gamepad_padsin` | empty (retail's registry value, else FFXiPadConfig's XInput default) | Button settings in `padsin000` format: 32 numbers, one per function, each an XInput button number (0 B, 1 X, 2 Y, 3 A, 4 / 5 / 6 / 7 d-pad right / left / up / down, 8 LB, 9 LT, 10 L3, 11 RB, 12 RT, 13 R3, 14 Start, 15 Back), an axis 32 + n (1 left X, 2 left Y, 4 right X, 5 right Y; negative inverts) or -1. The positions are listed in MODLOG.md, "Gamepad" |
 | `gamepad_padexsin` | empty | `padexsin000`, the buttons used while the Button Combination button is held |
+| `gamepad_padguid` | empty (retail's `padguid000`, else the first controller) | The controller that plays, by its DirectInput instance GUID |
+| `gamepad_xinput` | unset (retail's `padmode000`, else on) | Read an XInput controller through XInput |
+| `gamepad_sliders`, `gamepad_hat` | unset (as `gamepad_xinput`) | A DirectInput controller's sliders and hat switch take axis codes 7 / 8 and 9 / 10 |

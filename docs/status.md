@@ -5,8 +5,8 @@ Playable on a local LSB server. Working today:
 - Login, the lobby, character creation (with the original creator scenes), character select and the new-character
   openings
 - Zones with GPU skinning, compressed textures with mipmaps, lighting, sky, fog and weather, plus settings beyond
-  retail: lamps that give off light, character shadows, ambient occlusion, colour grading and
-  anti-aliasing
+  retail: lamps that give off light, character shadows, ambient occlusion, colour grading, anti-aliasing,
+  material maps, upscaling (AMD FSR 3.1) and Neural Rendering
 - Players, NPCs and monsters with their motions, collision (characters, doors, lifts) and name plates with their
   icons (GM, bazaar, New Adventurer, mentor, linkshell and the rest)
 - NPC dialogue, event scripts and cutscenes
