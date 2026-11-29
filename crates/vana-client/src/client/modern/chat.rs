@@ -1219,16 +1219,24 @@ pub fn draw(p: &mut Panels, v: &ChatView, s: Shown, lift: bool) {
                     let ink = ink(&galley, (band.min.y, band.max.y));
                     let ink = (snap(y + ink.0), snap(y + ink.1));
                     reach = (reach.0.min(ink.0), reach.1.max(ink.1));
-                    drawn.push((*k, pos2(area.min.x, y), galley.clone()));
                     let wash = (ink.0 - snap(PIN_WASH), ink.1 + snap(PIN_WASH));
                     pin.push((*k, pos2(area.min.x, y), galley, *line, named.then_some(wash)));
                 }
                 // The same space over the text as under it, in whole pixels (fractions rounded one way above and
                 // the other below).
-                callout = Some(Rect::from_min_max(
+                let r = Rect::from_min_max(
                     pos2(area.min.x - PIN_LEFT, reach.0 - snap(PIN_PAD.y)),
                     pos2(area.max.x + PIN_PAD.x, reach.1 + snap(PIN_PAD.y)),
-                ));
+                );
+                // In a window of only the page's rows the frame would reach into the tabs: the page stands that much
+                // lower, its frame under them.
+                let down = snap((area.min.y - GAP + 1.0 - r.min.y).max(0.0));
+                for (k, at, galley, _, wash) in &mut pin {
+                    at.y += down;
+                    *wash = wash.map(|(top, bottom)| (top + down, bottom + down));
+                    drawn.push((*k, *at, galley.clone()));
+                }
+                callout = Some(r.translate(vec2(0.0, down)));
             }
             // The other lines end above the frame, a gap over it.
             let (clip, pin_h) = match callout {
@@ -1278,7 +1286,8 @@ pub fn draw(p: &mut Panels, v: &ChatView, s: Shown, lift: bool) {
                 let bottom = input_r.map_or((floor + 4.0).max(r.max.y + 2.0), |r| r.min.y);
                 // As far past the frame's left edge as the lines' clip is past its right one.
                 let left = r.min.x - (clip.max.x - r.max.x);
-                let all = Rect::from_min_max(pos2(left, area.min.y), pos2(clip.max.x, bottom));
+                // The frame's top is in the gap under the tabs when the window is the page's rows.
+                let all = Rect::from_min_max(pos2(left, area.min.y.min(r.min.y)), pos2(clip.max.x, bottom));
                 painter = ui.painter().with_clip_rect(all.intersect(ui.clip_rect()));
                 painter.add(pin_frame(m, r));
                 for (k, at, galley, line, named) in &pin {
