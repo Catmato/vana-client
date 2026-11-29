@@ -133,23 +133,30 @@ pub fn subtarget(w: &World) -> Option<(u32, u16)> {
 }
 
 /// Ours (mods): `subtarget` for one of the sub-target tags. "st" is whichever cursor is up; the others only the
-/// cursor their own tag opens (`subtarget_tag_up`).
+/// cursor a text command's own tag opened (`subtarget_tag_up`).
 pub fn subtarget_tagged(w: &World, tag: &str) -> Option<(u32, u16)> {
     let prompt = w.prompt.as_ref().map(|s| (s.inc, s.exc));
     let cursor = w.party_cursor.as_ref().map(|c| c.count);
-    subtarget_tag_up(tag, prompt, cursor).then(|| subtarget(w)).flatten()
+    // The cursor `subtarget` answers from: the party list's when it is up, else the 3D prompt's.
+    let then = w.party_cursor.as_ref().map(|c| &c.then).or(w.prompt.as_ref().map(|s| &s.then));
+    let line = matches!(then, Some(SubThen::Line { .. }));
+    subtarget_tag_up(tag, line, prompt, cursor).then(|| subtarget(w)).flatten()
 }
 
-/// Whether the cursor that is up is the tag's (textcmd's `sub_tag` and `open_prompt`): `<stpt>` / `<stal>` open the
-/// party-list cursor over 6 / 18 slots, `<stpc>` / `<stnpc>` the 3D prompt for target flags 0x1d / 0xa0. A prompt
-/// does not record what opened it, so one a menu opened with the same slots or kinds counts as the tag's.
-fn subtarget_tag_up(tag: &str, prompt: Option<(u32, u32)>, cursor: Option<usize>) -> bool {
+/// Whether the cursor that is up is the tag's. A cursor records what opened it in its callback (`then`), and only a
+/// text command's tag gives it the line callback (`line`: FUN_10076ab0 installs LAB_10077950 on the 3D prompt and
+/// its party-list twin on FUN_10202d80's cursor, and nothing else does), so a cursor a menu opened (the party
+/// menu's picks, a spell's or an ability's prompt) is none of the four, whatever its slots or kinds. Among the
+/// line cursors (textcmd's `sub_tag` and `open_prompt`): `<stpt>` / `<stal>` open the party-list cursor over 6 / 18
+/// slots (FUN_10202d80 modes 2 / 3), `<stpc>` / `<stnpc>` the 3D prompt for target flags 0x1d / 0xa0. Our command
+/// menu's Switch Target and Ranged Attack also use `SubThen::Line`, over flags 0x20, which is neither.
+fn subtarget_tag_up(tag: &str, line: bool, prompt: Option<(u32, u32)>, cursor: Option<usize>) -> bool {
     match tag {
         "st" => prompt.is_some() || cursor.is_some(),
-        "stpt" => cursor == Some(6),
-        "stal" => cursor == Some(18),
-        "stpc" => cursor.is_none() && prompt == Some(sub_kinds(0x1d)),
-        "stnpc" => cursor.is_none() && prompt == Some(sub_kinds(0xa0)),
+        "stpt" => line && cursor == Some(6),
+        "stal" => line && cursor == Some(18),
+        "stpc" => line && cursor.is_none() && prompt == Some(sub_kinds(0x1d)),
+        "stnpc" => line && cursor.is_none() && prompt == Some(sub_kinds(0xa0)),
         _ => false,
     }
 }
@@ -1722,21 +1729,36 @@ mod tests {
         assert_eq!(main_target_rule(Some(7), Some(None)), None);
     }
 
-    /// "st" answers under either cursor; the other tags only under the cursor their own tag opens.
+    /// "st" answers under either cursor; the other tags only under the cursor a text command's own tag opened.
     #[test]
     fn subtarget_tag_up_by_cursor() {
         let (pc, npc, any) = (Some(sub_kinds(0x1d)), Some(sub_kinds(0xa0)), Some(sub_kinds(0x7f)));
         for tag in ["st", "stpc", "stnpc", "stpt", "stal"] {
-            assert!(!subtarget_tag_up(tag, None, None), "{tag}");
+            assert!(!subtarget_tag_up(tag, true, None, None), "{tag}");
         }
-        assert!(subtarget_tag_up("st", any, None) && subtarget_tag_up("st", None, Some(18)));
-        assert!(subtarget_tag_up("stpc", pc, None) && subtarget_tag_up("stnpc", npc, None));
-        assert!(!subtarget_tag_up("stpc", npc, None) && !subtarget_tag_up("stpc", any, None));
-        assert!(!subtarget_tag_up("stnpc", pc, None) && !subtarget_tag_up("stnpc", any, None));
-        assert!(subtarget_tag_up("stpt", None, Some(6)) && !subtarget_tag_up("stpt", None, Some(18)));
-        assert!(subtarget_tag_up("stal", None, Some(18)) && !subtarget_tag_up("stal", None, Some(6)));
-        assert!(!subtarget_tag_up("stpt", pc, None) && !subtarget_tag_up("stpc", pc, Some(6)));
-        assert!(!subtarget_tag_up("t", any, Some(6)));
+        assert!(subtarget_tag_up("st", true, any, None) && subtarget_tag_up("st", true, None, Some(18)));
+        assert!(subtarget_tag_up("stpc", true, pc, None) && subtarget_tag_up("stnpc", true, npc, None));
+        assert!(!subtarget_tag_up("stpc", true, npc, None) && !subtarget_tag_up("stpc", true, any, None));
+        assert!(!subtarget_tag_up("stnpc", true, pc, None) && !subtarget_tag_up("stnpc", true, any, None));
+        assert!(subtarget_tag_up("stpt", true, None, Some(6)) && !subtarget_tag_up("stpt", true, None, Some(18)));
+        assert!(subtarget_tag_up("stal", true, None, Some(18)) && !subtarget_tag_up("stal", true, None, Some(6)));
+        assert!(!subtarget_tag_up("stpt", true, pc, None) && !subtarget_tag_up("stpc", true, pc, Some(6)));
+        assert!(!subtarget_tag_up("t", true, any, Some(6)));
+    }
+
+    /// A cursor a menu opened (the party menu's Kick over 6 slots, Rearrange over 18, a spell's prompt over the same
+    /// kinds) is "st" and none of the other four; nor is the command menu's Switch Target or Ranged Attack, a line
+    /// prompt over flags 0x20.
+    #[test]
+    fn subtarget_tag_up_needs_the_tags_own_prompt() {
+        let (pc, npc) = (Some(sub_kinds(0x1d)), Some(sub_kinds(0xa0)));
+        assert!(!subtarget_tag_up("stpt", false, None, Some(6)) && !subtarget_tag_up("stal", false, None, Some(18)));
+        assert!(!subtarget_tag_up("stpc", false, pc, None) && !subtarget_tag_up("stnpc", false, npc, None));
+        assert!(subtarget_tag_up("st", false, None, Some(6)) && subtarget_tag_up("st", false, pc, None));
+        let menu = Some(sub_kinds(0x20));
+        assert!(menu != pc && menu != npc);
+        assert!(!subtarget_tag_up("stpc", true, menu, None) && !subtarget_tag_up("stnpc", true, menu, None));
+        assert!(subtarget_tag_up("st", true, menu, None));
     }
 
     /// Side input keeps the radius (circle strafe); forward closes in, stopping at 0.8.
