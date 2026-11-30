@@ -183,11 +183,21 @@ impl Tracker {
                         self.resolve_answered();
                     }
                 } else if matches_finish(ask, a) {
-                    self.resolve_answered();
+                    if is_skill_interrupt_finish(a) {
+                        self.resolve_interrupted();
+                    } else {
+                        self.resolve_answered();
+                    }
+                } else if matches_status_interrupt(ask, a) {
+                    self.resolve_interrupted();
                 }
             }
             AskState::Casting if matches_finish(ask, a) => {
-                self.resolve_answered();
+                if is_skill_interrupt_finish(a) {
+                    self.resolve_interrupted();
+                } else {
+                    self.resolve_answered();
+                }
             }
             _ => {}
         }
@@ -197,6 +207,13 @@ impl Tracker {
         let snap = self.ask.take().unwrap();
         self.resolved_gen = snap.serial;
         self.last = Some(LastResult::Answered { kind: snap.kind, id: snap.id, target: snap.target });
+        self.resolve = true;
+    }
+
+    fn resolve_interrupted(&mut self) {
+        let snap = self.ask.take().unwrap();
+        self.resolved_gen = snap.serial;
+        self.last = Some(LastResult::Interrupted { kind: snap.kind, id: snap.id, target: snap.target });
         self.resolve = true;
     }
 
@@ -393,6 +410,26 @@ fn matches_finish(ask: &Ask, a: &Action) -> bool {
     }
 }
 
+/// LSB's paralysis / intimidation finish (`SkillInterrupt`, animation 508) before the "sp" packet.
+const SKILL_INTERRUPT_ANIM: u16 = 508;
+
+fn is_skill_interrupt_finish(a: &Action) -> bool {
+    a.targets.first().and_then(|t| t.results.first()).is_some_and(|r| r.animation == SKILL_INTERRUPT_ANIM)
+}
+
+/// Status-driven finish that should resolve as `interrupted` (spell names the id; JA paralyze uses actionid 0).
+fn matches_status_interrupt(ask: &Ask, a: &Action) -> bool {
+    if !is_skill_interrupt_finish(a) {
+        return false;
+    }
+    match ask.kind {
+        Kind::Spell => a.category == 4 && packet_matches(ask, a),
+        Kind::Ability => matches!(a.category, 6 | 14 | 15),
+        Kind::Ws => a.category == 3 && packet_matches(ask, a),
+        Kind::Item => false,
+    }
+}
+
 fn matches_interrupt(ask: &Ask, a: &Action) -> bool {
     if ask.state != AskState::Casting {
         return false;
@@ -405,15 +442,11 @@ fn matches_interrupt(ask: &Ask, a: &Action) -> bool {
     }
 }
 
-pub(super) fn casting_limit(w: &super::World, kind: Kind, id: u32) -> Duration {
-    casting_limit_parts(w.actions.as_deref(), w.item_info.as_deref(), &w.casts, w.my_id, kind, id)
-}
+const WS_CAST_BUDGET: Duration = Duration::from_secs(3);
 
 pub(super) fn casting_limit_parts(
     actions: Option<&crate::dat::actions::Actions>,
     items: Option<&super::items::ItemCache>,
-    casts: &std::collections::HashMap<u32, super::combat::Casting>,
-    my_id: u32,
     kind: Kind,
     id: u32,
 ) -> Duration {
@@ -422,11 +455,7 @@ pub(super) fn casting_limit_parts(
             let id = id as u16;
             actions.and_then(|a| a.spell(id)).map(|s| Duration::from_secs_f32(s.cast as f32 / 3.0)).unwrap_or(TIMEOUT)
         }
-        Kind::Ws => casts
-            .get(&my_id)
-            .filter(|c| c.skill && u32::from(c.id) == id)
-            .and_then(|c| c.secs.map(Duration::from_secs_f32))
-            .unwrap_or_else(|| Duration::from_secs(3)),
+        Kind::Ws => WS_CAST_BUDGET,
         Kind::Item => {
             let id = id as u16;
             items
@@ -684,6 +713,52 @@ mod tests {
         t.on_action(1, &Action { actor: 1, category: 5, arg: 99, ..Action::default() }, |_, _| TIMEOUT + CAST_MARGIN);
         assert!(!t.is_waiting());
         assert!(matches!(t.last, Some(LastResult::Answered { kind: Kind::Item, id: 99, .. })));
+    }
+
+    #[test]
+    fn spell_paralyze_finish_is_interrupted() {
+        let mut t = Tracker::default();
+        t.start(Kind::Spell, 1, 1);
+        let start = Action {
+            actor: 1,
+            category: 8,
+            arg: 0x6163,
+            targets: vec![ActionTarget { id: 1, results: vec![ActionResult { value: 1, ..ActionResult::default() }] }],
+            ..Action::default()
+        };
+        t.on_action(1, &start, |_, _| TIMEOUT + CAST_MARGIN);
+        let paralyzed = Action {
+            actor: 1,
+            category: 4,
+            arg: 1,
+            targets: vec![ActionTarget {
+                id: 1,
+                results: vec![ActionResult { animation: SKILL_INTERRUPT_ANIM, message: 84, ..ActionResult::default() }],
+            }],
+            ..Action::default()
+        };
+        t.on_action(1, &paralyzed, |_, _| TIMEOUT + CAST_MARGIN);
+        assert!(!t.is_waiting());
+        assert!(matches!(t.last, Some(LastResult::Interrupted { kind: Kind::Spell, id: 1, .. })));
+    }
+
+    #[test]
+    fn ability_paralyze_finish_is_interrupted() {
+        let mut t = Tracker::default();
+        t.start(Kind::Ability, 0x201, 1);
+        let paralyzed = Action {
+            actor: 1,
+            category: 6,
+            arg: 0,
+            targets: vec![ActionTarget {
+                id: 1,
+                results: vec![ActionResult { animation: SKILL_INTERRUPT_ANIM, message: 84, ..ActionResult::default() }],
+            }],
+            ..Action::default()
+        };
+        t.on_action(1, &paralyzed, |_, _| TIMEOUT + CAST_MARGIN);
+        assert!(!t.is_waiting());
+        assert!(matches!(t.last, Some(LastResult::Interrupted { kind: Kind::Ability, id: 0x201, .. })));
     }
 }
 

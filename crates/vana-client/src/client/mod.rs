@@ -12893,13 +12893,13 @@ impl App {
                 NetEvent::Monstrosity { kind, data } => monstrosity::on_data(world, kind, data),
                 NetEvent::SkillBase(s) => world.skill_base = Some(s),
                 NetEvent::Action(a) => {
-                    let actions = world.actions.clone();
-                    let items = world.item_info.clone();
-                    let casts = world.casts.clone();
-                    let my_id = world.my_id;
-                    world.pending_action.on_action(my_id, &a, |kind, id| {
-                        pending::casting_limit_parts(actions.as_deref(), items.as_deref(), &casts, my_id, kind, id)
-                    });
+                    if a.actor == world.my_id {
+                        let actions = world.actions.clone();
+                        let items = world.item_info.clone();
+                        world.pending_action.on_action(world.my_id, &a, |kind, id| {
+                            pending::casting_limit_parts(actions.as_deref(), items.as_deref(), kind, id)
+                        });
+                    }
                     world.lua.raise("action", vec![lua::action_json(&a)]);
                     combat::on_action(world, &a);
                 }
