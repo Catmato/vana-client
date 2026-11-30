@@ -31,19 +31,26 @@ pub fn by_model(model: u16) -> Option<(u8, u8)> {
 /// The jobs to show for a party member: the server's, else ours from our stats (as the party window's own row), else,
 /// for a trust it sent none for, the table's (levels 0).
 pub fn shown(w: &World, m: &Member) -> [u8; 5] {
-    if m.jobs[0] != 0 {
-        return m.jobs;
+    let own = w.stats.as_ref().filter(|_| m.id == w.my_id).map(|s| (s.main, s.sub));
+    let at = w.entity_at(m.index).map(|(id, e)| (id, e.marks.trust, e.model));
+    pick(m.jobs, own, trust_jobs(m.id, at))
+}
+
+/// The table's jobs for member `id` when the entity at its index, `at` (id, trust mark, model), is that trust.
+fn trust_jobs(id: u32, at: Option<(u32, bool, u16)>) -> Option<(u8, u8)> {
+    at.filter(|&(at_id, trust, _)| at_id == id && trust).and_then(|(_, _, model)| by_model(model))
+}
+
+/// `shown`'s choice: `own` is our (main, sub) as (job, level) when the member is us, `trust` the table's jobs when
+/// the member is a trust.
+fn pick(jobs: [u8; 5], own: Option<((u8, u8), (u8, u8))>, trust: Option<(u8, u8)>) -> [u8; 5] {
+    if jobs[0] != 0 {
+        return jobs;
     }
-    if m.id == w.my_id {
-        if let Some(s) = &w.stats {
-            return [s.main.0, s.main.1, s.sub.0, s.sub.1, m.jobs[4]];
-        }
-    }
-    let found =
-        w.entity_at(m.index).filter(|(id, e)| *id == m.id && e.marks.trust).and_then(|(_, e)| by_model(e.model));
-    match found {
-        Some((main, sub)) => [main, 0, sub, 0, 0],
-        None => m.jobs,
+    match (own, trust) {
+        (Some((main, sub)), _) => [main.0, main.1, sub.0, sub.1, jobs[4]],
+        (None, Some((main, sub))) => [main, 0, sub, 0, 0],
+        (None, None) => jobs,
     }
 }
 
@@ -67,5 +74,31 @@ mod tests {
         assert_eq!(by_model(3000), Some((4, 4)));
         assert_eq!(by_model(3110), Some((4, 3)));
         assert_eq!(by_model(2999), None);
+    }
+
+    #[test]
+    fn server_jobs_first() {
+        let sent = [1, 75, 3, 37, 0];
+        assert_eq!(pick(sent, Some(((7, 99), (1, 49))), Some((4, 4))), sent);
+    }
+
+    #[test]
+    fn ours_from_stats() {
+        assert_eq!(pick([0, 0, 0, 0, 2], Some(((7, 99), (1, 49))), None), [7, 99, 1, 49, 2]);
+    }
+
+    #[test]
+    fn trust_from_table() {
+        assert_eq!(pick([0; 5], None, Some((5, 3))), [5, 0, 3, 0, 0]);
+        assert_eq!(pick([0; 5], None, None), [0; 5]);
+    }
+
+    #[test]
+    fn trust_by_entity() {
+        assert_eq!(trust_jobs(7, Some((7, true, 3057))), Some((5, 3)));
+        // Another entity now holds the index, or it is not a trust.
+        assert_eq!(trust_jobs(7, Some((8, true, 3057))), None);
+        assert_eq!(trust_jobs(7, Some((7, false, 3057))), None);
+        assert_eq!(trust_jobs(7, None), None);
     }
 }
