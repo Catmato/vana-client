@@ -123,8 +123,8 @@
 ---@field mpp integer
 ---@field zone integer
 ---@field in_zone boolean
----@field main_job integer
----@field main_level integer
+---@field main_job integer if the server sends 0: ours from our stats, a trust's from the client's list
+---@field main_level integer 0 for a trust's jobs from that list
 ---@field sub_job integer
 ---@field sub_level integer
 ---@field leader boolean
@@ -959,7 +959,7 @@ function game.entities(filter) end
 ---@return vana.Entity?
 function game.target() end
 
---- The party and alliance members (slot 0..5 our party, 6..17 the others).
+--- The party and alliance members (slot 0..5 our party, 6..17 the others; solo, just us).
 ---@return vana.Member[]
 function game.party() end
 

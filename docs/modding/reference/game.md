@@ -196,7 +196,7 @@ end)
 game.party() -> Member[]
 ```
 
-The members of your party and alliance, in slot order. Slots keep the game's numbers: 0 to 5 are your party (slot 0 is you), 6 to 11 and 12 to 17 the alliance's other two parties.
+The members of your party and alliance, in slot order. Slots keep the game's numbers: 0 to 5 are your party (slot 0 is you), 6 to 11 and 12 to 17 the alliance's other two parties. Solo, you are the only member.
 
 **Returns** `Member[]`: a list (index 1, 2, ...) of [Member](types.md#member) tables, only the slots in use. Never nil.
 

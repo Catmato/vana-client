@@ -492,7 +492,7 @@ impl Snap {
             weekday: clock.as_ref().map(|p| p.weekday),
             moon: clock.as_ref().map(|p| p.phase),
             weather: w.weather,
-            party: w.party.slots().slots.iter().flatten().map(|m| m.id).collect(),
+            party: api::party_slots(w).slots.iter().flatten().map(|m| m.id).collect(),
             items: items.then(|| w.inv.slots.clone()),
         }
     }
