@@ -28,10 +28,16 @@ pub fn by_model(model: u16) -> Option<(u8, u8)> {
     TABLE.get(&model).copied()
 }
 
-/// The jobs to show for a party member: the server's, else, for a trust it sent none for, the table's (levels 0).
+/// The jobs to show for a party member: the server's, else ours from our stats (as the party window's own row), else,
+/// for a trust it sent none for, the table's (levels 0).
 pub fn shown(w: &World, m: &Member) -> [u8; 5] {
     if m.jobs[0] != 0 {
         return m.jobs;
+    }
+    if m.id == w.my_id {
+        if let Some(s) = &w.stats {
+            return [s.main.0, s.main.1, s.sub.0, s.sub.1, m.jobs[4]];
+        }
     }
     let found =
         w.entity_at(m.index).filter(|(id, e)| *id == m.id && e.marks.trust).and_then(|(_, e)| by_model(e.model));

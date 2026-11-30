@@ -109,7 +109,7 @@ A party or alliance member, from `game.party()`. Members in another zone are lis
 | `mpp` | `integer` | MP percent. |
 | `zone` | `integer` | The member's zone id, as the server last gave it. |
 | `in_zone` | `boolean` | The member is in your zone. |
-| `main_job` | `integer` | Main job id. When the server sends 0 for a trust, the client gives the trust's jobs from its own list, by the trust's model, with both levels 0. |
+| `main_job` | `integer` | Main job id. When the server sends 0, your row takes your jobs from your character, and a trust's come from the client's list, by the trust's model, with both levels 0. |
 | `main_level` | `integer` | Main job level (0 for a trust's jobs from that list). |
 | `sub_job` | `integer` | Support job id. |
 | `sub_level` | `integer` | Support job level. |

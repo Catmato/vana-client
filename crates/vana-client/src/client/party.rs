@@ -31,7 +31,7 @@ pub struct Member {
     /// 0), else 0.
     pub mog_zone: u16,
     /// +0x1c the last update (the oldest record is reused when all 20 are taken).
-    time: u64,
+    pub(super) time: u64,
 }
 
 /// s2c 0x0C8 GROUP_TBL entry: id, ActIndex, flags (low byte), zone.

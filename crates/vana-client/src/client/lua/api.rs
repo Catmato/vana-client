@@ -2103,7 +2103,24 @@ pub(super) fn self_entity(lua: &Lua, w: &World) -> mlua::Result<Table> {
 /// game.party(): every member of the party and alliance, by slot (0..5 our party, 6..17 the others).
 fn party(lua: &Lua) -> mlua::Result<Table> {
     let w = world(lua)?;
-    let s = w.party.slots();
+    let mut s = w.party.slots();
+    // Solo, a server may send no record for us; we are listed from our own state, as in the party window.
+    if s.slots[0].is_none() {
+        if let Some((hp, mp, tp, hpp, mpp)) = w.vitals {
+            s.slots[0] = Some(super::super::party::Member {
+                id: w.my_id,
+                index: w.my_index,
+                name: w.name.clone(),
+                hp,
+                mp,
+                tp,
+                hpp,
+                mpp,
+                zone: w.pos_zone,
+                ..Default::default()
+            });
+        }
+    }
     let out = lua.create_table()?;
     for (slot, m) in s.slots.iter().enumerate() {
         let Some(m) = m else { continue };

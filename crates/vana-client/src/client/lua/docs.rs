@@ -1014,7 +1014,7 @@ pub const FUNCS: &[Func] = &[
     Func {
         ns: "game",
         name: "party",
-        doc: "The party and alliance members (slot 0..5 our party, 6..17 the others).",
+        doc: "The party and alliance members (slot 0..5 our party, 6..17 the others; solo, just us).",
         params: &[],
         ret: "vana.Member[]",
     },
@@ -2599,7 +2599,7 @@ pub const CLASSES: &[Class] = &[
             ("mpp", "integer", ""),
             ("zone", "integer", ""),
             ("in_zone", "boolean", ""),
-            ("main_job", "integer", "for a trust the server sends 0 for, the client's list"),
+            ("main_job", "integer", "if the server sends 0: ours from our stats, a trust's from the client's list"),
             ("main_level", "integer", "0 for a trust's jobs from that list"),
             ("sub_job", "integer", ""),
             ("sub_level", "integer", ""),
