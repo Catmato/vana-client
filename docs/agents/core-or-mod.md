@@ -22,7 +22,7 @@ vana-client is retail-parity first.
 ## Mods: features retail doesn't have
 
 - A gameplay or HUD feature beyond retail (timers, DPS, map overlay, skillchain helper and the like), and a
-  quality-of-life change the mod API allows, ships as a bundled Lua mod, not as core code.
+  quality-of-life change the mod API allows, ships as a standard Lua mod, not as core code.
 - When the mod API can't do it yet, request the API change in a GitHub issue; the maintainer decides.
 - A Lua API change regenerates the stubs
   (`vana-client lua-stubs --out crates/vana-client/assets/mods/library/vana.lua`; the test `committed_stubs_current`
