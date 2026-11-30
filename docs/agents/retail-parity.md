@@ -9,5 +9,5 @@
 - Packet layouts come from the decompile; LSB's code and traffic are secondary evidence only.
 - A PR that targets LSB behaviour (something LSB does that retail doesn't) says so: an `LSB:` prefix on its title
   and a line in its body naming what retail does instead.
-- Never commit decompiled retail code, DLL bytes, DAT files or raw captures.
-- Never put captures or logs holding account names, passwords or chat in PRs or issues.
+- Never commit decompiled retail code, DLL bytes, DAT files or packet logs.
+- Never put logs holding account names, passwords or chat in PRs or issues.

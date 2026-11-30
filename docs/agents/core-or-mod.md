@@ -26,7 +26,7 @@ vana-client is retail-parity first.
 - When the mod API can't do it yet, request the API change in a GitHub issue; the maintainer decides.
 - A Lua API change regenerates the stubs
   (`vana-client lua-stubs --out crates/vana-client/assets/mods/library/vana.lua`; the test `committed_stubs_current`
-  checks them) and updates `docs/lua-coverage.md`.
+  checks them).
 
 ## Settings
 

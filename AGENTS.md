@@ -10,10 +10,10 @@ vana-client is retail-parity first. Read the topic you are working on:
 - [Code style](docs/agents/code-style.md): comments, spelling, short top-level docs.
 - [Reviewing PRs](docs/agents/reviews.md): how to write review findings.
 
-Enforced for Claude Code by `.claude/settings.json` (which also loads this file at session start):
+For Claude Code, `.claude/settings.json` loads this file at session start and runs a hook before Bash commands:
 
 - Force pushes are blocked (`--force-with-lease` is allowed).
 - Pushes to `master`, tag pushes, PR merges and release changes ask first.
 
-The hook runs `python3`. Where that isn't on the path (often on Windows), it can't run and these rules aren't enforced:
-follow them by hand.
+The hook reads the command text, so it catches slips, not everything (a script or an alias gets past it). It also
+needs `python3` on the path, which Windows often lacks. The rules hold either way.
