@@ -652,8 +652,8 @@ pub enum NetEvent {
     /// s2c 0x0AE: the owned mounts, 64 bits (LSB: key items 3072 + n).
     Mounts(u64),
     /// s2c 0x119 @0xfc: the mount recast, one more 8-byte recast slot after the 31 ability ones. FUN_10099430 copies
-    /// it whole and FUN_102285e0 takes only its low u16 as seconds (`(dword & 0xffff) * 60` ticks); the bytes at
-    /// 0xfe / 0xff are the slot's Calc1 and timer id, not part of the time.
+    /// it whole and FUN_10226510 -> FUN_10226fd0 (30261006_0) takes only its low u16 as seconds (`(dword & 0xffff) *
+    /// 60` ticks); the bytes at 0xfe / 0xff are the slot's Calc1 and timer id, not part of the time.
     MountRecast(u16),
     /// s2c 0x068 type 4 (LSB CPetSyncPacket): our pet (ActIndex u16 @0xc, HP% @0xe, MP% @0xf, TP u16 @0x10, its
     /// target u32 @0x14 while attacking), none without a pet.
