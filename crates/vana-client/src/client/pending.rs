@@ -7,6 +7,7 @@ const SHOW_AFTER: Duration = Duration::from_millis(150);
 const TIMEOUT: Duration = Duration::from_secs(5);
 const REFUSED_WITHIN: Duration = Duration::from_secs(2);
 const KEEP: Duration = Duration::from_secs(4);
+const CAST_MARGIN: Duration = Duration::from_secs(2);
 const BLOCKING_MSG: u16 = 225;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -68,6 +69,8 @@ struct Ask {
     at: Instant,
     state: AskState,
     since: Instant,
+    /// `Casting` quiet timeout: cast length from data plus [`CAST_MARGIN`].
+    cast_limit: Option<Duration>,
     why: String,
 }
 
@@ -130,25 +133,31 @@ impl Tracker {
             at: now,
             state: AskState::Waiting,
             since: now,
+            cast_limit: None,
             why: String::new(),
         });
     }
 
     pub fn tick(&mut self, now: Instant) {
         let Some(a) = &mut self.ask else { return };
-        if matches!(a.state, AskState::Waiting | AskState::Casting) && now.duration_since(a.at) > TIMEOUT {
+        let timed = match a.state {
+            AskState::Waiting if now.duration_since(a.at) > TIMEOUT => true,
+            AskState::Casting => a.cast_limit.is_some_and(|lim| now.duration_since(a.since) > lim),
+            _ => false,
+        };
+        if timed {
             let snap = a.clone();
             a.state = AskState::Quiet;
             a.since = now;
             self.resolved_gen = snap.serial;
             self.last = Some(LastResult::Quiet { kind: snap.kind, id: snap.id, target: snap.target });
             self.resolve = true;
-        } else if a.state != AskState::Waiting && now.duration_since(a.since) > KEEP {
+        } else if matches!(a.state, AskState::Refused | AskState::Quiet) && now.duration_since(a.since) > KEEP {
             self.ask = None;
         }
     }
 
-    pub fn on_action(&mut self, my_id: u32, a: &Action) {
+    pub fn on_action(&mut self, my_id: u32, a: &Action, mut cast_limit: impl FnMut(Kind, u32) -> Duration) {
         if a.actor != my_id {
             return;
         }
@@ -164,10 +173,11 @@ impl Tracker {
                 if ask.kind == Kind::Ws && a.category == 11 {
                     self.resolve_answered();
                 } else if matches_start(ask, a) {
-                    if matches!(ask.kind, Kind::Spell | Kind::Ws) {
+                    if matches!(ask.kind, Kind::Spell | Kind::Ws | Kind::Item) {
                         if let Some(ask) = self.ask.as_mut() {
                             ask.state = AskState::Casting;
                             ask.since = Instant::now();
+                            ask.cast_limit = Some(cast_limit(ask.kind, ask.id));
                         }
                     } else {
                         self.resolve_answered();
@@ -359,7 +369,7 @@ fn is_ca_start(a: &Action) -> bool {
 }
 
 fn packet_matches(ask: &Ask, a: &Action) -> bool {
-    if ask.kind == Kind::Item || (ask.kind == Kind::Ws && a.category == 11) {
+    if ask.kind == Kind::Ws && a.category == 11 {
         return true;
     }
     action_id(a).is_some_and(|id| u32::from(id) == packet_id(ask))
@@ -369,7 +379,7 @@ fn matches_start(ask: &Ask, a: &Action) -> bool {
     match ask.kind {
         Kind::Spell => a.category == 8 && is_ca_start(a) && packet_matches(ask, a),
         Kind::Ws => a.category == 7 && is_ca_start(a) && packet_matches(ask, a),
-        Kind::Item => a.category == 9 && packet_matches(ask, a),
+        Kind::Item => a.category == 9 && is_ca_start(a) && packet_matches(ask, a),
         Kind::Ability => false,
     }
 }
@@ -390,8 +400,50 @@ fn matches_interrupt(ask: &Ask, a: &Action) -> bool {
     match ask.kind {
         Kind::Spell => a.category == 8 && !is_ca_start(a) && packet_matches(ask, a),
         Kind::Ws => a.category == 7 && !is_ca_start(a) && packet_matches(ask, a),
-        Kind::Ability | Kind::Item => false,
+        Kind::Item => a.category == 9 && !is_ca_start(a),
+        Kind::Ability => false,
     }
+}
+
+pub(super) fn casting_limit(w: &super::World, kind: Kind, id: u32) -> Duration {
+    casting_limit_parts(w.actions.as_deref(), w.item_info.as_deref(), &w.casts, w.my_id, kind, id)
+}
+
+pub(super) fn casting_limit_parts(
+    actions: Option<&crate::dat::actions::Actions>,
+    items: Option<&super::items::ItemCache>,
+    casts: &std::collections::HashMap<u32, super::combat::Casting>,
+    my_id: u32,
+    kind: Kind,
+    id: u32,
+) -> Duration {
+    let base = match kind {
+        Kind::Spell => {
+            let id = id as u16;
+            actions.and_then(|a| a.spell(id)).map(|s| Duration::from_secs_f32(s.cast as f32 / 3.0)).unwrap_or(TIMEOUT)
+        }
+        Kind::Ws => casts
+            .get(&my_id)
+            .filter(|c| c.skill && u32::from(c.id) == id)
+            .and_then(|c| c.secs.map(Duration::from_secs_f32))
+            .unwrap_or_else(|| Duration::from_secs(3)),
+        Kind::Item => {
+            let id = id as u16;
+            items
+                .and_then(|c| c.item(id))
+                .map(|it| {
+                    let ticks = if matches!(it.item_type, 4 | 5) {
+                        u32::from(it.cast_time)
+                    } else {
+                        it.extra.iter().find(|e| e.0 == 0xd08).map_or(0, |e| e.1)
+                    };
+                    Duration::from_secs_f32(ticks as f32 / 3.0)
+                })
+                .unwrap_or(TIMEOUT)
+        }
+        Kind::Ability => TIMEOUT,
+    };
+    base + CAST_MARGIN
 }
 
 fn refusal(ask: &Ask, id: u16, param: u32) -> bool {
@@ -504,7 +556,7 @@ mod tests {
         let mut t = Tracker::default();
         t.start(Kind::Spell, 247, 1);
         let a = Action { actor: 1, category: 4, arg: 247, ..Action::default() };
-        t.on_action(1, &a);
+        t.on_action(1, &a, |_, _| TIMEOUT + CAST_MARGIN);
         assert!(!t.is_waiting());
         assert!(matches!(t.last, Some(LastResult::Answered { id: 247, .. })));
     }
@@ -514,7 +566,7 @@ mod tests {
         let mut t = Tracker::default();
         t.start(Kind::Spell, 247, 1);
         let a = Action { actor: 1, category: 4, arg: 100, ..Action::default() };
-        t.on_action(1, &a);
+        t.on_action(1, &a, |_, _| TIMEOUT + CAST_MARGIN);
         assert!(t.is_waiting());
     }
 
@@ -545,12 +597,12 @@ mod tests {
             }],
             ..Action::default()
         };
-        t.on_action(1, &a);
+        t.on_action(1, &a, |_, _| TIMEOUT + CAST_MARGIN);
         assert!(t.is_waiting());
         assert!(!t.resolve);
         let now = Instant::now();
         assert_eq!(t.view(now).map(|v| v.state), Some(AskState::Casting));
-        t.on_action(1, &Action { actor: 1, category: 4, arg: 100, ..Action::default() });
+        t.on_action(1, &Action { actor: 1, category: 4, arg: 100, ..Action::default() }, |_, _| TIMEOUT + CAST_MARGIN);
         assert!(!t.is_waiting());
         assert!(matches!(t.last, Some(LastResult::Answered { id: 100, .. })));
     }
@@ -566,7 +618,7 @@ mod tests {
             targets: vec![ActionTarget { id: 1, results: vec![ActionResult { value: 1, ..ActionResult::default() }] }],
             ..Action::default()
         };
-        t.on_action(1, &start);
+        t.on_action(1, &start, |_, _| TIMEOUT + CAST_MARGIN);
         let interrupt = Action {
             actor: 1,
             category: 8,
@@ -574,9 +626,64 @@ mod tests {
             targets: vec![ActionTarget { id: 1, results: vec![ActionResult { value: 1, ..ActionResult::default() }] }],
             ..Action::default()
         };
-        t.on_action(1, &interrupt);
+        t.on_action(1, &interrupt, |_, _| TIMEOUT + CAST_MARGIN);
         assert!(!t.is_waiting());
         assert!(matches!(t.last, Some(LastResult::Interrupted { id: 1, .. })));
+    }
+
+    #[test]
+    fn casting_not_dropped_after_keep() {
+        let mut t = Tracker::default();
+        t.start(Kind::Spell, 100, 1);
+        let start = Instant::now() - Duration::from_secs(5);
+        t.ask.as_mut().unwrap().state = AskState::Casting;
+        t.ask.as_mut().unwrap().since = start;
+        t.ask.as_mut().unwrap().cast_limit = Some(Duration::from_secs(60));
+        t.tick(Instant::now());
+        assert!(t.is_waiting());
+        assert!(!t.resolve);
+        assert_eq!(t.view(Instant::now()).map(|v| v.state), Some(AskState::Casting));
+    }
+
+    #[test]
+    fn item_spit_interrupts() {
+        let mut t = Tracker::default();
+        t.start(Kind::Item, 4112, 1);
+        let start = Action {
+            actor: 1,
+            category: 9,
+            arg: 0x6163,
+            targets: vec![ActionTarget {
+                id: 1,
+                results: vec![ActionResult { value: 4112, ..ActionResult::default() }],
+            }],
+            ..Action::default()
+        };
+        t.on_action(1, &start, |_, _| TIMEOUT + CAST_MARGIN);
+        assert!(t.is_waiting());
+        let spit = Action { actor: 1, category: 9, arg: 0x74697073, ..Action::default() };
+        t.on_action(1, &spit, |_, _| TIMEOUT + CAST_MARGIN);
+        assert!(!t.is_waiting());
+        assert!(matches!(t.last, Some(LastResult::Interrupted { kind: Kind::Item, id: 4112, .. })));
+    }
+
+    #[test]
+    fn item_cait_then_finish() {
+        let mut t = Tracker::default();
+        t.start(Kind::Item, 99, 1);
+        let start = Action {
+            actor: 1,
+            category: 9,
+            arg: 0x6163,
+            targets: vec![ActionTarget { id: 1, results: vec![ActionResult { value: 99, ..ActionResult::default() }] }],
+            ..Action::default()
+        };
+        t.on_action(1, &start, |_, _| TIMEOUT + CAST_MARGIN);
+        assert!(t.is_waiting());
+        assert!(!t.resolve);
+        t.on_action(1, &Action { actor: 1, category: 5, arg: 99, ..Action::default() }, |_, _| TIMEOUT + CAST_MARGIN);
+        assert!(!t.is_waiting());
+        assert!(matches!(t.last, Some(LastResult::Answered { kind: Kind::Item, id: 99, .. })));
     }
 }
 
