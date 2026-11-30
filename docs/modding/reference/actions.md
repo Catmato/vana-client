@@ -1968,7 +1968,7 @@ The direction is kept to 256 steps a circle. You keep facing it while you stand 
 actions.when_done(fn) -> nil
 ```
 
-Registers `fn` to run once when the current [`game.pending()`](game.md#gamepending) ask finishes on the wire: the action completes (`answered`), is interrupted (`interrupted`), refused, times out (`quiet`), or is superseded (`replaced`). For spells and weapon skills, `answered` means the finish packet, not the cast/skill start. The argument is a table with `state` (`answered`, `interrupted`, `refused`, `quiet`, `replaced`, or `idle` if nothing was pending when it fired).
+Registers `fn` to run once when the current [`game.pending()`](game.md#gamepending) ask finishes on the wire: the action completes (`answered`), is interrupted (`interrupted`), refused, times out (`quiet`), or is superseded (`replaced`). For spells and weapon skills, `answered` means the finish packet, not the cast/skill start. The argument is a table with `state` (`answered`, `interrupted`, `refused`, `quiet`, `replaced`, or `idle` if nothing was pending when it fired). `idle` also means the command never went to the server: the client refused it itself (no MP, recast, a menu check), so check for it before treating the action as done.
 
 **Needs** `actions` or `automation`, like other `actions.*` calls.
 

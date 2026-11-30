@@ -77,13 +77,11 @@ struct Ask {
 #[derive(Default)]
 pub struct Tracker {
     ask: Option<Ask>,
-    last: Option<LastResult>,
-    /// Set when an ask leaves `Waiting` (answered, refused, timed out); cleared when waiters run.
-    pub resolve: bool,
-    /// Generation counter; each `start` assigns `Ask::gen` from a new value.
+    /// Ends not yet handed to `when_done` waiters, oldest first, with their ask's serial. A queue, not one slot: a
+    /// new ask can start before the frame that runs the waiters.
+    ended: Vec<(u64, LastResult)>,
+    /// Serial counter; each `start` takes the next value.
     next_gen: u64,
-    /// `LastResult` that triggered `resolve` (for `when_done` matching).
-    resolved_gen: u64,
 }
 
 impl Tracker {
@@ -109,20 +107,19 @@ impl Tracker {
         self.ask.as_ref().filter(|a| matches!(a.state, AskState::Waiting | AskState::Casting)).map(|a| a.serial)
     }
 
-    pub fn resolved_generation(&self) -> Option<u64> {
-        self.resolve.then_some(self.resolved_gen)
+    pub fn has_ended(&self) -> bool {
+        !self.ended.is_empty()
+    }
+
+    pub fn take_ended(&mut self) -> Vec<(u64, LastResult)> {
+        std::mem::take(&mut self.ended)
     }
 
     pub fn start(&mut self, kind: Kind, id: u32, target: u32) {
         let now = Instant::now();
         let replaced = self.ask.take().filter(|a| matches!(a.state, AskState::Waiting | AskState::Casting));
         if let Some(old) = replaced {
-            self.resolved_gen = old.serial;
-            self.last = Some(LastResult::Replaced { kind: old.kind, id: old.id, target: old.target });
-            self.resolve = true;
-        } else {
-            self.last = None;
-            self.resolve = false;
+            self.ended.push((old.serial, LastResult::Replaced { kind: old.kind, id: old.id, target: old.target }));
         }
         self.next_gen = self.next_gen.wrapping_add(1);
         self.ask = Some(Ask {
@@ -146,12 +143,9 @@ impl Tracker {
             _ => false,
         };
         if timed {
-            let snap = a.clone();
             a.state = AskState::Quiet;
             a.since = now;
-            self.resolved_gen = snap.serial;
-            self.last = Some(LastResult::Quiet { kind: snap.kind, id: snap.id, target: snap.target });
-            self.resolve = true;
+            self.ended.push((a.serial, LastResult::Quiet { kind: a.kind, id: a.id, target: a.target }));
         } else if matches!(a.state, AskState::Refused | AskState::Quiet) && now.duration_since(a.since) > KEEP {
             self.ask = None;
         }
@@ -163,16 +157,11 @@ impl Tracker {
         }
         let Some(ask) = &self.ask else { return };
         match ask.state {
-            AskState::Waiting | AskState::Casting if matches_interrupt(ask, a) => {
-                let snap = self.ask.take().unwrap();
-                self.resolved_gen = snap.serial;
-                self.last = Some(LastResult::Interrupted { kind: snap.kind, id: snap.id, target: snap.target });
-                self.resolve = true;
-            }
+            AskState::Casting if is_interrupt(ask, a) => self.resolve_interrupted(),
+            // Its `quiet` already went to the waiters; the late answer only clears the stale `game.pending()`.
+            AskState::Quiet if matches_finish(ask, a) || is_interrupt(ask, a) => self.ask = None,
             AskState::Waiting => {
-                if ask.kind == Kind::Ws && a.category == 11 {
-                    self.resolve_answered();
-                } else if matches_start(ask, a) {
+                if matches_start(ask, a) {
                     if matches!(ask.kind, Kind::Spell | Kind::Ws | Kind::Item) {
                         if let Some(ask) = self.ask.as_mut() {
                             ask.state = AskState::Casting;
@@ -204,17 +193,13 @@ impl Tracker {
     }
 
     fn resolve_answered(&mut self) {
-        let snap = self.ask.take().unwrap();
-        self.resolved_gen = snap.serial;
-        self.last = Some(LastResult::Answered { kind: snap.kind, id: snap.id, target: snap.target });
-        self.resolve = true;
+        let a = self.ask.take().unwrap();
+        self.ended.push((a.serial, LastResult::Answered { kind: a.kind, id: a.id, target: a.target }));
     }
 
     fn resolve_interrupted(&mut self) {
-        let snap = self.ask.take().unwrap();
-        self.resolved_gen = snap.serial;
-        self.last = Some(LastResult::Interrupted { kind: snap.kind, id: snap.id, target: snap.target });
-        self.resolve = true;
+        let a = self.ask.take().unwrap();
+        self.ended.push((a.serial, LastResult::Interrupted { kind: a.kind, id: a.id, target: a.target }));
     }
 
     pub fn on_battle_message(&mut self, my_id: u32, actor: u32, msg: u16, p1: u32, why: String) {
@@ -229,9 +214,8 @@ impl Tracker {
         ask.state = AskState::Refused;
         ask.since = Instant::now();
         ask.why = why;
-        self.resolved_gen = ask.serial;
-        self.last = Some(LastResult::Refused { kind: ask.kind, id: ask.id, target: ask.target, why: ask.why.clone() });
-        self.resolve = true;
+        let r = LastResult::Refused { kind: ask.kind, id: ask.id, target: ask.target, why: ask.why.clone() };
+        self.ended.push((ask.serial, r));
     }
 
     pub fn on_system_message(&mut self, id: u16) {
@@ -246,9 +230,8 @@ impl Tracker {
         ask.state = AskState::Refused;
         ask.since = Instant::now();
         ask.why.clear();
-        self.resolved_gen = ask.serial;
-        self.last = Some(LastResult::Refused { kind: ask.kind, id: ask.id, target: ask.target, why: String::new() });
-        self.resolve = true;
+        let r = LastResult::Refused { kind: ask.kind, id: ask.id, target: ask.target, why: String::new() };
+        self.ended.push((ask.serial, r));
     }
 
     /// Snapshot for `game.pending()` (nil while waiting inside SHOW_AFTER, like the chip).
@@ -268,24 +251,11 @@ impl Tracker {
         })
     }
 
-    pub fn result_table(&self, lua: &mlua::Lua) -> mlua::Result<mlua::Table> {
+    /// `when_done`'s argument for one ended ask.
+    pub fn result_table(lua: &mlua::Lua, r: &LastResult) -> mlua::Result<mlua::Table> {
         let t = lua.create_table()?;
-        if self.resolve {
-            if let Some(r) = &self.last {
-                fill_last(lua, &t, r)?;
-                return Ok(t);
-            }
-        }
-        if let Some(a) = &self.ask {
-            fill_pending(lua, &t, a)?;
-            return Ok(t);
-        }
-        t.set("state", "idle")?;
+        fill_last(lua, &t, r)?;
         Ok(t)
-    }
-
-    pub fn clear_resolve(&mut self) {
-        self.resolve = false;
     }
 
     /// Callback argument when nothing was waiting at `actions.when_done` registration.
@@ -404,7 +374,8 @@ fn matches_start(ask: &Ask, a: &Action) -> bool {
 fn matches_finish(ask: &Ask, a: &Action) -> bool {
     match ask.kind {
         Kind::Spell => a.category == 4 && packet_matches(ask, a),
-        Kind::Ws => a.category == 3 && packet_matches(ask, a),
+        // A monster skill (category 11) names a mob skill id, so `packet_matches` takes any.
+        Kind::Ws => matches!(a.category, 3 | 11) && packet_matches(ask, a),
         Kind::Ability => matches!(a.category, 6 | 14 | 15) && packet_matches(ask, a),
         Kind::Item => a.category == 5 && packet_matches(ask, a),
     }
@@ -430,10 +401,8 @@ fn matches_status_interrupt(ask: &Ask, a: &Action) -> bool {
     }
 }
 
-fn matches_interrupt(ask: &Ask, a: &Action) -> bool {
-    if ask.state != AskState::Casting {
-        return false;
-    }
+/// A start category without "ca" ("sp" / "spit") for the ask's kind: the started action was interrupted.
+fn is_interrupt(ask: &Ask, a: &Action) -> bool {
     match ask.kind {
         Kind::Spell => a.category == 8 && !is_ca_start(a) && packet_matches(ask, a),
         Kind::Ws => a.category == 7 && !is_ca_start(a) && packet_matches(ask, a),
@@ -564,21 +533,76 @@ fn fill_last(_lua: &mlua::Lua, t: &mlua::Table, r: &LastResult) -> mlua::Result<
     Ok(())
 }
 
-fn fill_pending(_lua: &mlua::Lua, t: &mlua::Table, a: &Ask) -> mlua::Result<()> {
-    t.set("kind", kind_str(a.kind))?;
-    t.set("id", a.id)?;
-    t.set("target", a.target)?;
-    t.set("state", state_str(a.state))?;
-    if !a.why.is_empty() {
-        t.set("why", a.why.as_str())?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::net::action::{Action, ActionResult, ActionTarget};
+
+    fn last(t: &Tracker) -> Option<&LastResult> {
+        t.ended.last().map(|(_, r)| r)
+    }
+
+    fn lim(_: Kind, _: u32) -> Duration {
+        TIMEOUT + CAST_MARGIN
+    }
+
+    fn ca_start(category: u8, id: u32) -> Action {
+        Action {
+            actor: 1,
+            category,
+            arg: 0x6163,
+            targets: vec![ActionTarget { id: 1, results: vec![ActionResult { value: id, ..ActionResult::default() }] }],
+            ..Action::default()
+        }
+    }
+
+    #[test]
+    fn start_keeps_an_end_the_waiters_have_not_seen() {
+        let mut t = Tracker::default();
+        t.start(Kind::Spell, 247, 1);
+        let cure = t.waiting_gen().unwrap();
+        t.on_action(1, &Action { actor: 1, category: 4, arg: 247, ..Action::default() }, lim);
+        t.start(Kind::Ability, 0x201, 1);
+        let ended = t.take_ended();
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].0, cure);
+        assert!(matches!(ended[0].1, LastResult::Answered { id: 247, .. }));
+    }
+
+    #[test]
+    fn two_replaces_before_a_frame_keep_both() {
+        let mut t = Tracker::default();
+        t.start(Kind::Spell, 1, 1);
+        t.start(Kind::Spell, 2, 1);
+        t.start(Kind::Spell, 3, 1);
+        let ended = t.take_ended();
+        assert_eq!(ended.len(), 2);
+        assert!(ended.iter().all(|(_, r)| matches!(r, LastResult::Replaced { .. })));
+    }
+
+    #[test]
+    fn late_finish_after_quiet_clears_the_ask() {
+        let mut t = Tracker::default();
+        t.start(Kind::Spell, 100, 1);
+        t.on_action(1, &ca_start(8, 100), lim);
+        t.tick(Instant::now() + Duration::from_secs(60));
+        assert!(matches!(last(&t), Some(LastResult::Quiet { id: 100, .. })));
+        t.take_ended();
+        t.on_action(1, &Action { actor: 1, category: 4, arg: 100, ..Action::default() }, lim);
+        assert!(t.view(Instant::now()).is_none());
+        assert!(!t.has_ended());
+    }
+
+    #[test]
+    fn ws_monster_skill_finish_after_start() {
+        let mut t = Tracker::default();
+        t.start(Kind::Ws, 32, 1);
+        t.on_action(1, &ca_start(7, 32), lim);
+        assert!(t.is_waiting());
+        t.on_action(1, &Action { actor: 1, category: 11, arg: 1234, ..Action::default() }, lim);
+        assert!(!t.is_waiting());
+        assert!(matches!(last(&t), Some(LastResult::Answered { kind: Kind::Ws, id: 32, .. })));
+    }
 
     #[test]
     fn magic_finish_answers_spell_ask() {
@@ -587,7 +611,7 @@ mod tests {
         let a = Action { actor: 1, category: 4, arg: 247, ..Action::default() };
         t.on_action(1, &a, |_, _| TIMEOUT + CAST_MARGIN);
         assert!(!t.is_waiting());
-        assert!(matches!(t.last, Some(LastResult::Answered { id: 247, .. })));
+        assert!(matches!(last(&t), Some(LastResult::Answered { id: 247, .. })));
     }
 
     #[test]
@@ -605,9 +629,8 @@ mod tests {
         t.start(Kind::Spell, 247, 1);
         let cure = t.waiting_gen().unwrap();
         t.start(Kind::Ability, 0x201, 1);
-        assert!(t.resolve);
-        assert_eq!(t.resolved_generation(), Some(cure));
-        assert!(matches!(t.last, Some(LastResult::Replaced { id: 247, .. })));
+        assert_eq!(t.ended.last().map(|e| e.0), Some(cure));
+        assert!(matches!(last(&t), Some(LastResult::Replaced { id: 247, .. })));
         assert!(t.is_waiting());
         assert_ne!(t.waiting_gen(), Some(cure));
     }
@@ -628,12 +651,12 @@ mod tests {
         };
         t.on_action(1, &a, |_, _| TIMEOUT + CAST_MARGIN);
         assert!(t.is_waiting());
-        assert!(!t.resolve);
+        assert!(!t.has_ended());
         let now = Instant::now();
         assert_eq!(t.view(now).map(|v| v.state), Some(AskState::Casting));
         t.on_action(1, &Action { actor: 1, category: 4, arg: 100, ..Action::default() }, |_, _| TIMEOUT + CAST_MARGIN);
         assert!(!t.is_waiting());
-        assert!(matches!(t.last, Some(LastResult::Answered { id: 100, .. })));
+        assert!(matches!(last(&t), Some(LastResult::Answered { id: 100, .. })));
     }
 
     #[test]
@@ -657,7 +680,7 @@ mod tests {
         };
         t.on_action(1, &interrupt, |_, _| TIMEOUT + CAST_MARGIN);
         assert!(!t.is_waiting());
-        assert!(matches!(t.last, Some(LastResult::Interrupted { id: 1, .. })));
+        assert!(matches!(last(&t), Some(LastResult::Interrupted { id: 1, .. })));
     }
 
     #[test]
@@ -670,7 +693,7 @@ mod tests {
         t.ask.as_mut().unwrap().cast_limit = Some(Duration::from_secs(60));
         t.tick(Instant::now());
         assert!(t.is_waiting());
-        assert!(!t.resolve);
+        assert!(!t.has_ended());
         assert_eq!(t.view(Instant::now()).map(|v| v.state), Some(AskState::Casting));
     }
 
@@ -693,7 +716,7 @@ mod tests {
         let spit = Action { actor: 1, category: 9, arg: 0x74697073, ..Action::default() };
         t.on_action(1, &spit, |_, _| TIMEOUT + CAST_MARGIN);
         assert!(!t.is_waiting());
-        assert!(matches!(t.last, Some(LastResult::Interrupted { kind: Kind::Item, id: 4112, .. })));
+        assert!(matches!(last(&t), Some(LastResult::Interrupted { kind: Kind::Item, id: 4112, .. })));
     }
 
     #[test]
@@ -709,10 +732,10 @@ mod tests {
         };
         t.on_action(1, &start, |_, _| TIMEOUT + CAST_MARGIN);
         assert!(t.is_waiting());
-        assert!(!t.resolve);
+        assert!(!t.has_ended());
         t.on_action(1, &Action { actor: 1, category: 5, arg: 99, ..Action::default() }, |_, _| TIMEOUT + CAST_MARGIN);
         assert!(!t.is_waiting());
-        assert!(matches!(t.last, Some(LastResult::Answered { kind: Kind::Item, id: 99, .. })));
+        assert!(matches!(last(&t), Some(LastResult::Answered { kind: Kind::Item, id: 99, .. })));
     }
 
     #[test]
@@ -739,7 +762,7 @@ mod tests {
         };
         t.on_action(1, &paralyzed, |_, _| TIMEOUT + CAST_MARGIN);
         assert!(!t.is_waiting());
-        assert!(matches!(t.last, Some(LastResult::Interrupted { kind: Kind::Spell, id: 1, .. })));
+        assert!(matches!(last(&t), Some(LastResult::Interrupted { kind: Kind::Spell, id: 1, .. })));
     }
 
     #[test]
@@ -758,7 +781,7 @@ mod tests {
         };
         t.on_action(1, &paralyzed, |_, _| TIMEOUT + CAST_MARGIN);
         assert!(!t.is_waiting());
-        assert!(matches!(t.last, Some(LastResult::Interrupted { kind: Kind::Ability, id: 0x201, .. })));
+        assert!(matches!(last(&t), Some(LastResult::Interrupted { kind: Kind::Ability, id: 0x201, .. })));
     }
 }
 

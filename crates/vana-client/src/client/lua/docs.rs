@@ -1671,7 +1671,7 @@ pub const FUNCS: &[Func] = &[
     Func {
         ns: "actions",
         name: "when_done",
-        doc: "Runs the function once after the current `game.pending()` ask completes: answered (finish packet for spells and weapon skills), interrupted, refused, quiet, or replaced. The argument is {state, kind?, id?, target?, why?}: state is answered, interrupted, refused, quiet, replaced, or idle when nothing was pending.",
+        doc: "Runs the function once after the current `game.pending()` ask completes: answered (finish packet for spells and weapon skills), interrupted, refused, quiet, or replaced. The argument is {state, kind?, id?, target?, why?}: state is answered, interrupted, refused, quiet, replaced, or idle when nothing was pending (also when the client refused the command itself and nothing was sent).",
         params: &[("fn", "function", "")],
         ret: "",
     },

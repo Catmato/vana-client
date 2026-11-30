@@ -1394,7 +1394,7 @@ function actions.stop() end
 ---@param heading number 
 function actions.turn(heading) end
 
---- Runs the function once after the current `game.pending()` ask completes: answered (finish packet for spells and weapon skills), interrupted, refused, quiet, or replaced. The argument is {state, kind?, id?, target?, why?}: state is answered, interrupted, refused, quiet, replaced, or idle when nothing was pending.
+--- Runs the function once after the current `game.pending()` ask completes: answered (finish packet for spells and weapon skills), interrupted, refused, quiet, or replaced. The argument is {state, kind?, id?, target?, why?}: state is answered, interrupted, refused, quiet, replaced, or idle when nothing was pending (also when the client refused the command itself and nothing was sent).
 ---@param fn function 
 function actions.when_done(fn) end
 

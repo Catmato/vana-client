@@ -1314,23 +1314,20 @@ fn fire_pending_idle_waiters(w: &mut World) {
 }
 
 fn fire_pending_when_done(w: &mut World) {
-    let Some(resolved) = w.pending_action.resolved_generation() else {
+    if !w.pending_action.has_ended() {
         return;
-    };
+    }
+    let ended = w.pending_action.take_ended();
     let waiters = std::mem::take(&mut w.lua.pending_waiters);
     let mut leftover = Vec::new();
-    for (mod_id, key, waiter_serial) in waiters {
-        if waiter_serial != resolved {
-            leftover.push((mod_id, key, waiter_serial));
+    for (mod_id, key, serial) in waiters {
+        let Some((_, r)) = ended.iter().find(|(s, _)| *s == serial) else {
+            leftover.push((mod_id, key, serial));
             continue;
-        }
+        };
         let Some(vm) = vm_for_mod(&w.lua.vms, &mod_id) else { continue };
-        if vm.suspended.is_some() {
-            leftover.push((mod_id, key, waiter_serial));
-            continue;
-        }
         lend(vm, w, |vm| {
-            let t = match w.pending_action.result_table(&vm.lua) {
+            let t = match super::pending::Tracker::result_table(&vm.lua, r) {
                 Ok(t) => t,
                 Err(e) => {
                     log::warn!("lua: pending when_done: {e}");
@@ -1341,11 +1338,7 @@ fn fire_pending_when_done(w: &mut World) {
             vm.call(f, t);
         });
     }
-    let done = leftover.is_empty();
     w.lua.pending_waiters = leftover;
-    if done {
-        w.pending_action.clear_resolve();
-    }
 }
 
 pub(super) fn frame(w: &mut World, gu: Option<&super::game_ui::GameUi>) {
@@ -1355,9 +1348,7 @@ pub(super) fn frame(w: &mut World, gu: Option<&super::game_ui::GameUi>) {
     fire_pending_idle_waiters(w);
     let now = std::time::Instant::now();
     w.pending_action.tick(now);
-    if w.pending_action.resolve {
-        fire_pending_when_done(w);
-    }
+    fire_pending_when_done(w);
     let mut host = Host::park(&mut w.lua);
     host.gu = gu.map(|g| g as *const _);
     if !host.started {
@@ -1647,9 +1638,7 @@ pub(super) fn frame(w: &mut World, gu: Option<&super::game_ui::GameUi>) {
             w.lua.pending_idle_waiters.push((mod_id, key));
         }
     }
-    if w.pending_action.resolve {
-        fire_pending_when_done(w);
-    }
+    fire_pending_when_done(w);
     actions::choose_pending(w);
     for line in bind_lines {
         run_line(w, &line, super::textcmd::Mode::Typed, From::Bind { mods: false });
