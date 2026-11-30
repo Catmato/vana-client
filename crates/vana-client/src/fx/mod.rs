@@ -1602,6 +1602,21 @@ impl Effects {
         false
     }
 
+    /// FUN_10084c30 (model vtable +0x298, which a door's XiDoorActor keeps): the first scheduler named `name` in the
+    /// actor's own resource (+0xb4), run with actor1 = the actor and actor2 = `target`; false when there is none. A
+    /// door's resource is the zone file's whole tree (FUN_100ac8e0 gives it the zone's root), not its own folder as
+    /// for `door_scheduler`, and the search (FUN_10072430) goes through the folders in file order.
+    pub fn zone_scheduler(&mut self, actor: u32, target: u32, name: u32) -> bool {
+        let name = name.to_le_bytes();
+        let Some(l) = self.zone_lib else { return false };
+        let Some(s) = self.reg.libs[l].tree.nodes.iter().position(|n| n.kind == kind::SCHEDULER && n.name == name)
+        else {
+            return false;
+        };
+        self.spawn_task((l, s), sched::Who::Actor(actor), sched::Who::Actor(target), None, 1.0, None);
+        true
+    }
+
     /// FUN_100d64d0 / FUN_100d6550: on water near the eye, `i900` from the actor's footstep folder (known from an
     /// earlier frame, +0x800) cloned once on (actor, actor) and left running; off water it goes with its elements.
     /// `folder`: this frame's fses / fser choice (Some(rain)), stored after the check as retail does.
