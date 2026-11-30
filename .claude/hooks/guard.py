@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """PreToolUse guard for agent sessions (rules in AGENTS.md).
 
-Denies: git pushes to master, force pushes (--force-with-lease is allowed).
-Asks first: tag pushes, gh pr merge, merge API calls, gh release changes.
+Denies: force pushes (--force-with-lease is allowed), git push --all / --mirror.
+Asks first: git pushes to master, tag pushes, gh pr merge, merge API calls, gh release changes.
 """
 import json
 import re
@@ -14,7 +14,18 @@ PROTECTED = {"master"}
 SEP = re.compile(r"&&|\|\||[;|\n&()`]|\$\(")
 
 
+ASKS = []
+
+
 def decide(kind, reason):
+    """A deny ends the check at once; an ask waits, so a deny later in the command wins."""
+    if kind == "ask":
+        ASKS.append(reason)
+        return
+    emit(kind, reason)
+
+
+def emit(kind, reason):
     print(json.dumps({"hookSpecificOutput": {
         "hookEventName": "PreToolUse",
         "permissionDecision": kind,
@@ -74,7 +85,7 @@ def check_push(args, cwd):
             decide("ask", f"Pushing tag {dst} needs the maintainer's OK.")
         name = dst.removeprefix("refs/heads/")
         if name in PROTECTED:
-            decide("deny", f"Direct push to protected branch '{name}'. Push a topic branch and open a PR (AGENTS.md).")
+            decide("ask", f"Direct push to '{name}' needs the maintainer's OK. Otherwise push a topic branch and open a PR (AGENTS.md).")
 
 
 def check_bash(cmd, cwd):
@@ -106,6 +117,8 @@ def main():
     cwd = data.get("cwd") or "."
     if tool == "Bash":
         check_bash(inp.get("command", ""), cwd)
+    if ASKS:
+        emit("ask", " ".join(dict.fromkeys(ASKS)))
 
 
 if __name__ == "__main__":

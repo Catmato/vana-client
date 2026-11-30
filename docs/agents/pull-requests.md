@@ -1,7 +1,7 @@
 # Branches, commits and pull requests
 
-- `master` is the only long-lived branch. Work on a topic branch and open a PR into `master`. Pushes to `master`
-  are blocked by the hook.
+- `master` is the only long-lived branch. Work on a topic branch and open a PR into `master`. The hook asks
+  before a push to `master`, which needs the maintainer's OK.
 - One PR per change. Link the issue it closes with "Fixes #N".
 - Commit messages: a short subject, and a body saying why.
 - Keep a PR branch current by merging `master` into it. No rebase or force-push once review has started; the hook

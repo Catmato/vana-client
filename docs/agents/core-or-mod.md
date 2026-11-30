@@ -5,8 +5,7 @@ vana-client is retail-parity first.
 ## Core (Rust): retail behaviour
 
 - Game rules, the protocol, events, motions and cameras match retail ([retail parity](retail-parity.md)).
-- A retail limit that only existed for 2002 hardware (e.g. the 30 fps cap) becomes a setting that defaults to
-  retail.
+- A retail limit that only existed for 2002 hardware (e.g. the 30 fps cap) becomes a setting.
 - Classic UI matches retail wherever possible: its windows are drawn from the game's menu files as the original
   draws them.
 - Modern UI follows retail behaviour but accepts quality-of-life changes. Classic stays the default and Modern work
@@ -17,7 +16,8 @@ vana-client is retail-parity first.
 
 - Security, performance and graphics modernisation may go beyond retail in core, once the maintainer has cleared
   the change.
-- Graphics beyond retail are config settings, off by default; players choose what to enable at runtime.
+- Graphics beyond retail are config settings players change at runtime. The maintainer decides each default; don't
+  change an existing one to match retail.
 
 ## Mods: features retail doesn't have
 
