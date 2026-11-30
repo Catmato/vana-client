@@ -179,6 +179,15 @@ mod tests {
         assert!(fx.zone_scheduler(1, 1, super::four("open")));
         assert!(fx.zone_scheduler(1, 1, super::four("clos")));
         assert!(!fx.zone_scheduler(1, 1, super::four("into")));
+        // Ops 0x53 / 0x50 on the door: the task of that scheduler on (door, target).
+        let open = super::four("open");
+        assert!(fx.zone_scheduler_running(1, None, open) && fx.zone_scheduler_running(1, Some(1), open));
+        assert!(!fx.zone_scheduler_running(1, Some(2), open) && !fx.zone_scheduler_running(2, None, open));
+        assert!(!fx.zone_scheduler_running(1, None, super::four("into")));
+        fx.stop_zone_scheduler(1, 2, open);
+        assert!(fx.zone_scheduler_running(1, None, open));
+        fx.stop_zone_scheduler(1, 1, open);
+        assert!(!fx.zone_scheduler_running(1, None, open) && fx.zone_scheduler_running(1, None, super::four("clos")));
         // The folder search finds them for `_gi0` alone.
         assert!(fx.door_scheduler(1, super::four("_gi0"), super::four("open")));
         assert!(!fx.door_scheduler(1, super::four("_gi1"), super::four("open")));
