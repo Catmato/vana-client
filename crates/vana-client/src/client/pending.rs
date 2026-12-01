@@ -177,8 +177,6 @@ impl Tracker {
                     } else {
                         self.resolve_answered();
                     }
-                } else if matches_status_interrupt(ask, a) {
-                    self.resolve_interrupted();
                 }
             }
             AskState::Casting if matches_finish(ask, a) => {
@@ -386,19 +384,6 @@ const SKILL_INTERRUPT_ANIM: u16 = 508;
 
 fn is_skill_interrupt_finish(a: &Action) -> bool {
     a.targets.first().and_then(|t| t.results.first()).is_some_and(|r| r.animation == SKILL_INTERRUPT_ANIM)
-}
-
-/// Status-driven finish that should resolve as `interrupted` (spell names the id; JA paralyze uses actionid 0).
-fn matches_status_interrupt(ask: &Ask, a: &Action) -> bool {
-    if !is_skill_interrupt_finish(a) {
-        return false;
-    }
-    match ask.kind {
-        Kind::Spell => a.category == 4 && packet_matches(ask, a),
-        Kind::Ability => matches!(a.category, 6 | 14 | 15),
-        Kind::Ws => a.category == 3 && packet_matches(ask, a),
-        Kind::Item => false,
-    }
 }
 
 /// A start category without "ca" ("sp" / "spit") for the ask's kind: the started action was interrupted.
@@ -766,22 +751,24 @@ mod tests {
     }
 
     #[test]
-    fn ability_paralyze_finish_is_interrupted() {
+    fn paralyzed_swing_leaves_ability_ask() {
+        // LSB's AbilityParalyzed and AttackParalyzed send the same packet (category 4, no id, animation 508), so it
+        // can't end an ability ask; a paralyzed ability ends `quiet`.
         let mut t = Tracker::default();
-        t.start(Kind::Ability, 0x201, 1);
+        t.start(Kind::Ability, 0x201, 2);
         let paralyzed = Action {
             actor: 1,
-            category: 6,
+            category: 4,
             arg: 0,
             targets: vec![ActionTarget {
-                id: 1,
+                id: 2,
                 results: vec![ActionResult { animation: SKILL_INTERRUPT_ANIM, message: 84, ..ActionResult::default() }],
             }],
             ..Action::default()
         };
         t.on_action(1, &paralyzed, |_, _| TIMEOUT + CAST_MARGIN);
-        assert!(!t.is_waiting());
-        assert!(matches!(last(&t), Some(LastResult::Interrupted { kind: Kind::Ability, id: 0x201, .. })));
+        assert!(t.is_waiting());
+        assert!(!t.has_ended());
     }
 }
 
