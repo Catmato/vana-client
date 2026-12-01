@@ -25246,4 +25246,12 @@ lifecycle as read for them, and where ours raises each.
   itself, where retail runs FUN_100ae3f0 before the next zone loads.
 - An event that never loads raises neither: one a zone change drops while it waits for its actors, and one whose
   zone file has no script (ours answers that with a 0x05B at once).
-- Test: client::lua::tests::event_start_and_end_reach_the_mods. Not seen in game yet.
+- Test: client::lua::tests::event_start_and_end_reach_the_mods.
+- Seen in game (the user, 2026-12-01, with Mod Dev Utils' /evlog; each id, zone and actor is the one in the client's
+  own "event start:" line): a plain talk (zone 257 event 0x22d, cancelled = false); an event with parameters and
+  menus (0x21fc, a home point: Escape on the menu gives cancelled = true, an option cancelled = false, and a warp
+  gives event_end before zone_change, the script having ended first); a zone-in event (zone 280 event 0x3e8: actor
+  is our own id and event_start comes after zone_change); a reload of the mod during an event (no second
+  event_start, one event_end). Not seen: a cancel by s2c 0x052 mode 2, the idle ending, a zone change that drops a
+  running event, and Host::stop with an event running (the user's /logout and /shutdown during an event did not log
+  out).

@@ -28,7 +28,7 @@ Built (client/lua/, modern/modwin.rs), each checked live:
     weather, party, items
   - from packets: `chat_message`, `action` (0x028 decoded), `battle_message`
   - `event_start` / `event_end`: an event (cutscene, NPC talk) begins its script / is over, with whether it was cut
-    short (unit-tested; not checked live yet)
+    short (unit-tested; seen in game 2026-12-01)
   - `settings_changed`
 - **State:**
   - `game.player`, `entity` / `entities` / `target` (ourselves included; race, model, look, party flags), `party`,
