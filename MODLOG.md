@@ -25250,3 +25250,13 @@ the door's entity (0x11010b3); no door op (0x4c / 0x4d / 0x4f / 0x8e / 0x8f) and
 - Test: client::doors::tests::castle_hall_door_schedulers (area 584: `_gi0`, `_gi1`, `_gi2` with two parts each; one
   'open' / 'clos' pair in the file, in `_gi0`'s folder; running and stop by pair). Seen in game: the hall's doors
   open and close in event 0x5dc. The wait and the stop are not seen in game yet.
+
+## Modern UI on macOS: Hiragino Sans before Hiragino Sans GB (2026-12-01)
+
+- User report (macOS): a line ending in a music note (zone 261 message 8317, "...hope to die!" then U+266A) drew
+  a missing-glyph box in the modern chat.
+- Ours, not retail's: the modern interface's faces (Fira Sans and egui's own) have no U+266A, and the only macOS
+  entry of modern/theme.rs `CJK` was `Hiragino Sans GB.ttc`, a Chinese face without it. `ヒラギノ角ゴシック W3.ttc`
+  (Hiragino Sans, the Japanese face macOS ships beside it) has the symbol and the kana and kanji, and is now tried
+  first; GB stays after it.
+- Checked with CoreText (the face's character set) and seen in game: the line ends in the note.
