@@ -650,6 +650,11 @@ impl Runtime {
         self.done
     }
 
+    /// The event ends cancelled (DAT_104881e4): its c2s 0x05B carries option 0x40000000 (FUN_100a0660).
+    pub fn cancelled(&self) -> bool {
+        self.cancelled
+    }
+
     pub fn message_open(&self) -> bool {
         self.window == 1
     }

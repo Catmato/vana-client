@@ -25190,3 +25190,60 @@ Settings > Graphics > Upscaling (config `upscaler` 0 off / 1 FSR / 2 external, `
   axes 0x79 / 0x7a / 0x7c get them, Y turned up positive as lx .. ry (padsin's default puts -lY on slot 23, so the
   game's is down positive). And `map`: the XInput buttons on slots 0 (confirm), 3 (cancel) and 1 (menu) of padsin,
   by name. A DirectInput device is not given to mods, as its buttons.
+
+## Mod events event_start / event_end (ours, not retail; 2026-11-30)
+
+FFXiMain 30261102_0. Two Lua events for the mods; retail has nothing like them. What follows is retail's event
+lifecycle as read for them, and where ours raises each.
+
+- The start packets' handlers are registered in FUN_10094190: 0x32 FUN_100a0200, 0x34 FUN_100a02d0, 0x33
+  FUN_100a03c0 (and 0x52 FUN_100a2050). Each refuses a second event while DAT_10488ff8 is set (group 9 message 0x81)
+  and anything outside game mode 0x60, then sets DAT_10488ff8 = 1, stores Mode | 0x2000 (DAT_10480cf0) and calls the
+  init FUN_100aed00 (0x100a0296 / 0x100a0381 / 0x100a04d4) with EventNum, EventPara, EventNum2 and the current zone
+  (S+0x3c40a). After it: DAT_1048712c = EventNum, DAT_10480cea = EventPara, DAT_10481c54 = UniqueNo, DAT_104840ca =
+  ActIndex.
+
+  | Packet | UniqueNo | ActIndex | EventNum | EventPara | Mode | EventNum2 | EventPara2 | Other |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | 0x032 | @4 | @8 | @0xa | @0xc | @0xe | @0x10 | @0x12 | |
+  | 0x034 | @4 | @0x28 | @0x2a | @0x2c | @0x2e | @0x30 | @0x32 | num[8] @8 -> DAT_104899b0 |
+  | 0x033 | @4 | @8 | @0xa | @0xc | @0xe | (EventNum) | (0) | String[4][16] @0x10; Data[8] @0x50 -> DAT_104899b0 with Mode & 8 |
+
+- A zone-in event comes with the 0x00A: FUN_10094190 sets DAT_10488ff8 = 1 while S+0x40e40 is not 0 (0x10095345),
+  and FUN_10096640 then calls FUN_100aed00 (0x100967dd) with S+0x40e40 / +0x40e42 / +0x40e3e, Mode from S+0x40e44 as
+  sent, on our own entity (DAT_10481c54 = its +0x78, DAT_104840ca = DAT_1048712a), and zeroes S+0x40e40.
+- FUN_100aed00 clears DAT_104819a5 (loaded), DAT_10481672 (end asked), DAT_10481aa0 and DAT_104881e4 (cancelled)
+  among the event's state. Each frame FUN_10096640 calls FUN_100aea40 (0x10096866) while DAT_10488ff8 is set and
+  DAT_104819a5 is not 1, and stores its result there: 1 once the event's files are in (FUN_100aec60 / FUN_100ae350),
+  FUN_100aeea0 passes and no bound entity (+0x120 bit 7) is left with its body's +0x25b clear.
+- The end is asked by DAT_10481672 = 1. Alone: op 0x21 (FUN_100b34e0). With DAT_104881e4 = 1, a cancel: s2c 0x052
+  mode 2 for this event (FUN_100a2050 keeps the id in DAT_10486728 and sets DAT_104840d0; FUN_10096640 takes it at
+  0x10096a99 once DAT_104819a5 is set, 0x10096ad5), FUN_10124f00(0x3e, 0xf, 1, -1) while the event is loaded, allows
+  it (DAT_10486c20) and has no message window (DAT_104893b8 == 0), 0x10096c79 *(inf: the cancel key; FUN_10124f00 not
+  read)*, op 0x23 with DAT_104893b8 == 2 (FUN_100b2dd0: the message window was cancelled) and op 0x25 when its choice
+  returns 0xff (FUN_100b2940).
+- With DAT_10481672 set and DAT_10481aa0 back to 0, FUN_10096640 calls FUN_100ae960 (0x10096af4): FUN_100a0660
+  builds the c2s 0x05B {UniqueNo @4 = DAT_10481c54, option @8, ActIndex @0xc = DAT_104840ca, mode @0xe = 0, EventNum
+  @0x10 = DAT_1048712c, EventPara @0x12 = DAT_10480cea}; the option is 0x40000000 under DAT_104881e4, else
+  DAT_104899ac. FUN_100ae3f0 runs (0x100ae972) only when FUN_100a0660 returned 1 (the packet was made): the event's
+  end, which clears DAT_10488ff8 (0x100ae82b) and DAT_104819a5 (0x100ae87b).
+- FUN_100ae3f0 has one other caller: FUN_10093b70 (0x10093be1), the field's teardown, while DAT_10488ff8 is set.
+  FUN_10093b70 is reached through FUN_10014c90 from the main state machine FUN_10011a00's states 0xb (FUN_100149b0,
+  0x10012147; it goes on to state 4, the next zone's load), 0xc (FUN_10014a20, 0x10012164) and 0xd (FUN_10014a30,
+  0x100121b6, game mode 0xa0), and through FUN_10014c10 (from FUN_100013c0 and FUN_10001520, not followed) *(inf:
+  0xb is the zone change and 0xd the logout; the states were not followed further)*. So an event still running when
+  the field is left ends there, without FUN_100ae960: no c2s 0x05B. The next field's init (FUN_10093720, from states
+  6 to 9) clears the flags again.
+- Ours: `event_start(id, zone, actor)` is raised in client/event.rs `begin`, where `World::event` becomes Some: the
+  point FUN_100aea40 returns 1, not the packet's arrival. `id` / `zone` / `actor` are EventPara / EventNum / UniqueNo.
+  `event_end(id, zone, cancelled)` is raised at the top of `finish` (our FUN_100ae3f0); `cancelled` is the VM's flag
+  (as DAT_104881e4: the 0x05B's option 0x40000000), and true for our idle ending (every thread ended without op
+  0x21: we send the 0x05B with 0x40000000 after the server's release or 10 s; retail has no such ending).
+- A zone change: ours drops the event when the next zone's 0x00A comes (`event::drop_on_zone`), not at the teardown,
+  and without `finish`; `event_end` is raised there with cancelled = true (ours: retail's cancel flag is not set by
+  the teardown). At logout Host::stop gives the mods the `event_end` before `logout`. Not changed here: ours holds
+  the event from the 0x00B to the 0x00A (game.event() stays non-nil until then) and the zone-in resets what it needs
+  itself, where retail runs FUN_100ae3f0 before the next zone loads.
+- An event that never loads raises neither: one a zone change drops while it waits for its actors, and one whose
+  zone file has no script (ours answers that with a 0x05B at once).
+- Test: client::lua::tests::event_start_and_end_reach_the_mods. Not seen in game yet.
