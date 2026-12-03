@@ -25375,9 +25375,11 @@ are skipped (test help_zone_only_for_a_zone).
 - dat/npc.rs `weapon_ops` (the hides `init` leaves, seeded on a new actor until `init` itself runs) followed op 0x3b
   calls only; it follows op 0x57 too (the named scheduler on the task's own actor, fx/tasks.rs), which is how
   Iroha's `init` reaches its hides.
-- Test: dat::npc::tests::iroha_init_hides_both_weapons. Seen in game with an earlier form of the change (`init`
-  again only when the model file changed): neither weapon is drawn in the scene. `remake_look` itself is not seen
-  in game yet. `npc-shot` draws every mesh and cannot show it.
+- Test: dat::npc::tests::iroha_init_hides_both_weapons. It reads Iroha's model from the game files and returns
+  early without them, so CI does not run it. Seen in game (the user, 2026-12-01, a local LSB, `!cs 34` in zone 261),
+  with `remake_look`: both actors are made anew when dressed, each new model's `init` runs, and neither weapon is
+  drawn in the scene. An earlier form of the change (`init` again only when the model file changed) showed the
+  same. `npc-shot` draws every mesh and cannot show it.
 
 ## Event op 0xb5 0: the actor's name is the string's text (2026-12-01)
 
@@ -25385,8 +25387,9 @@ are skipped (test help_zone_only_for_a_zone).
   speaker was empty (" : Master..."). Both actors are blank model-52 NPCs without a name of their own (retail's
   0x00E for them carries none); each one's `event_0022` names it: op 0xb4 0 puts "Iroha" / "Balamor" in a string
   variable and op 0xb5 0 gives it to the actor.
-- Retail (Ghidra, FFXiMain 30261102_0): op 0xb5 is FUN_100b10f0. Sub 0, when the VM's own actor exists:
-  FUN_10093430(FUN_100af960(2)), then pc += 4; every sub ends the frame (+0x25a = 1), and no other sub advances.
+- Retail (Ghidra, FFXiMain 30261102_0): op 0xb5 is FUN_100b10f0. Sub 0 calls FUN_10093430(FUN_100af960(2)) when
+  the VM's own actor exists, and advances pc by 4 whether or not it does; every sub ends the frame (+0x25a = 1), and
+  no other sub advances.
   FUN_100af960 -> FUN_100af970(arg, 0): the variable at u16@2 (locals below 0x50, zone 0x1000.., memorize 0x1100..,
   0x1700..) as 16 bytes, the last one zeroed. FUN_10093430: unless the entity's +0x210 is set (a Monstrosity name),
   24 bytes go to its name +0x7c and +0x94 = 0.
