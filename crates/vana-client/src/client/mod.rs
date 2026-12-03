@@ -12160,8 +12160,7 @@ impl App {
                     }
                     world.my_index = index;
                     world.party.refresh_self(char_id, index, &name, zone);
-                    world.event = None;
-                    world.event_pending = None;
+                    event::drop_on_zone(world);
                     // The event's target-window mode (op 0xb4 sub 2) goes with the event.
                     world.target_event = None;
                     // A zone-in drops the event without its tail (FUN_100ae960), so undo op 0x46 sub 1 here too:
