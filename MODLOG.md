@@ -25331,3 +25331,13 @@ found no name and showed none, as retail shows none; only the error line was our
   slot 2 and zeroes +0xb4 / +0xb8), and FUN_101fa9e0 and FUN_101fab40 (mode 6's -1 and its name per point).
 Ours: `MapWin::help_zone` is none for a zone under 0 (illustrations and region maps), so the lookup and its error
 are skipped (test help_zone_only_for_a_zone).
+
+## Modern UI on macOS: Hiragino Sans before Hiragino Sans GB (2026-12-01)
+
+- User report (macOS): a line ending in a music note (zone 261 message 8317, "...hope to die!" then U+266A) drew
+  a missing-glyph box in the modern chat.
+- Ours, not retail's: the modern interface's faces (Fira Sans and egui's own) have no U+266A, and the only macOS
+  entry of modern/theme.rs `CJK` was `Hiragino Sans GB.ttc`, a Chinese face without it. `ヒラギノ角ゴシック W3.ttc`
+  (Hiragino Sans, the Japanese face macOS ships beside it) has the symbol and the kana and kanji, and is now tried
+  first; GB stays after it.
+- Checked with CoreText (the face's character set) and seen in game: the line ends in the note.
