@@ -5928,6 +5928,8 @@ fn mogdoor_pick(w: &mut World) {
 fn leave_room(w: &mut World, mode: u8) {
     let Some(r) = w.myroom else { return };
     w.leaving_room = true;
+    // DAT_10482f18 = 1 at the choice: no walking (or 0x015) through the swing.
+    w.control_lock = Some((Instant::now(), myroom::DOOR_ID));
     let bit = myroom::exit_bit(&r);
     let send: doors::Then = Box::new(move |w: &mut World| {
         let _ = w.net.commands.send(NetCommand::MyRoomExit { bit, mode });

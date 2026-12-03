@@ -25413,7 +25413,9 @@ are skipped (test help_zone_only_for_a_zone).
   clears it. The countdown runs only after a scheduler was found, so with no open scheduler +0x880 never runs.
 - The exit: the menu's choice (FUN_101d6540) and the prompt's Yes (LAB_101d5f90) set door +0x880 (LAB_101d6190 /
   LAB_101d5f70) and call FUN_100ad1e0(0). They also set DAT_106631d0 (the door no longer talks; ours
-  leaving_room) and DAT_106218e6 / DAT_10482f18 (not copied; FUN_1008aec0 sets the latter again). The callback sends c2s 0x05E 'zmrq' through FUN_1008aec0 (mode from the menu
+  leaving_room) and DAT_10482f18, the control lock (ours control_lock on the door, taken in leave_room, so no walk
+  or c2s 0x015 through the swing; released by the zone change). DAT_106218e6 is set too (not copied: only ever
+  written, no direct read found). The callback sends c2s 0x05E 'zmrq' through FUN_1008aec0 (mode from the menu
   +0x15, or 0 from the prompt). So the request goes out when the swing ends, 63 ticks in every nation's room
   (60 in Whitegate's).
 - Ours: the door entity has door = `_720` (myroom::DOOR), so it uses the shared door path: client/doors.rs open /
