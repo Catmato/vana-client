@@ -25315,3 +25315,19 @@ lifecycle as read for them, and where ours raises each.
   event_start, one event_end). Not seen: a cancel by s2c 0x052 mode 2, the idle ending, a zone change that drops a
   running event, and Host::stop with an event running (the user's /logout and /shutdown during an event did not log
   out).
+
+## Event maps under zone 0 have no place name (2026-12-01)
+
+FFXiMain 30261102_0. Seen in Western Adoulin's event 0x8: three illustrations (zones -100, -101, -102), each logging
+"no place name (group 0x14) for zone 65436" (65435, 65434). Nothing was wrong on screen: we took the zone as a u16,
+found no name and showed none, as retail shows none; only the error line was ours.
+- FUN_101fb060 (the map's open, every mode) calls FUN_101f9970 with the zone as the signed short at +0x100.
+- FUN_101f9970 asks FUN_101cd1e0(zone, 1) (group 0x14 through FUN_101544f0) and writes +0xb4 (and 0 to +0xb8) only
+  when a name comes back.
+- FUN_101544f0 goes to FUN_10258ee0 when group 0x14's object at 0x10579800 holds data (an unsigned test of the
+  index against the count) and to FUN_10154690 otherwise (`-1 < index`): an index under 0 gives nothing either way.
+- FUN_101f01a0 gives helpwind slot 2 its text (FUN_1013b720(text, 2)) only for a +0xb4 that is not 0; -1 clears
+  the slot. The other writers of +0xb4: FUN_101efb50 (a method in the frame's vtable; sets +0x14 bit 0x40, clears
+  slot 2 and zeroes +0xb4 / +0xb8), and FUN_101fa9e0 and FUN_101fab40 (mode 6's -1 and its name per point).
+Ours: `MapWin::help_zone` is none for a zone under 0 (illustrations and region maps), so the lookup and its error
+are skipped (test help_zone_only_for_a_zone).
