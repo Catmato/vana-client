@@ -2915,8 +2915,9 @@ pub fn update(w: &mut World, dt: f32) {
             close_msg(&mut live.st, &mut live.rt, w);
         }
     }
-    // FUN_10136cd0: under the auto-advance the rem sends message 5 every frame: each waiting page goes on (SE 0015);
-    // the message's close clears it (FUN_10136ab0).
+    // FUN_101380d0 (the message window's update): under the auto-advance (the window's +0x60, set by op 0xb4 5) it
+    // sends itself message 5 every update, so each waiting page goes on (SE 0015). The window's close clears it
+    // (FUN_10137eb0 -> FUN_10137900), which is when its list has emptied or the event ends: `close_msg`.
     if live.st.auto_advance
         && let Some(m) = live.st.msg.as_mut().filter(|m| m.waits_key())
     {
@@ -2988,13 +2989,15 @@ pub fn update(w: &mut World, dt: f32) {
 /// goes on only when none is left: FUN_100b2dd0 yields while DAT_104893b8 is 1, and FUN_10127e00, which takes
 /// one entry off a log window's list, zeroes it only once that list is empty.
 fn close_msg(st: &mut State, rt: &mut Runtime, w: &mut World) {
-    st.auto_advance = false;
     for a in w.actors.values_mut().filter(|a| a.mouth.is_some()) {
         a.mouth_off();
     }
     let mouth = st.next_msg();
     start_mouth(w, mouth);
     if st.msg.is_none() {
+        // The window closes with its last message, and the auto-advance with the window (FUN_10137900 from the
+        // close FUN_10137eb0): it holds over the messages that wait behind one another.
+        st.auto_advance = false;
         rt.close_message();
     }
 }

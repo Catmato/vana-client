@@ -25430,10 +25430,42 @@ are skipped (test help_zone_only_for_a_zone).
   retail's list and the windows' own lists is ours.
 - A speaker's mouth starts when its message shows, not when the script makes it (ours: the close of the message
   before it stops every mouth).
-- Not settled from the decompile: how the log window pages several entries it holds at once (FUN_10127d80 and the
-  list FUN_10127e00 pops), so whether retail shows such lines one page after another or together; and how many
-  ticks pass between op 0x21 and FUN_100ae3f0, so which of a script's last lines are still in the first list
-  then. *(inferred: ours hands on every line not yet logged.)*
+- The windows, read after the first version of this entry (the two message windows `menu_rem4line` /
+  `menu_rem4li2`, their managers at DAT_104e3308 / DAT_104e330c):
+  - FUN_10129090 hands an entry to both managers (FUN_10127d80). Its first page is put into the window's one list
+    of lines at once (FUN_10128050 -> FUN_10137a70), whatever entry is current, and written to the chat log then
+    (FUN_10137a70's own FUN_10129090 call). The window draws four lines from its cursor (FUN_10137f40). So several
+    entries handed over together are in the window together and in the log at once: retail does not page entry by
+    entry.
+  - What a page waits for (a key, a time) is the manager's (+0x20, +0x28), not the entry's, written by the page
+    last parsed (FUN_101280f0). The key (FUN_10127d10) or the timer (FUN_10127d30, from the window's update
+    FUN_101380d0) moves on through FUN_10127f20: the current entry's next page, or the next entry (FUN_10127e00),
+    and the window closes when the list is empty.
+  - Ours differs here on purpose: one whole message has the window at a time and each waits for its own key or
+    time, in the order made. The log gets the same lines in the same order; on screen, lines retail would show
+    together come one after another. Retail's consequence that a later entry's page changes what an earlier one
+    waits for is not ours.
+  - The auto-advance (op 0xb4 5, FUN_100b0a00) is each window's +0x60, sent as message 5 on every update
+    (FUN_101380d0). It is cleared by op 0xb4 5 1, and by FUN_10137900 from the window's close (FUN_10137eb0), which
+    runs when the manager's list has emptied (FUN_10127e00) or at the event's end (FUN_10129330): not when one
+    message closes with others behind it. Ours cleared it at every message's close, the same thing while there
+    was one message; it is now cleared when the last one closes. event.rs named FUN_10136cd0 / FUN_10136ab0 for
+    this, which are another class's code in this build.
+- The event's end. Op 0x21 (FUN_100b34e0) sets DAT_10481672 and DAT_10481aa0 = 1 and yields. In FUN_10096640 the
+  order is: the DAT_10481aa0 steps (1 -> 2 -> 0, held while an actor's end handler is pending, FUN_100bd0e0); the
+  actors' scripts; FUN_100ae960 -> FUN_100ae3f0 once DAT_10481aa0 is 0; then FUN_10093e30 -> FUN_100c33d0.
+  FUN_100c3480 only arms an entry on its first call and hands it over on a later one. So lines said in the tick
+  of op 0x21 are still in the first list when the event ends the frame after, and are handed to the windows
+  after it: they outlive the event, as ours. Where the end waits (an end handler, the c2s 0x05B not yet sent)
+  they reach the windows first and FUN_10129330 clears the windows, but their first pages are in the log by
+  then. Either way the lines reach the log, as with ours handing on every line not yet logged.
+- Unread, and it is the reading that is missing, not the code: how a message of several pages moves the window's
+  cursor against the four-line step (FUN_10137960, called from FUN_10163b30, and the class at vtable 0x10334b40);
+  and the caller of FUN_10096640 (0x100106cc), so "once a frame" is from its use of the frame's time. Neither
+  bears on what this change does.
 - dat/event_ops.rs named FUN_100b0470 / FUN_100b0570 / FUN_100b1140 and DAT_10475800 for ops 0x1d / 0x48 / 0x23,
   which are other code in this build; the three descriptions now name the functions above.
-- Tests: client::event::tests::messages_wait_in_order, unwaited_lines_outlive_the_event. Not seen in game yet.
+- Tests: client::event::tests::messages_wait_in_order, unwaited_lines_outlive_the_event.
+- Seen in game: the Ephemeral Moogle's two
+  lines, then one "You have stored ..." line per element traded, in the script's order, with the right totals;
+  dialogue paged with a key and a cancelled one as before.
