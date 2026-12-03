@@ -25395,3 +25395,45 @@ are skipped (test help_zone_only_for_a_zone).
   event_vm.rs now has an arm for sub 0 that reads the string (str_at, decode_sjis) and ends the frame.
 - Test: event_vm::tests::actor_name_b5_is_the_string. `event-run 261 0x22` prints `op b5.0 npc1fc [Name("Iroha")]`.
   Seen in game: the scene's lines read "Balamor : ..." and "Iroha : ...".
+
+## Event messages queue: lines said back to back are all shown (2026-12-03)
+
+- User report: trading crystals to the Ephemeral Moogle (Mog Garden, zone 280, event 0x445) showed its two spoken
+  lines and none of the "You have stored ..." lines retail shows after them. The script's loop prints one of
+  messages 8808 / 8809 per element with op 0x48, with no op 0x23 between them, and ends the event (op 0x21) in the
+  same tick.
+- Ours kept one event message: a new one replaced the one still up, and a line reaches the log only when the HUD
+  draws its page. So every such line but the last was replaced before it was drawn, and the last ended with its
+  event.
+- Retail (Ghidra, FFXiMain 30261102_0):
+  - Op 0x1d is FUN_100b2100 and op 0x48 FUN_100b2200 (both set DAT_104893b8 = 1 and format the text with
+    FUN_100964a0); they hand it to FUN_100ad5e0 / FUN_100ad660. Those make a 0x1304-byte message (FUN_100c2e20)
+    when the list's +8 is set (FUN_100c3210), and FUN_100c3300 wraps it in a 100-byte entry (FUN_100c3060) that FUN_100c3260 puts
+    at the tail of a list: head and tail at DAT_1048b4a8 (FUN_100c3190), next +0x5c, prev +0x60. Nothing is
+    replaced.
+  - FUN_100c33d0 walks that list from the head (called by FUN_10096640 -> FUN_10093e30, not by the event VM): each
+    entry's message goes through states 0 to 2 (FUN_100c2fb0 / FUN_100c2fc0, around FUN_100c1190 and
+    FUN_100c1650), then FUN_100c3480 hands it to the log window (FUN_10129090) or to FUN_100c3170 and returns 1,
+    and FUN_100c3290 takes it off the list. Entries go in list order.
+  - Op 0x23 is FUN_100b2dd0: it goes on when DAT_104893b8 is 0, yields at 1, and at 2 ends the event as cancelled
+    (DAT_104881e4 = 1). FUN_10127e00 takes one entry off a log window's list and zeroes the flag only when that
+    list is empty; FUN_10127e90 empties a list and zeroes it; the event's start (FUN_100aed00) zeroes it.
+  - The event's end FUN_100ae3f0 calls FUN_100ae3a0 -> FUN_10129330: FUN_10127e90 on both log windows and
+    DAT_104893b8 = 2. It does not touch the DAT_1048b4a8 list: FUN_100c3220, which frees it, is called only from
+    FUN_10093b70 (the teardown that deletes every entity). So a message made in the event's last ticks and not yet
+    handed to a window is handed over after the event.
+- Ours now: `State::queued` in client/event.rs holds the messages made while one is up, oldest first; the close of
+  the open one shows the next, and the script's op 0x23 goes on only when none is left. At the event's end the
+  messages none of whose pages reached the log go to `loose_msgs` (the lines the server sends outside an event,
+  s2c 0x03B), after that queue's own clearing, and are shown and logged from there under the event's actor. A
+  message with a page already logged ends with its event, as before. One queue of whole messages in place of
+  retail's list and the windows' own lists is ours.
+- A speaker's mouth starts when its message shows, not when the script makes it (ours: the close of the message
+  before it stops every mouth).
+- Not settled from the decompile: how the log window pages several entries it holds at once (FUN_10127d80 and the
+  list FUN_10127e00 pops), so whether retail shows such lines one page after another or together; and how many
+  ticks pass between op 0x21 and FUN_100ae3f0, so which of a script's last lines are still in the first list
+  then. *(inferred: ours hands on every line not yet logged.)*
+- dat/event_ops.rs named FUN_100b0470 / FUN_100b0570 / FUN_100b1140 and DAT_10475800 for ops 0x1d / 0x48 / 0x23,
+  which are other code in this build; the three descriptions now name the functions above.
+- Tests: client::event::tests::messages_wait_in_order, unwaited_lines_outlive_the_event. Not seen in game yet.
