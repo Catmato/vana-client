@@ -25341,3 +25341,40 @@ are skipped (test help_zone_only_for_a_zone).
   (Hiragino Sans, the Japanese face macOS ships beside it) has the symbol and the kana and kanji, and is now tried
   first; GB stays after it.
 - Checked with CoreText (the face's character set) and seen in game: the line ends in the note.
+
+## A look an event sets makes the model anew: its `init` runs again (2026-12-01)
+
+- User report: in zone 261's event 0x22 Iroha's bow and Balamor's hammer lay at their feet through the scene.
+  Their models (2449, file 52744; 2742, file 53037) each have `wep3` / `wep4` meshes bound to carry bones that rest
+  on the ground, and the model's own `init` hides them: Balamor's with op 0xa3 on 3 and 4, Iroha's by starting
+  `w4of` / `w3of` with op 0x57 (each an op 0xa3). An event shows them with `w3on` / `w4on`; this one does not.
+- Retail (Ghidra, FFXiMain 30261102_0). Op 0xb6 (FUN_100b1150) subs 0..0xe on the event actor, and 0x16 on the
+  player, store the new look words, mark what changed (+0xf4, +0x120 bit 0) and set +0x130 bit 17. FUN_10095dd0:
+  when FUN_10095850 allows and something is marked, bit 17 is cleared, FUN_10092900 runs and the marks are cleared.
+  FUN_10095850 holds a look back while the actor is busy (+0x11c, +0xf2 >= 1, +0x120 bits 7 / 8, statuses 4, 0x1a..
+  0x1f, 0x2c, 0x31, +0x12c bit 5) but returns 1 at once for SubKinds 6 / 7 / 8 and for +0x130 bit 17: an event's
+  look is never held. FUN_10092900 frees the riding animal (FUN_10092870, +0xa4), the +0xa8 object (FUN_10092800),
+  the ten +0xac slots (FUN_10092760 / FUN_10092780), +0xcc and +0xd0 (FUN_10092710 / FUN_100926c0), then the model
+  (+0xa0, +0x120 bit 9 off). FUN_1008f740 makes a model for an entity without bit 9 and clears +0x128 bits 29 and
+  31 (`& 0x5fffffff`); FUN_1008c480 plays `init` when bit 29 is clear and sets it, and bit 31 gates the weapon glows
+  (FUN_100cf100). Nothing else clears bit 29. So every look change gives a new model whose hide bytes start clear
+  and whose `init` runs.
+- Ours played `init` once per entity (Entity::init_done) and swapped a changed look in under the same actor
+  (Actor::next, adopt without a seed), so an event actor that started as the blank model 52 never ran the `init` of
+  the model it was dressed in.
+- Now: a look set by op 0xb6 on an actor other than the player goes through client/event.rs `remake_look`:
+  free_model (the model, its riders and what ran on them; init_done cleared) and a new actor that loads the look, so
+  `init` runs and the hides are seeded from it. What retail keeps on the entity and ours on the actor is carried
+  over (+0x204 scale, +0xdc / +0xe0 speeds, +0x168 face motion, +0x130 bits 5..6, +0x128 bit 7).
+- **Left different from retail on purpose.** Retail does the same for a look the server sends: that is the gear-swap
+  blink (the character gone until its files load, faded in from 0, dropped as a target, what ran on it ended). Ours
+  keeps the swap for those looks so a gear change does not blink; fx/tasks.rs and fx/equip.rs imitate the parts that
+  show (the changed files' tasks end, `!in?` runs again). Following retail there would also need the state our
+  Actor holds for the entity moved off it, and the +0xac slots, +0xcc and +0xd0 named. The player's own look in an
+  event (sub 0x16) keeps the swap too *(not followed)*.
+- dat/npc.rs `weapon_ops` (the hides `init` leaves, seeded on a new actor until `init` itself runs) followed op 0x3b
+  calls only; it follows op 0x57 too (the named scheduler on the task's own actor, fx/tasks.rs), which is how
+  Iroha's `init` reaches its hides.
+- Test: dat::npc::tests::iroha_init_hides_both_weapons. Seen in game with an earlier form of the change (`init`
+  again only when the model file changed): neither weapon is drawn in the scene. `remake_look` itself is not seen
+  in game yet. `npc-shot` draws every mesh and cannot show it.

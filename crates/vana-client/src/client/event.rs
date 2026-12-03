@@ -832,7 +832,7 @@ impl LiveHost<'_> {
         if model_npc && sub == 0 {
             let source = super::Source::Npc(NpcLook::Model(v(0)));
             if cur.is_none_or(|c| format!("{c:?}") != format!("{source:?}")) {
-                self.w.event_looks.push((id, source));
+                remake_look(self.w, id, source);
             }
             return;
         }
@@ -899,7 +899,7 @@ impl LiveHost<'_> {
             _ => return,
         };
         if cur.is_none_or(|c| format!("{c:?}") != format!("{source:?}")) {
-            self.w.event_looks.push((id, source));
+            remake_look(self.w, id, source);
         }
     }
 
@@ -3266,6 +3266,34 @@ fn remake_model(w: &mut World, id: u32) {
     if let Some(src) = src {
         w.event_looks.push((id, src));
     }
+}
+
+/// A look an event gives an actor (op 0xb6, FUN_100b1150 subs 0..0xe and 0x16: the changed parts marked in +0xf4 /
+/// +0x120 bit 0, and +0x130 bit 17 set). With bit 17 FUN_10095850 holds nothing back, so FUN_10095dd0 frees the model
+/// and what rides with it at once (FUN_10092900), and FUN_1008f740 makes the next one with +0x128 bits 29 / 31
+/// cleared: the new model's weapon hide bytes start clear and FUN_1008c480 plays its `init` again. A cutscene's
+/// actors depend on it: they start as the blank model 52 and are dressed by op 0xb6 0, and the model's own `init`
+/// puts away the weapons the scene has not shown (Iroha's bow and Balamor's hammer, zone 261 event 0x22, lay at
+/// their feet without it).
+///
+/// What retail keeps on the entity and ours keeps on the actor goes over to the new one: the script's scale
+/// (+0x204), the turn and head-look speeds (+0xdc / +0xe0), the spoken line's face motion (+0x168), the death
+/// scheduler pick (+0x130 bits 5..6) and the InvisFlag colour mark (+0x128 bit 7).
+///
+/// *(Ours, on purpose not retail's.)* Retail rebuilds on every look change, a server's too; ours does it for an
+/// event's only, and a gear change keeps the swap without a blink (see `Actor::adopt`). The player's own look
+/// (sub 0x16, and any sub while `id` is the player) keeps the swap as well: retail marks the player's entity the
+/// same way, but our player's actor is not made again inside an event *(not followed)*.
+fn remake_look(w: &mut World, id: u32, source: super::Source) {
+    let old = w.actors.get(&id).filter(|a| a.character.is_some() && id != w.my_id);
+    if let Some(old) = old {
+        let kept = (old.event_scale, old.turn_pct, old.look_pct, old.mouth_name, old.death_pick, old.invis_colour);
+        free_model(w, id);
+        let mut a = super::Actor::new();
+        (a.event_scale, a.turn_pct, a.look_pct, a.mouth_name, a.death_pick, a.invis_colour) = kept;
+        w.actors.insert(id, a);
+    }
+    w.event_looks.push((id, source));
 }
 
 /// FUN_10092900: the entity's model goes, with what rides with it (its riding animal, chair, Geomancy aura and fishing

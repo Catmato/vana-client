@@ -6404,7 +6404,16 @@ fn anim_skip(config: u32, frame: u32, a: &mut Actor) -> bool {
 impl Actor {
     /// A model taken on: the motion and pose state start over, attach points from the rest pose until it poses. A
     /// model taken on by an actor without one (loaded, or shared at once) seeds its weapon effects (wepfx); a look
-    /// swapped in for a drawn one does not, as the actor's `init` does not run again on a look change *(inf)*.
+    /// swapped in for a drawn one does not.
+    ///
+    /// *(Ours, on purpose not retail's.)* Retail has no swap: every look change frees the model and what rides
+    /// with it (FUN_10095dd0 -> FUN_10092900) and FUN_1008f740 makes them again with +0x128 bits 29 / 31 clear, so
+    /// the new model's `init` and weapon glows run again. The player sees that as the gear-swap blink: the character
+    /// gone until its files are in, faded in from 0, dropped as a target, what ran on it ended. A look the server
+    /// sends (a gear change) keeps the swap here, to have no blink: the old model stays drawn and targetable until
+    /// the new one is on the GPU, its hides and `init` state stay, and fx/tasks.rs imitates the rest. A look an event
+    /// sets (op 0xb6) does go retail's way (event.rs `remake_look`): there the new model's `init` is what the
+    /// scene depends on.
     fn adopt(&mut self, m: &Arc<crate::dat::character::Character>, seed: bool) {
         if seed {
             wepfx::seed(self, m);
