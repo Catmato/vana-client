@@ -4458,12 +4458,12 @@ From the Mog House spec (scratchpad moghouse_spec/SPEC.md).
   @0x27 bit 0, not parsed), 0xb9 select an area: the list DAT_1037ec30[bit] in the same window, zone names); without
   one the prompt group 0xc 0x2f "Exit your Mog House?" (0x2e in an exit-list city). A choice sends c2s 0x05E RectID
   'zmrq', MyRoomExitBit @0x16 (FUN_10097bc0: on 1F only the house's bit), MyRoomExitMode @0x17 (0, 1..4, 0x7d /
-  0x7e floors, 0x7f Mog Garden). The door's opening swing before it is not played yet (door system).
+  0x7e floors, 0x7f Mog Garden), sent when the door's open swing ends ("The Mog House door swings open").
 - Zone 230 group 0xc is now loaded with the lobby message groups.
 - Scene changes within one zone number (city <-> Mog House) reload the scene; until it is in, nothing settles,
   falls or fades in on the old ground (World::in_scene).
 - Not done: furniture (Mog Safe / Mog Safe 2 items with exdata installed bit; s2c 0x020 exdata), s2c 0x02E and the
-  myroom / mogext moogle menus, 2F unlock and owner from s2c 0x067, the door animation.
+  myroom / mogext moogle menus, 2F unlock and owner from s2c 0x067.
 
 ## Doors (2026-10-22)
 
@@ -4494,7 +4494,7 @@ From the door spec (scratchpad doors_spec/SPEC.md).
   (state table, first sight, changes, event overrides), door entities in the fx placement table (their sounds), and
   talk() treats a door as having a model.
 - Not done: the y + id generator intensity (FUN_100acd30; none in 230), solid doors during a sub-area load
-  (FUN_10176dd0), elevators ('@' groups, kind 4, mv?? schedulers, op 0x1d), ships (kind 5), the Mog House door's swing.
+  (FUN_10176dd0), elevators ('@' groups, kind 4, mv?? schedulers, op 0x1d), ships (kind 5).
 
 ## Scenery blending and the alpha cutoff (2026-10-22)
 
@@ -7669,6 +7669,7 @@ From the research notes:
   (tabcull spec step 6). Ours had made World::visible a candidate rule (3cef4a5) but never put the door in it: it has
   no model and door 0, so Tab and the mouse skipped it and nobody could leave the Mog House. Now always visible, and
   the mouse pick gives it the doors' 0.5-tall box (FUN_100ad320; it is an XiDoorActor, kind 3). Confirmed by the user.
+  Since 2026-12-03 it has door `_720`, so the pick uses that RID box ("The Mog House door swings open").
 - Test tool: `act:goto:X,Z` adds a walk waypoint (as --goto) from a script.
 
 ## Search: the search server client and name lookups (2026-10-24)
@@ -25398,3 +25399,29 @@ are skipped (test help_zone_only_for_a_zone).
   event_vm.rs now has an arm for sub 0 that reads the string (str_at, decode_sjis) and ends the frame.
 - Test: event_vm::tests::actor_name_b5_is_the_string. `event-run 261 0x22` prints `op b5.0 npc1fc [Name("Iroha")]`.
   Seen in game: the scene's lines read "Balamor : ..." and "Iroha : ...".
+
+## The Mog House door swings open (2026-12-03)
+
+- User report: leaving the Mog House, retail's door swings open before the zone fades; ours did not move.
+- Retail (FFXiMain 30261006_0 decompile): the client-made door is a plain door. FUN_101d2ff0 makes an XiDoorActor
+  (FUN_100ac8e0) and calls FUN_100acba0(0x3032375f, `_720`), the same set-up as a server door: RID box +0x870,
+  collision on, door group +0x664, open / clos into +0x884 / +0x888.
+- Opening any door is FUN_100ad1e0(keep_solid): the open scheduler, +0x87c = its resource +0x7c (data u32 @0x1c, the
+  header length in ticks), and the box off unless keep_solid. FUN_100ad270 closes (clos, box on). FUN_1008c6c0 (server
+  door states) uses both: 8 / 0x1a / 0x1d FUN_100ad1e0(0), 0x2d FUN_100ad1e0(1), 9 / 0x1b / 0x1e / 0x2e FUN_100ad270.
+- FUN_100ac4e0 (per frame) counts +0x87c down by the frame's ticks and, when it drops below 1, calls +0x880 once and
+  clears it. The countdown runs only after a scheduler was found, so with no open scheduler +0x880 never runs.
+- The exit: the menu's choice (FUN_101d6540) and the prompt's Yes (LAB_101d5f90) set door +0x880 (LAB_101d6190 /
+  LAB_101d5f70) and call FUN_100ad1e0(0). They also set DAT_106631d0 (the door no longer talks; ours
+  leaving_room) and DAT_10482f18, the control lock (ours control_lock on the door, taken in leave_room, so no walk
+  or c2s 0x015 through the swing; released by the zone change). DAT_106218e6 is set too (not copied: only ever
+  written, no direct read found). The callback sends c2s 0x05E 'zmrq' through FUN_1008aec0 (mode from the menu
+  +0x15, or 0 from the prompt). So the request goes out when the swing ends, 63 ticks in every nation's room
+  (60 in Whitegate's).
+- Ours: the door entity has door = `_720` (myroom::DOOR), so it uses the shared door path: client/doors.rs open /
+  close (FUN_100ad1e0 / FUN_100ad270, used by server doors too), Doors.swing (+0x87c / +0x880, kept across a
+  restart), Effects::door_scheduler_len. leave_room opens the door with the 'zmrq' send as its end. Picking it with
+  the mouse now uses the `_720` RID box (+0x870), as retail does, and not the 0.5-tall box (that was only because
+  door was 0). The occlusion query skips it (never culled, +0x12c bit 17).
+- Mog Garden (0x2d4) and the Feretory (0x2d9) have no `_720`, so no door (FUN_100ad010 fails, FUN_101d30b0).
+- Test: doors::tests::mog_house_rooms_have_door_data (every room with a door: two parts, an open with a length).
