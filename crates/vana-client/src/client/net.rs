@@ -1569,16 +1569,11 @@ fn chat_bytes(text: &str) -> Vec<u8> {
     let mut buf = [0u8; 4];
     let mut block = Vec::new();
     for ch in text.chars() {
-        let mut b = crate::dat::font::encode_sjis(ch.encode_utf8(&mut buf));
-        // A Latin letter Shift-JIS lacks goes out as retail's typed pair (font::typed_latin), not as '?'. A
-        // Japanese client keeps the '?': retail's Japanese PlayOnline does not make these pairs.
-        if b == b"?"
-            && ch != '?'
-            && crate::dat::lang::client() != crate::dat::items::Lang::Ja
-            && let Some(pair) = crate::dat::font::typed_latin(ch)
-        {
-            b = pair.to_vec();
-        }
+        // The chat line holds a typed Latin letter as its pair already (fep::insert). Ours, not retail's: text that
+        // never passed the line (a macro's, a mod's) gets the same pair here, in place of the '?' Shift-JIS has
+        // for it. Not for a Japanese client (font::typed_char).
+        let ch = crate::dat::font::typed_char(ch);
+        let b = crate::dat::font::encode_sjis(ch.encode_utf8(&mut buf));
         // A phrase is four chars; it goes whole or not at all.
         let cp = ch as u32;
         if (crate::dat::font::PHRASE_BASE..crate::dat::font::PHRASE_BASE + 0x400).contains(&cp) {
@@ -3071,8 +3066,6 @@ mod tests {
         assert_eq!(sub_id(&[0x15, 0x01]), 0x115);
     }
 
-    /// 0x0B6 is 4 × ceil((len + 0x15) / 4) bytes as retail's: 150 bytes of text give 172, and a NUL ends the text
-    /// when the packet has room for it.
     #[test]
     fn chat_typed_latin() {
         // The language is the process's own (English unless set), so only the English case is run here.
@@ -3083,6 +3076,8 @@ mod tests {
         assert_eq!(chat_bytes(&format!("{}\u{e9}", "a".repeat(149))).len(), 149);
     }
 
+    /// 0x0B6 is 4 × ceil((len + 0x15) / 4) bytes as retail's: 150 bytes of text give 172, and a NUL ends the text
+    /// when the packet has room for it.
     #[test]
     fn tell_size() {
         let size = |p: &[u8]| (p[1] >> 1) as usize * 4;

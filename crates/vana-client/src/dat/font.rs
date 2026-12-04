@@ -601,6 +601,39 @@ pub fn typed_latin(c: char) -> Option<[u8; 2]> {
     }
 }
 
+/// A character as it stands in the chat line once typed: a Latin letter or mark Shift-JIS lacks becomes its row 85
+/// pair (`typed_latin`), kept as a PAIR_BASE char, so the line as drawn by the game's font, its length in bytes,
+/// our echo and the packet all hold the pair. Retail makes the pair at the key: FUN_101b7de0 passes the typed byte
+/// to the host's conversion, checks the line's room against the converted length and inserts the result
+/// (FUN_101b61f0). Not for a Japanese client (the Japanese PlayOnline does not convert), where the character stays
+/// as it is.
+pub fn typed_char(c: char) -> char {
+    if (c as u32) < 0x80 || super::lang::client() == super::items::Lang::Ja {
+        return c;
+    }
+    let mut buf = [0u8; 4];
+    if !encoding_rs::SHIFT_JIS.encode(c.encode_utf8(&mut buf)).2 {
+        return c;
+    }
+    typed_latin(c).and_then(|p| char::from_u32(PAIR_BASE + ((p[0] as u32) << 8 | p[1] as u32))).unwrap_or(c)
+}
+
+/// `typed_char` over a text put into the chat line.
+pub fn typed_text(text: &str) -> String {
+    text.chars().map(typed_char).collect()
+}
+
+/// The chat line's text for what is not the game's (a mod, the clipboard): the Latin pairs of `latin_pair` back as
+/// their letters, everything else (phrase blocks, other pairs) as it is. Ours, not retail's.
+pub fn latin_text(text: &str) -> String {
+    text.chars()
+        .map(|c| match c as u32 {
+            p @ (0xF8500..=0xF85FF | 0xF8800..=0xF8880) => latin_pair(p - PAIR_BASE).unwrap_or(c),
+            _ => c,
+        })
+        .collect()
+}
+
 /// The game's glyphs as Unicode, for faces that lack them (the modern interface's) and for the text a mod is given.
 /// Ours, not retail's (retail draws every pair with its own font): the curly quotes (0x87B2 / 0x87B3) and the Latin
 /// letters and marks of `latin_pair` (the apostrophe 0x8552, German's marks 0x8544 / 0x8553, the accented letters);
@@ -826,6 +859,21 @@ mod tests {
         for c in ['e', '?', 'あ', 'ő', '\u{81}', '☃'] {
             assert_eq!(typed_latin(c), None, "{c:?}");
         }
+    }
+
+    /// A typed letter stands in the chat line as its pair: two bytes for the line's length and the game's font, and
+    /// its letter again for a mod or the clipboard. (The language is the process's own, English unless set.)
+    #[test]
+    fn typed_text_is_the_pair() {
+        let line = typed_text("caf\u{e9} \u{3042}\u{151}?");
+        assert_eq!(encode_sjis(&line), b"caf\x85\xc8 \x82\xa0??");
+        assert_eq!(line.chars().count(), 8);
+        assert_eq!(plain(&line), "caf\u{e9} \u{3042}\u{151}?");
+        assert_eq!(latin_text(&line), "caf\u{e9} \u{3042}\u{151}?");
+        // What is a pair already, and a phrase block, pass through both ways.
+        let kept = decode_sjis(b"\x85\xc8\xfd\x02\x02\x01\x01\xfd");
+        assert_eq!(typed_text(&kept), kept);
+        assert_eq!(encode_sjis(&latin_text(&kept)), b"?\xfd\x02\x02\x01\x01\xfd");
     }
 
     /// The font's Latin rows reach a mod (and the modern faces) as their letters: the English files' row 88, the
