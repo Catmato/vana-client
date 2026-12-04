@@ -1,8 +1,9 @@
 # For developers
 
-- `MODLOG.md` records every reverse-engineered fact the code relies on: addresses in the original executable,
-  DAT formats, packets. Anything inferred rather than read from the binary is marked as inferred. Read the
-  relevant section before changing behaviour, and add what you learn.
+- The RE journal records every reverse-engineered fact the code relies on: addresses in the original executable,
+  DAT formats, packets. Anything inferred rather than read from the binary is marked as inferred. `MODLOG.md` is
+  its index: every section title under the area file in `docs/modlog/` that holds it. Read the relevant section
+  before changing behaviour, and add what you learn (`docs/agents/modlog.md`).
 - `cargo test --profile ci-test --locked` runs the tests as CI does. Tests that need the game data skip themselves
   when it isn't installed.
 - GPU tests also skip when there is no graphics adapter. CI runs clippy (`cargo clippy --release --locked
