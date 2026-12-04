@@ -737,6 +737,25 @@ impl State {
         mouth
     }
 
+    /// The open message was cancelled: it is gone, and so are the ones waiting behind it, which are returned for
+    /// the log (`World::cancelled_msgs`: the first page of each is written there and none is shown).
+    ///
+    /// Retail's cancel (FUN_10138030 on key 6 while DAT_10486c20 is 1) empties the window's whole list
+    /// (FUN_10127e90, which closes the window) and sets DAT_104893b8 = 2. Every entry handed to the window had its
+    /// first page written to the log at the hand-over (FUN_10128050 -> FUN_10137a70), so a cancel leaves those
+    /// first pages in the log and shows nothing more. Ours has one message in the window at a time, so the ones
+    /// behind it have not been logged yet: their first pages are written at the cancel instead, which gives the
+    /// log retail's lines in retail's order.
+    ///
+    /// Not reproduced: an entry retail has not handed over yet when the key comes (made within the last frames;
+    /// FUN_100c3480 arms an entry on one call and hands it over on a later one) stays in the DAT_1048b4a8 list and
+    /// is handed over after the event, all its pages shown. Ours logs its first page like the others'.
+    fn cancel_open(&mut self) -> Vec<Msg> {
+        self.msg = None;
+        self.auto_advance = false;
+        self.queued.drain(..).map(|q| q.msg).collect()
+    }
+
     /// At the event's end: the messages none of whose pages has reached the log, oldest first. The open one is
     /// among them when the event ended in the tick that made it.
     fn unshown(&mut self) -> Vec<Msg> {
@@ -4363,10 +4382,14 @@ fn key_live(w: &mut World, l: &mut Live, key: egui::Key) {
                     close_msg(&mut l.st, &mut l.rt, w);
                 }
             }
-            // FUN_101323f0 event 6: only while cancellable; otherwise nothing.
+            // FUN_101323f0 event 6: only while cancellable; otherwise nothing. The messages waiting behind this one
+            // are never shown: their first pages go to the log (`State::cancel_open`).
             _ if cancel && allowed => {
                 l.rt.cancel_message();
-                close_msg(&mut l.st, &mut l.rt, w);
+                for a in w.actors.values_mut().filter(|a| a.mouth.is_some()) {
+                    a.mouth_off();
+                }
+                w.cancelled_msgs.extend(l.st.cancel_open());
                 w.sounds.push(crate::audio::Ui::Cancel as u32);
             }
             _ => {}
@@ -4791,10 +4814,22 @@ pub fn source_line(w: &mut World, source: u16, id: u16, num: [u32; 5], mode: u8,
 mod tests {
     use super::*;
 
-    /// FUN_100983f0's bound-actor gate on c2s 0x015 (the lock is `SelfState::locked`).
     fn said(id: u32) -> Msg {
         let lines = vec![format!("line {id}")];
         Msg { id, prompt: false, wait: 0.0, open: 0.0, lines, pages: None, page: 0, logged: 0, mode: None, actor: None }
+    }
+
+    /// A cancel takes the open message and the ones behind it: none is shown in its place (the next would be up for
+    /// a frame, then lost with the event) and none is left for the event's end. They come back in order, for the log.
+    #[test]
+    fn cancel_takes_the_waiting_messages() {
+        let mut st = State::new(EventStart::default());
+        st.say(said(1), None);
+        st.say(said(2), Some((7, 10)));
+        st.say(said(3), None);
+        assert_eq!(st.cancel_open().iter().map(|m| m.id).collect::<Vec<_>>(), [2, 3]);
+        assert!(st.msg.is_none());
+        assert!(st.unshown().is_empty());
     }
 
     /// Messages made while one is up wait behind it and show in the order they were made, each with its own
@@ -4857,6 +4892,7 @@ mod tests {
         assert_eq!(run(1), [8809, 8810]);
     }
 
+    /// FUN_100983f0's bound-actor gate on c2s 0x015 (the lock is `SelfState::locked`).
     #[test]
     fn position_packets_stop_in_events() {
         // A city opening (Mode 0x83) binds us: none.

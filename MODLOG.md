@@ -25465,7 +25465,26 @@ are skipped (test help_zone_only_for_a_zone).
   bears on what this change does.
 - dat/event_ops.rs named FUN_100b0470 / FUN_100b0570 / FUN_100b1140 and DAT_10475800 for ops 0x1d / 0x48 / 0x23,
   which are other code in this build; the three descriptions now name the functions above.
-- Tests: client::event::tests::messages_wait_in_order, unwaited_lines_outlive_the_event.
-- Seen in game: the Ephemeral Moogle's two
+- A cancel with messages waiting (review of lenonk#423). The first version's cancel went through `close_msg`,
+  which shows the next message: with A open and B, C behind it, B came up for a frame and had its first page
+  logged, the event ended on the next tick (op 0x23 at flag 2), B went with it and C was shown after.
+  - Retail: the window's key handler FUN_10138030, on key 6 while DAT_10486c20 is 1, calls FUN_10127e90 (the
+    window's whole list emptied, the window closed) and sets DAT_104893b8 = 2. It does not touch the DAT_1048b4a8
+    list. So the lines already handed to the window leave the screen, their first pages in the log since the
+    hand-over, and the ones not yet handed over are handed over after the event, as at any end.
+  - Ours now (`State::cancel_open`, `World::cancelled_msgs`), to match retail: the cancel takes the open message
+    and every one waiting behind it. None of them is shown; the first page of each waiting one is written to the
+    log at the next HUD pass, after the cancelled message's own pages, in the order made. That is what retail's
+    log holds after the same cancel (each entry's first page, written at its hand-over to the window), and its
+    screen (the window closed, nothing after).
+  - The decision (the user's, 2026-12-04: "just make it match retail, that's the easiest and safest path"). A
+    first version kept the waiting messages and showed them after the event, each as its own window; that was
+    ours, not retail's, and is gone.
+  - Not reproduced: an entry retail has not handed to the window yet when the key comes (made within the last
+    frames: FUN_100c3480 arms an entry on one call and hands it over on a later one) stays in the DAT_1048b4a8
+    list and is handed over after the event, with all its pages. Ours logs its first page like the others'.
+- Tests: client::event::tests::messages_wait_in_order, unwaited_lines_outlive_the_event,
+  cancel_takes_the_waiting_messages.
+- Seen in game (before the cancel change, which is not seen in game yet): the Ephemeral Moogle's two
   lines, then one "You have stored ..." line per element traded, in the script's order, with the right totals;
   dialogue paged with a key and a cancelled one as before.
