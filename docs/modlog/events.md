@@ -1215,11 +1215,11 @@ Full spec: scratchpad passinpu/SPEC.md of that session; the facts:
   Gardens." once; Escape ended the event with the map gone.
 
 From the research notes:
-- Op 0xd4's handler is FUN_100b2280 (dispatch FUN_100bc280); "Op 0xd4 option entries" above names it FUN_100b2290. The
-  select window never draws the entries (no grey option, icon or price): they are data for the one callback. The
-  constructor FUN_1014dd30 fills +0x13c..+0x53b with 0xff; FUN_1014e020 (from vtable +8, the window's reset, inferred)
-  clears all 32 and the callback +0x53c. Over all zone dumps the 148 zones with sub 0 are exactly those with sub 1, the
-  42 with sub 2 exactly those with sub 3.
+- Op 0xd4's handler is FUN_100b2280 (dispatch FUN_100bc280); "Op 0xd4 option entries" in "Item info window" (items.md)
+  names it FUN_100b2290. The select window never draws the entries (no grey option, icon or price): they are data for
+  the one callback. The constructor FUN_1014dd30 fills +0x13c..+0x53b with 0xff; FUN_1014e020 (from vtable +8, the
+  window's reset, inferred) clears all 32 and the callback +0x53c. Over all zone dumps the 148 zones with sub 0 are
+  exactly those with sub 1, the 42 with sub 2 exactly those with sub 3.
 - The points' i32 height is not read by these functions (inferred). Per type in 30261006_0: 0 121, 1 9, 2 98, 3 51, 4
   20, 5 156, 6 18, 7 29, 8 24, 9 18, 10 23, 11 9; types 5 / 7 / 8 are per-floor points of multi-map zones. Samples: id 0
   type 0 zone 230 (-85.468, -66.454); id 97 type 0 zone 230 (-165, 11); id 152 type 2 zone 231 bit 24; id 631 type 11

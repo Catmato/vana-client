@@ -965,7 +965,7 @@ From the research notes:
 
 ## Effect lookups: failed files and the +0x298 order (2026-10-24)
 
-The first open item of "Cast tones and the sound grace" above.
+The first open item of "Cast tones and the sound grace" (sound.md).
 - A DAT whose load fails is remembered (Effects.failed): actor lookups pass it by, a file start ends at once, and
   model generators start from the files that did load. Before, the failed id stayed in `loading` for good, every
   lookup on that actor waited on it, and a pending st?? / sp?? was dropped after 600 ticks: the cast's stop was lost.

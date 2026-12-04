@@ -71,7 +71,7 @@ const fn c(text: Option<u16>, sub: u32, reply: bool) -> Call {
 /// FUN_100dbac0: a step's sub-step count, and its calls (FUN_100ed7e0, FUN_100edfb0, FUN_100ee160, FUN_100ee690 /
 /// FUN_100ee900 / FUN_100eeb70, FUN_100ef020, FUN_100ee0a0). Step 1 on a live link jumps from sub 5 to 21; step 3
 /// goes 14 -> 15 -> 22 for a linked character, through subs 16..21 for one it `registers`
-/// (MODLOG "PlayOnline: registering").
+/// (MODLOG "Lobby: what the PlayOnline calls return", "PlayOnline: registering").
 fn step(id: u8, fresh: bool, registers: bool) -> (u32, Vec<Call>) {
     match id {
         1 if fresh => {

@@ -105,7 +105,8 @@ From the research notes:
   bottom H - 16, height 134 + (lines - 8) * 16. Each new wrapped line adds 300 ticks (config 0x11 = 5 s) capped at
   8 lines (config 0x0f), the count drops one line per 5 s down to 0 (config 0x10), Escape (key 0x95) takes one off.
   Kept open while typing only while at 2 lines or fewer (open ticks <= 2 periods, asm 0x1016280f; corrected
-  2026-10-23), and during events by FUN_1015ba60's rule (see "Messages" below).
+  2026-10-23), and during events by FUN_1015ba60's rule (see "Messages" in "Cutscene fixes after the 0x1f7
+  validation", events.md).
 - Frame height eases 8 px a tick while more than 16 px off, else 2 px *(inf: per 1/60 tick, retail per frame)*.
 - Lines 16 px apart, newest at y1 - 20, clipped to [x0, y0 + 3, x1, y1 - 4] (UiBatch now carries scissor rects);
   slide-in 16 px over 20 ticks; with the input open the text rect loses 16 px at the bottom.

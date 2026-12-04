@@ -622,7 +622,7 @@ Supersedes "Not done: the idle variants +0x1a8 / +0x1ac" under "Motion name base
 
 ## Moblin Maze Mongers: the Maze Tabula editor (2026-10-28)
 
-FFXiMain 30261006_0. Corrections: "s2c 0x0AD and 0x0B5" above says the
+FFXiMain 30261006_0. Corrections: "s2c 0x0AD and 0x0B5" (net.md) says the
 maze window "only opens from the MMM NPC's event" and that ours does not keep 0x0AD: the window is the Maze Tabula
 editor, opened by using a tabula (no packet) and by event op 0x71 0x20 (view only); both done now. The op 0x71 line
 in "Event VM" listing 0x20 / 0x21 as not done: done.

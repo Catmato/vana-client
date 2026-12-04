@@ -1139,7 +1139,7 @@ Decoded from 30261006_0 (tables read raw from the unpacked DLL).
   always. Rows reach the small windows only through their filter (FUN_10128ce0); every row goes to the history store.
 - Key function 0x11 (Num+, Ctrl / Alt + F) is the full log's next tab (message 8, wrapping, SE 0002); no previous;
   it opens on Window 1. Channel tabs gather about 50 rows back from the store *(inf: wrapped rows)*.
-- Resolves "filters 1..8 not decoded" above (the 2019 FUN_10125940).
+- Resolves "filters 1..8 not decoded" in "Top bar fade, menu titles" (hud.md) (the 2019 FUN_10125940).
 
 From the research notes:
 - Window 1's filter (FUN_10129b40): everything while config 0xb4 is 0 (no second window; the window-2 object's +0x4d,

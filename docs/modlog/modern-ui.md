@@ -229,7 +229,7 @@ Part of the RE journal; [MODLOG.md](../../MODLOG.md) is the index of every area.
 
 ## Modern chat: mouse selection, right-click copy, Ctrl+V into a closed line (ours, 2026-10-30)
 - User: "Text in the chat window or chat input needs to be selecting and copyable via ctrl+c or right click. Ctrl + v
-  should paste into chat input." Not retail (its log and line have no mouse selection; "Chat line: selection" above).
+  should paste into chat input." Not retail (its log and line have no mouse selection; "Chat line: selection", chat.md).
 - modern/chatsel.rs. The lines: a drag selects from the press, each end a line's log index and a char of its text as
   drawn (timestamp included), so lines sliding in keep it; a wash behind the chars (galley rows); a click clears it.
   Ctrl+C: client/mod.rs's Copy takes the chat line's selection first, then the lines' (World::log_selection, set each
@@ -486,7 +486,8 @@ Part of the RE journal; [MODLOG.md](../../MODLOG.md) is the index of every area.
 
 ## Spell and ability list icons: the standard and HD sets (2026-11-07)
 
-From `action-icon-dump` (30261006_0; every named spell and ability record, its icons as "Magic list" above picks them):
+From `action-icon-dump` (30261006_0; every named spell and ability record, its icons as the magic
+lists pick them, "Icons" in "Magic and ability menus" in combat.md):
 - The standard icon (spell +0x40, ability +3, "menu    magiconw") is school x 8 + element (fire, ice, wind, earth,
   lightning, water, light, dark): 0..7 plain orbs (white magic, support, Geomancy), 8..15 orbs with an eye (black
   magic), 16..23 crystal shards (summoning, Blood Pacts; light also every Trust), 24..31 scrolls (ninjutsu), 32..39

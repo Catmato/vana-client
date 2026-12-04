@@ -181,7 +181,7 @@ From scratchpad magicmenu/SPEC.md and icons/SPEC.md; client/magic.rs, target.rs 
   is up a typed line needs flag 0x02 (else 7 0xa4), macro lines wait. A /ma line's dry run gives the arrow its range.
 - Not done: mix.dat / aix.dat order and the sort windows, the Right-key magselec pop-out, blue magic sets, mouse in the
   lists and prompt, the mount list, subwindo pet lines and charges, the cast bar. (`<stpt>` / `<stal>`: see "Party-list
-  cursor" below; correction: they do not open this prompt, and their flags 5 / 0xd are never read.)
+  cursor" (hud.md); correction: they do not open this prompt, and their flags 5 / 0xd are never read.)
 
 ## Hit reactions as overlays (2026-10-23)
 
