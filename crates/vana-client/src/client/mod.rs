@@ -2597,9 +2597,8 @@ fn anchor_point(world: &World, id: u32, which: usize) -> Option<Vec3> {
     if let Some(p) = world.actors.get(&id).and_then(|a| a.anchor_at[which]) {
         return Some(p);
     }
-    // A door's screen point (XiDoorActor vtable +0x27c, FUN_100ac390) is its position (+0x1bc), unlifted; the
-    // Mog House door is one too (FUN_101d2ff0, at its `_720` box centre).
-    if let Some(e) = world.entities.get(&id).filter(|e| e.door != 0 || id == myroom::DOOR_ID) {
+    // A door's screen point (XiDoorActor vtable +0x27c, FUN_100ac390) is its position (+0x1bc), unlifted.
+    if let Some(e) = world.entities.get(&id).filter(|e| e.door != 0) {
         return Some(e.pos);
     }
     let (pos, status) = if id == world.my_id {
@@ -5924,12 +5923,18 @@ fn mogdoor_pick(w: &mut World) {
     }
 }
 
-/// FUN_1008aec0: c2s 0x05E 'zmrq' with the exit bit and mode; LSB re-zones us *(inf: the door's opening swing before
-/// it is not played yet)*.
+/// FUN_101d6540 / FUN_101d5f90: the door opens (FUN_100ad1e0) and its end (+0x880, LAB_101d6190 / LAB_101d5f70) sends
+/// c2s 0x05E 'zmrq' with the exit bit and mode (FUN_1008aec0); LSB re-zones us.
 fn leave_room(w: &mut World, mode: u8) {
     let Some(r) = w.myroom else { return };
     w.leaving_room = true;
-    let _ = w.net.commands.send(NetCommand::MyRoomExit { bit: myroom::exit_bit(&r), mode });
+    // DAT_10482f18 = 1 at the choice: no walking (or 0x015) through the swing.
+    w.control_lock = Some((Instant::now(), myroom::DOOR_ID));
+    let bit = myroom::exit_bit(&r);
+    let send: doors::Then = Box::new(move |w: &mut World| {
+        let _ = w.net.commands.send(NetCommand::MyRoomExit { bit, mode });
+    });
+    doors::open(w, myroom::DOOR_ID, false, Some(send));
 }
 
 /// FUN_101d2cc0 / FUN_101d2ff0: the client's door actor, at the room's RID record `_720`.
@@ -6009,7 +6014,8 @@ fn place_mogdoor(w: &mut World) {
             no_near_fade: false,
             half_fade: false,
             no_snap: false,
-            door: 0,
+            // FUN_101d2ff0: FUN_100acba0(_720) makes it a door as server doors are.
+            door: myroom::DOOR,
             lift: None,
             ship: None,
             ship_rebuild: false,
@@ -11742,7 +11748,7 @@ impl App {
     }
 
     /// A run that failed with `code`, as FUN_1023cb60 ends it: the error popup (LAB_1023d116), after a failed refresh
-    /// with FFXI-3115 and out of the lobby (LAB_1023d0a6); then where each caller goes on (docs/modlog row 144).
+    /// with FFXI-3115 and out of the lobby (LAB_1023d0a6); then where each caller goes on (MODLOG "Lobby netwait").
     fn lobby_run_failed(&mut self, op: netwait::Op, code: i32, refresh: bool) {
         use netwait::Op;
         let Some(gu) = self.game_ui.as_ref() else {
@@ -13571,7 +13577,7 @@ impl App {
         event::update(world, dt);
         event::rebuild_models(world);
         if world.in_scene() {
-            doors::update(world);
+            doors::update(world, dt);
             carrier::update(world);
             lifts::update(world);
             let jobs = ships::update(world);
@@ -15855,15 +15861,10 @@ impl App {
         // Doors (FUN_100ad320, set up by FUN_100acba0): with a '_' RID record of their id (+0x870) the rect of its 8
         // world corners; without one a 0.5-tall box at the door (+0x874 = 1), unless the door is named "StreetLamp"
         // (then not pickable at all). Always a hit inside the rect (no fine test).
-        for (id, e) in world
-            .entities
-            .iter()
-            .filter(|(id, e)| (e.door != 0 || **id == myroom::DOOR_ID) && target::mouse_candidate(world, &hidden, **id))
+        for (id, e) in
+            world.entities.iter().filter(|(id, e)| e.door != 0 && target::mouse_candidate(world, &hidden, **id))
         {
-            let rid = (e.door != 0)
-                .then(|| world.sub.regions.iter().find(|r| r.name.starts_with('_') && r.tag() == e.door))
-                .flatten();
-            if let Some(r) = rid {
+            if let Some(r) = world.sub.regions.iter().find(|r| r.name.starts_with('_') && r.tag() == e.door) {
                 let corners = r.box_corners().map(Vec3::from);
                 if let Some((lo, hi, far)) = rect(&corners, vp)
                     && inside(lo, hi)
@@ -20137,7 +20138,7 @@ fn world_prepare(cx: &mut WorldDraw, gfx: &Gfx, fg: &mut FrameGpu, w: &mut World
         }
         let t =
             if *id == w.my_id { w.target? } else { by_index(w.entities.get(id).map(|e| e.face).filter(|f| *f != 0)?)? };
-        if t == *id || t == myroom::DOOR_ID || w.entities.get(&t).is_some_and(|e| e.door != 0) {
+        if t == *id || w.entities.get(&t).is_some_and(|e| e.door != 0) {
             return None;
         }
         let mut q = attach_point(w, places, t, 3)?;
@@ -20447,7 +20448,7 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
     if w.entities.contains_key(&myroom::DOOR_ID) {
         visible.insert(myroom::DOOR_ID);
     }
-    for (id, e) in w.entities.iter().filter(|(_, e)| e.door != 0) {
+    for (id, e) in w.entities.iter().filter(|(id, e)| e.door != 0 && **id != myroom::DOOR_ID) {
         if let Some((rect, z)) = box_on_screen(cview, cproj, glam::Mat4::from_translation(e.pos), &cube) {
             visible.insert(*id);
             r.occl.query(*id, rect, z);

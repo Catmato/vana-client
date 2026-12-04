@@ -747,6 +747,10 @@ end)
 The event that [`event_start`](#event_start) announced is over, and [`game.event()`](game.md#gameevent) is nil
 again. Each `event_start` is followed by exactly one `event_end`.
 
+The reverse does not hold for a mod that is enabled or reloaded while an event runs: it missed that event's
+`event_start` and still gets its `event_end`. A mod that needs to know at load whether an event is running reads
+[`game.event()`](game.md#gameevent) then.
+
 | Argument | Type | Description |
 | --- | --- | --- |
 | `id` | `integer` | The event's id, as `event_start` gave it. |
