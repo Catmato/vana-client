@@ -417,7 +417,8 @@ mod tests {
     }
 
     /// Iroha (model 2449, file 52744): init starts w4of and w3of with op 0x57, whose op 0xa3 hides wep4 and wep3
-    /// (the bow), which an event shows with w3on / w4on.
+    /// (the bow), which an event shows with w3on / w4on. Reads the model from the game files and passes without
+    /// them, so CI does not run it.
     #[test]
     fn iroha_init_hides_both_weapons() {
         let Ok(index) = crate::dat::DatIndex::open(&crate::config::Config::load().ffxi_dir()) else { return };
