@@ -11748,7 +11748,7 @@ impl App {
     }
 
     /// A run that failed with `code`, as FUN_1023cb60 ends it: the error popup (LAB_1023d116), after a failed refresh
-    /// with FFXI-3115 and out of the lobby (LAB_1023d0a6); then where each caller goes on (docs/modlog row 144).
+    /// with FFXI-3115 and out of the lobby (LAB_1023d0a6); then where each caller goes on (MODLOG "Lobby netwait").
     fn lobby_run_failed(&mut self, op: netwait::Op, code: i32, refresh: bool) {
         use netwait::Op;
         let Some(gu) = self.game_ui.as_ref() else {
