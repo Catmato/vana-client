@@ -677,8 +677,8 @@ end
 
 -- Saves an entry under `id` (nil: a new id), then makes it shared or the job's when `want` says so (nil: as it is).
 -- Returns its id; when a file cannot be written, also why (an edit is kept where the entry was; a new shared entry
--- is not made, and its id is nil). `was`: a group's members before this edit; its last picks follow them, saved only
--- with the files.
+-- is not made, and its id is nil). `was`: a group's members before this edit; its last picks follow them wherever
+-- the edit stands (a failed shared save puts both back).
 function M.save_entry(main, id, entry, want, was)
   local shared = id == nil and want or id ~= nil and M.is_sticky(tostring(id))
   local function put()
@@ -700,12 +700,10 @@ function M.save_entry(main, id, entry, want, was)
     nid = nid or (id ~= nil and tostring(id) or nil)
   else
     nid = put()
+    -- The edit stays in memory when the file cannot be written (a later save writes it), so its picks follow it.
+    if follow(nid) then pcall(storage.save) end
     local ok, err = M.save()
-    if not ok then
-      why = tostring(err)
-    elseif follow(nid) then
-      pcall(storage.save)
-    end
+    if not ok then why = tostring(err) end
   end
   if why or want == nil or want == M.is_sticky(nid) then return nid, why end
   local moved, mwhy = M.set_sticky(main, nid, want)
