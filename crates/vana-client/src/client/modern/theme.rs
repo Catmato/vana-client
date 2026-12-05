@@ -538,6 +538,11 @@ impl Art {
         self.sprites.get(id).copied()
     }
 
+    /// Whether a mod or the theme replaced sprite uid=1000(lenon) gid=1000(lenon) groups=1000(lenon),3(sys),90(network),927(openrazer),946(libvirt),952(docker),969(i2c),981(rfkill),984(users),985(video),986(uucp),987(storage),989(render),991(lp),996(audio),998(wheel),1001(plugdev) (drawn as that sprite in every chrome style).
+    pub fn overridden(&self, id: &str) -> bool {
+        self.skin.borrow().0.contains_key(id) || self.themed.borrow().0.contains_key(id)
+    }
+
     /// The theme's PNGs in place of the pack's sprites (each keeps the pack's logical size and insets).
     pub fn set_theme_sprites(&self, ctx: &Context, sprites: &[(String, PathBuf)]) {
         let mut out = (HashMap::new(), Vec::new());
