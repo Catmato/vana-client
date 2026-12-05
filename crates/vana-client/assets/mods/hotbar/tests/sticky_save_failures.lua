@@ -77,6 +77,25 @@ deny["sticky.json"] = nil
 data.load()
 assert(one_entry("RDM", s) and data.get_raw("RDM", nil, 1, 9).ref == s)
 
+-- A group saved with its members moved, shared or the job's: a last pick moves with its member, but only once the
+-- files are written.
+local function cure(name, was) return { name = name, action = { kind = "ma", name = name, target = "t" }, was = was } end
+for _, case in ipairs({ { shared = true, file = "sticky.json" }, { shared = false, file = data.file() } }) do
+  local gid = data.save_entry("RDM", nil, { name = "Cures", group = { cure("Cure"), cure("Cure II"),
+    cure("Cure III") } }, case.shared)
+  assert(gid and data.is_sticky(gid) == case.shared)
+  local before = data.get_entry("RDM", gid).group
+  local key = "RDM:" .. gid
+  storage.character.hb_last[key] = 3
+  local edit = { name = "Cures", group = { cure("Cure III", 3), cure("Cure", 1), cure("Cure II", 2) } }
+  deny[case.file] = true
+  local _, failed = data.save_entry("RDM", gid, edit, case.shared, before)
+  assert(failed and storage.character.hb_last[key] == 3, "moved by a failed save: " .. storage.character.hb_last[key])
+  deny[case.file] = nil
+  local _, again = data.save_entry("RDM", gid, edit, case.shared, before)
+  assert(not again and storage.character.hb_last[key] == 1, "not moved: " .. storage.character.hb_last[key])
+end
+
 -- Each file is written once a change.
 local writes = {}
 data.init({ read = function(f) return files[f] end, decode = json.decode, encode = json.encode,

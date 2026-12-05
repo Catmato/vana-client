@@ -134,3 +134,75 @@ press("bbar", 2)
 local lib = data.library("RUN")
 local last = lib[#lib].entry
 assert(targets(last) == "Cure p1,Dia p1,Cure II p1", targets(last))
+
+-- Duplicate, and a chosen member's own target: Cure on three targets in one group.
+press("lbtn", 1)
+search("")
+press("grp", 2)
+search("cure")
+click(1)
+-- The only member is chosen already.
+press("grp", 3)
+target_at("me")
+press("ord", 4)
+target_at("p1")
+press("ord", 4)
+target_at("p2")
+press("bbar", 2)
+lib = data.library("RUN")
+local three = lib[#lib]
+assert(targets(three.entry) == "Cure me,Cure p1,Cure p2", targets(three.entry))
+assert(three.entry.group[1].was == nil, "the Builder's marks are not saved")
+
+-- The slot's list tells the copies apart by their targets.
+local chooser = require("src.chooser")
+chooser.open(data.macro_of("RUN", three.id), nil, nil, 1)
+local shown = TEST.window("group").rows
+assert(shown[2][1] == "Cure <p1>", tostring(shown[2] and shown[2][1]))
+chooser.close()
+
+-- The last pick stays on its own copy through a reorder and a new target.
+data.set_last_member(data.macro_of("RUN", three.id), 2)
+manager.edit_entry(three.id)
+click(2)
+press("ord", 1)
+target_at("p3")
+press("bbar", 2)
+assert(targets(data.get_entry("RUN", three.id)) == "Cure p3,Cure me,Cure p2",
+  targets(data.get_entry("RUN", three.id)))
+assert(data.current_member(data.macro_of("RUN", three.id)).action.target == "p3")
+
+-- Away from the members list with members differing, the menu's first row is "(mixed)", which changes nothing, and a
+-- new member keeps its own target.
+manager.edit_entry(three.id)
+search("dia")
+click(1)
+search("")
+H("manager", { kind = "set", id = "target", index = 1 })
+H("manager", { kind = "press", id = "grp", index = 3 })
+press("bbar", 2)
+local after = targets(data.get_entry("RUN", three.id))
+assert(after == "Cure p3,Cure me,Cure p2,Dia t", after)
+
+-- Unticking a result takes every copy out.
+manager.edit_entry(three.id)
+search("cure")
+click(1)
+press("bbar", 2)
+after = targets(data.get_entry("RUN", three.id))
+assert(after == "Dia t", after)
+
+-- After Make a Group of These the Target menu sets every member's; a saved group opens on its first member, whose
+-- target alone it sets.
+press("lbtn", 1)
+search("cure")
+press("grp", 1)
+target_at("p1")
+press("bbar", 2)
+lib = data.library("RUN")
+local made = lib[#lib].id
+assert(targets(data.get_entry("RUN", made)) == "Cure p1,Cure II p1", targets(data.get_entry("RUN", made)))
+manager.edit_entry(made)
+target_at("p2")
+press("bbar", 2)
+assert(targets(data.get_entry("RUN", made)) == "Cure p2,Cure II p1", targets(data.get_entry("RUN", made)))

@@ -34,7 +34,8 @@ local layout, leave_builder
 local open_builder
 -- Builder state. id: entry edited (nil: new); kind: action kind (nil: typed lines); pick: {name}; line: the
 -- player's line over the built one; opened: {list, name} of an opener shown; group: members ({name, action});
--- was_group: the entry's members as saved; chose_target: the Target menu was used.
+-- was_group: the entry's members as saved (a member's `was`: its place there); sel: the member chosen in the
+-- group's own list; chose_target: the Target menu was used on the whole group.
 local E = { id = nil, kind = "ma", pick = nil, target = "t", line = nil, results = {}, opened = nil, auto_name = nil,
   group = nil, sticky = false }
 local BUILD_W = 576
@@ -462,21 +463,6 @@ local function refresh_bbar()
   })
 end
 
--- Target choices for the kind and pick, plus the current target if it is not among them.
-local function target_choices()
-  if not E.kind then return { { "", "(not used)" } } end
-  local choices = {}
-  for i, c in ipairs(builder.targets_for(E.kind, E.pick and E.pick.name)) do choices[i] = c end
-  local held = false
-  for _, c in ipairs(choices) do
-    if c[1] == E.target then held = true end
-  end
-  if not held and data.trim(E.target) ~= "" then
-    choices[#choices + 1] = { E.target, builder.target_label(E.kind, E.target, E.pick and E.pick.name) }
-  end
-  return choices
-end
-
 local GROUP_TIP = "A group is one slot that opens a list to pick from. Make a Group of These takes everything shown; "
   .. "Pick for a Group starts empty, then click the ones you want."
 local PICKING_TIP = "Click a result to add it to the group or take it out. Add All Shown adds every result. "
@@ -489,6 +475,13 @@ local function viewing_members(query)
   return E.group ~= nil and not E.browse and not E.opened and data.trim(query) == ""
 end
 
+-- The group's own list always has a member chosen: the first unless another was.
+local function settle_sel(query)
+  if not viewing_members(query) then return end
+  local n = #E.group
+  E.sel = n > 0 and math.min(E.sel or 1, n) or nil
+end
+
 local function refresh_group_buttons(query)
   local items
   if E.group then
@@ -497,7 +490,7 @@ local function refresh_group_buttons(query)
     items = { "Make a Group of These", "Pick for a Group" }
   end
   ui.update(WIN, "grp", { items = items, tip = E.group and PICKING_TIP or GROUP_TIP })
-  -- Order and removal: only over the group's own list.
+  -- Order, removal and copies: only over the group's own list.
   ui.update(WIN, "ord", { hidden = not (E.kind and viewing_members(query) and #E.group > 0) })
 end
 
@@ -522,6 +515,72 @@ local function group_target()
   return nil
 end
 
+-- The action of the member chosen in the group's own list (nil: none).
+local function chosen_action(query)
+  local m = viewing_members(query) and E.sel and E.group[E.sel]
+  return m and m.action or nil
+end
+
+-- Whether the members the menu applies to have different targets.
+local function mixed_targets()
+  local first
+  for _, m in ipairs(E.group or {}) do
+    if takes_target(m.action) then
+      if first and m.action.target ~= first then return true end
+      first = first or m.action.target
+    end
+  end
+  return false
+end
+
+-- Target choices for the chosen member, else the kind and pick, plus the current target if it is not among them;
+-- first "(mixed)" (no value) when the group's members differ. Then the value to show.
+local function target_choices(query)
+  if not E.kind then return { { "", "(not used)" } }, "" end
+  local a = chosen_action(query)
+  local kind, name, value = E.kind, E.pick and E.pick.name, E.target
+  if a then kind, name, value = a.kind, a.name, a.target end
+  local choices = {}
+  for i, c in ipairs(builder.targets_for(kind, name)) do choices[i] = c end
+  if not a and kind ~= "equip" and mixed_targets() then
+    table.insert(choices, 1, { nil, "(mixed)" })
+    return choices, nil
+  end
+  local held = false
+  for _, c in ipairs(choices) do
+    if c[1] == value then held = true end
+  end
+  if not held and data.trim(value) ~= "" then
+    choices[#choices + 1] = { value, builder.target_label(kind, value, name) }
+  end
+  return choices, value or ""
+end
+
+local function refresh_target(query)
+  local a = chosen_action(query)
+  local choices, value = target_choices(query)
+  local labels, at = {}, 1
+  for i, c in ipairs(choices) do
+    labels[i] = c[2]
+    if c[1] == value then at = i end
+  end
+  local label = (a and a.kind or E.kind) == "equip" and "Equipment slot" or "Target"
+  if a then
+    label = ("%s of %d. %s"):format(label, E.sel, E.group[E.sel].name)
+  elseif E.group and label == "Target" then
+    label = "Target of all members"
+  end
+  -- A command group's members each keep their own, until one that takes a target is chosen.
+  local hidden = not E.kind
+  if a and a.kind == "cmd" then
+    local c = builder.command(a.name)
+    hidden = not (c and c.target)
+  elseif E.group and not a and E.kind == "cmd" then
+    hidden = true
+  end
+  ui.update(WIN, "target", { label = label, items = labels, at = at, hidden = hidden })
+end
+
 local function group_summary()
   local names = {}
   for i = 1, math.min(#E.group, 6) do names[i] = E.group[i].name end
@@ -533,18 +592,11 @@ end
 local function refresh_choice()
   refresh_group_buttons(ui.get(WIN, "q").text)
   ui.update(WIN, "btype", { at = builder.type_index(E.kind) })
-  local labels, at = {}, 1
-  for i, c in ipairs(target_choices()) do
-    labels[i] = c[2]
-    if c[1] == (E.target or "") then at = i end
-  end
-  ui.update(WIN, "target", { label = E.kind == "equip" and "Equipment slot" or "Target", items = labels, at = at })
   -- A macro is its typed lines alone: no search, list, group or Target; an action has no lines.
-  for _, id in ipairs({ "q", "found", "fcount", "grp", "target" }) do
+  for _, id in ipairs({ "q", "found", "fcount", "grp" }) do
     ui.update(WIN, id, { hidden = not E.kind })
   end
-  -- Commands in a group keep their own targets (set_target passes them over).
-  if E.group and E.kind == "cmd" then ui.update(WIN, "target", { hidden = true }) end
+  refresh_target(ui.get(WIN, "q").text)
   ui.update(WIN, "extra", { hidden = E.kind ~= nil })
 end
 
@@ -559,23 +611,30 @@ local function refresh_results(query, at)
     ui.update(WIN, "fcount", { text = "" })
     return
   end
-  if E.group then refresh_group_buttons(query) end
-  -- A group with no search lists its members in order; a click chooses one to move or remove.
+  if E.group then
+    settle_sel(query)
+    refresh_group_buttons(query)
+    refresh_target(query)
+  end
+  -- A group with no search lists its members in order; a click chooses one to work on.
   if viewing_members(query) then
     E.results = {}
     local rows = {}
-    if E.sel then E.sel = #E.group > 0 and math.min(E.sel, #E.group) or nil end
     for k, m in ipairs(E.group) do
       local a = actions.of({ lines = { data.command(m.action) or "" }, action = m.action })
       E.results[k] = { member = k }
       local icon = a and { kind = a.kind, id = a.id } or nil
-      rows[k] = { ("%d.  %s"):format(k, m.name), "", "", icon = icon, hover = tooltip.action(icon, m.name),
-        colour = k == E.sel and SELECTED or nil }
+      local t = m.action and data.trim(m.action.target) or ""
+      if t ~= "" then t = m.action.kind == "equip" and builder.target_label("equip", t) or "<" .. t .. ">" end
+      -- Under Target for commands, else the last column.
+      local cmd = E.kind == "cmd"
+      rows[k] = { ("%d.  %s"):format(k, m.name), cmd and t or "", cmd and "" or t, icon = icon,
+        hover = tooltip.action(icon, m.name), colour = k == E.sel and SELECTED or nil }
     end
-    ui.update(WIN, "found", { rows = rows, at = math.max(1, math.min(at or E.sel or 1, #rows)) })
+    ui.update(WIN, "found", { rows = rows, at = E.sel or 1 })
     ui.update(WIN, "fcount", { text = #rows == 0 and "No members yet: press Show All or search, then click to add."
-      or E.sel and ("Chosen: %s. Move Up, Move Down or Remove."):format(E.group[E.sel].name)
-      or "Click a member to move or remove it. Show All or search to add more." })
+      or ("Chosen: %s. Move, Remove, Duplicate or set its Target.%s"):format(E.group[E.sel].name,
+        #rows > 1 and " Show All sets every target." or "") })
     return
   end
   local found, more = builder.find(E.kind, query, E.opened and E.opened.list)
@@ -646,7 +705,7 @@ function open_builder(id, shared)
           line = m.action.line }
         -- An older group saved its trusts as spells.
         if a and a.kind == "ma" and builder.is_trust(a.name) then a.kind = "trust" end
-        E.group[k] = { name = m.name, action = a, lines = m.lines }
+        E.group[k] = { name = m.name, action = a, lines = m.lines, was = k }
       end
       local first = E.group[1] and E.group[1].action
       E.kind = first and first.kind or "ja"
@@ -689,11 +748,11 @@ end
 -- Puts `e` in the group, on the group's target when it has one.
 local function add_member(e)
   local m = member_of(e)
-  local settled = E.chose_target or group_target() ~= nil
+  local common = group_target() or E.chose_target and E.target or nil
   if takes_target(m.action) then
-    if settled then
-      m.action.target = E.target
-    else
+    -- Members on different targets: a new one keeps its own.
+    if not mixed_targets() then
+      if common then m.action.target = common end
       E.target = m.action.target
     end
   elseif #E.group == 0 and not E.chose_target then
@@ -707,7 +766,7 @@ local function pick(index)
   if not e then return end
   if e.member then
     E.sel = e.member
-    refresh_results("", index)
+    refresh_results("")
     refresh_choice()
     return
   end
@@ -719,12 +778,16 @@ local function pick(index)
   if E.group then
     local k = member_index(E.kind, e.name)
     if k then
-      table.remove(E.group, k)
-      -- The chosen member stays the same one.
-      if E.sel == k then
-        E.sel = nil
-      elseif E.sel and k < E.sel then
-        E.sel = E.sel - 1
+      -- Every copy of it.
+      while k do
+        table.remove(E.group, k)
+        -- The chosen member stays the same one.
+        if E.sel == k then
+          E.sel = nil
+        elseif E.sel and k < E.sel then
+          E.sel = E.sel - 1
+        end
+        k = member_index(E.kind, e.name)
       end
     else
       add_member(e)
@@ -752,14 +815,24 @@ local function pick(index)
 end
 
 local function set_target(index)
-  local c = target_choices()[index]
-  if not c or not E.kind then return end
+  local query = ui.get(WIN, "q").text
+  local c = target_choices(query)[index]
+  if not c or not c[1] or not E.kind then return end
+  -- A chosen member: its target alone.
+  local a = chosen_action(query)
+  if a then
+    a.target = c[1]
+    refresh_results(query, E.sel)
+    refresh_choice()
+    return
+  end
   E.target = c[1]
   if E.kind ~= "equip" and E.kind ~= "cmd" then E.chose_target = true end
   -- Members that target only you keep <me>.
   for _, m in ipairs(E.group or {}) do
     if takes_target(m.action) then m.action.target = c[1] end
   end
+  if viewing_members(query) then refresh_results(query) end
   refresh_choice()
 end
 
@@ -779,6 +852,22 @@ local function change_member(by)
     table.remove(E.group, i)
   end
   refresh_results("")
+  refresh_choice()
+end
+
+-- A copy of the chosen member after it, chosen in its place (the same action for another target).
+local function duplicate_member()
+  local i = E.sel
+  local m = E.group and i and E.group[i]
+  if not m then
+    say("click a member first.")
+    return
+  end
+  local a = m.action
+  table.insert(E.group, i + 1, { name = m.name, lines = m.lines,
+    action = a and { kind = a.kind, name = a.name, target = a.target, line = a.line } })
+  E.sel = i + 1
+  refresh_results("", E.sel)
   refresh_choice()
 end
 
@@ -809,9 +898,9 @@ local function toggle_group()
     ui.update(WIN, "name", { text = auto })
     E.auto_name = auto
   end
-  E.opened, E.browse = nil, nil
-  ui.update(WIN, "q", { text = "" })
-  refresh_results("")
+  -- Stays on what was grouped, now ticked: the Target menu there is every member's.
+  E.browse = true
+  refresh_results(ui.get(WIN, "q").text)
   refresh_choice()
 end
 
@@ -881,11 +970,8 @@ local function save_builder()
     local c = entry.action and entry.action.kind == "cmd" and builder.command(entry.action.name)
     entry.name = c and c.title or entry.action and entry.action.name or entry.lines[1]:sub(1, 24)
   end
-  -- Each last pick stays on its member, wherever that is now.
-  local undo
-  if entry.group and E.was_group then undo = data.follow_last(S.mj, E.id, E.was_group, entry.group) end
-  local id, why = data.save_entry(S.mj, E.id, entry, E.sticky)
-  if not id and undo then undo() end
+  -- A group's last picks stay on their members (E.was_group: as they were).
+  local id, why = data.save_entry(S.mj, E.id, entry, E.sticky, E.was_group)
   if why then
     -- A new shared macro was not made: the builder stays open with it. An edit is kept where the macro was.
     say((id and "the macro was saved, but could not be moved: " or "the macro could not be saved: ") .. why)
@@ -970,8 +1056,8 @@ local function spec(drop, build, area)
           tip = "Enter or click one to build the macro on it." },
         { type = "text", id = "fcount", text = "", dim = true },
         { type = "buttons", id = "grp", items = { "Make a Group of These", "Pick for a Group" }, tip = GROUP_TIP },
-        { type = "buttons", id = "ord", items = { "Move Up", "Move Down", "Remove" }, hidden = true,
-          tip = "The group's list opens in this order. Click a member first." },
+        { type = "buttons", id = "ord", items = { "Move Up", "Move Down", "Remove", "Duplicate" }, hidden = true,
+          tip = "The group's list opens in this order." },
         { type = drop, id = "target", label = "Target", items = { "<t> Current target" }, at = 1 },
         area == "textarea"
             and { type = "textarea", id = "extra", label = "Lines", text = "", lines = 6, max = 1024,
@@ -1089,8 +1175,10 @@ local function define()
           change_member(-1)
         elseif e.index == 2 then
           change_member(1)
-        else
+        elseif e.index == 3 then
           change_member(nil)
+        else
+          duplicate_member()
         end
       elseif e.id == "bbar" then
         if e.index == 1 then

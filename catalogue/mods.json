@@ -1358,14 +1358,14 @@
         },
         {
           "path": "src/chooser.lua",
-          "sha256": "28e4b818ee545dd7e24f9aa99b1ab5ab6f32c7d4d524c1911d66d7c9cdde10ee",
-          "size": 4974,
+          "sha256": "6018b97b31201cadbaff61d30f33366bc4fa196f3d03fc2b36ffe1f1421f79f0",
+          "size": 5459,
           "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/hotbar/src/chooser.lua"
         },
         {
           "path": "src/data.lua",
-          "sha256": "6630badf1a7ec12c8fde705f4970570cc9603d22e502ecee6f255b277d002b82",
-          "size": 32017,
+          "sha256": "336bdcc3c63a17a54020295a7a29ad4867b34bbcc7105c6b0a2fadbcf7827a7c",
+          "size": 32457,
           "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/hotbar/src/data.lua"
         },
         {
@@ -1394,8 +1394,8 @@
         },
         {
           "path": "src/manager.lua",
-          "sha256": "630f4641a442f5a4f01c2681172a0506eb5328d2aec4fd6f1bfbaa63d7c5ec50",
-          "size": 44554,
+          "sha256": "43f4e3f75b491529fe92448ae9adc668750cc1587f0484e3684154c5a7f19118",
+          "size": 47498,
           "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/hotbar/src/manager.lua"
         },
         {

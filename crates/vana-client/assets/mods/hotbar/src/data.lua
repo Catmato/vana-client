@@ -632,24 +632,80 @@ function M.set_sticky(main, id, on)
   end)
 end
 
+-- Whether two group members are the same action (an older group's trusts are spells).
+local function same_member(a, b)
+  local x, y = a.action, b.action
+  if not (x and y) then return a.name == b.name end
+  local function kind(k) return k == "trust" and "ma" or k end
+  return kind(x.kind) == kind(y.kind) and x.name == y.name
+end
+
+-- Where member `k` of `before` is in `after`: the one marked as it (`was`), else one with its action and target,
+-- else with its action, else the first.
+local function place_of(before, k, after)
+  local was = before[k]
+  for j, m in ipairs(after) do
+    if m.was == k then return j end
+  end
+  local like
+  for j, m in ipairs(after) do
+    if same_member(was, m) then
+      if (was.action and was.action.target) == (m.action and m.action.target) then return j end
+      like = like or j
+    end
+  end
+  return like or 1
+end
+
+-- Group `id` now has members `after` in place of `before`: moves its last pick (every job's, for a shared one) to
+-- where that member is, or to the first when it was taken out. Returns whether any moved; the caller saves them.
+local function follow_last(main, id, before, after)
+  local t = last_picks()
+  if type(t) ~= "table" then return false end
+  local moved = false
+  for key, k in pairs(t) do
+    local job, ref = key:match("^(.-):(.+)$")
+    local at = tonumber(k) or 1
+    if before[at] and ref == id and (M.is_sticky(id) or job == tostring(main)) then
+      local now = place_of(before, at, after)
+      moved = moved or now ~= k
+      t[key] = now
+    end
+  end
+  return moved
+end
+
 -- Saves an entry under `id` (nil: a new id), then makes it shared or the job's when `want` says so (nil: as it is).
 -- Returns its id; when a file cannot be written, also why (an edit is kept where the entry was; a new shared entry
--- is not made, and its id is nil).
-function M.save_entry(main, id, entry, want)
+-- is not made, and its id is nil). `was`: a group's members before this edit; its last picks follow them, saved only
+-- with the files.
+function M.save_entry(main, id, entry, want, was)
   local shared = id == nil and want or id ~= nil and M.is_sticky(tostring(id))
   local function put()
     local nid = id ~= nil and tostring(id) or shared and new_sticky_id() or new_job_id(main)
     lib_of(main, nid, true)[nid] = clean_entry(entry)
     return nid
   end
+  local function follow(nid)
+    return was ~= nil and is_table(entry.group) and follow_last(main, nid, was, entry.group)
+  end
   local nid, why
   if shared then
-    nid, why = with_sticky(put)
+    -- Inside the lock: its rollback puts the picks back too.
+    nid, why = with_sticky(function()
+      local new = put()
+      follow(new)
+      return new
+    end)
     nid = nid or (id ~= nil and tostring(id) or nil)
   else
     nid = put()
     local ok, err = M.save()
-    if not ok then why = tostring(err) end
+    if not ok then
+      why = tostring(err)
+    elseif follow(nid) then
+      pcall(storage.save)
+    end
   end
   if why or want == nil or want == M.is_sticky(nid) then return nid, why end
   local moved, mwhy = M.set_sticky(main, nid, want)
@@ -685,46 +741,6 @@ function M.set_last_member(macro, k)
   if storage.character.hb_last[lk] == k then return end
   storage.character.hb_last[lk] = k
   pcall(storage.save)
-end
-
--- Whether two group members are the same action (an older group's trusts are spells).
-local function same_member(a, b)
-  local x, y = a.action, b.action
-  if not (x and y) then return a.name == b.name end
-  local function kind(k) return k == "trust" and "ma" or k end
-  return kind(x.kind) == kind(y.kind) and x.name == y.name
-end
-
--- Before group `id` is saved with members `after` in place of `before`: moves its last pick (every job's, for a
--- shared one) to where that member will be, or to the first when it is taken out. Returns a function undoing it.
-function M.follow_last(main, id, before, after)
-  local t = storage and storage.character and storage.character.hb_last
-  if type(t) ~= "table" then return function() end end
-  local old = {}
-  for key, k in pairs(t) do
-    local job, ref = key:match("^(.-):(.+)$")
-    local was = before[tonumber(k) or 1]
-    if was and ref == tostring(id) and (M.is_sticky(id) or job == tostring(main)) then
-      local now = 1
-      for j, m in ipairs(after) do
-        if same_member(was, m) then
-          now = j
-          break
-        end
-      end
-      if now ~= k then old[key] = k end
-      t[key] = now
-    end
-  end
-  local function put(values)
-    -- A failed save may have put its own copy of the table back.
-    local now = storage.character.hb_last
-    if next(values) == nil or type(now) ~= "table" then return end
-    for key, k in pairs(values) do now[key] = k end
-    pcall(storage.save)
-  end
-  if next(old) ~= nil then pcall(storage.save) end
-  return function() put(old) end
 end
 
 function M.current_member(macro)
