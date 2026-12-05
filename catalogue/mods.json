@@ -1430,8 +1430,8 @@
         },
         {
           "path": "src/slotview.lua",
-          "sha256": "29954cd59abd461f97e25d596c11c17c1156f62a0c7479b339981fa758e7769c",
-          "size": 8490,
+          "sha256": "4aac6387b7a65e73d0bb5bf375e50fad56be697fa1057ec28b6bb779ccfbf371",
+          "size": 8608,
           "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/hotbar/src/slotview.lua"
         },
         {
