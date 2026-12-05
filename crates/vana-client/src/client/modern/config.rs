@@ -75,6 +75,7 @@ const PAGES: [(&str, &str, &[Item]); 14] = [
         &[
             Head("Look"),
             Ours("Interface"),
+            Ours("Theme"),
             Ours("Interface Size"),
             Ours("Panel Opacity"),
             Ours("UI Setup"),

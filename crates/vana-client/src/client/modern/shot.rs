@@ -817,6 +817,8 @@ pub struct Opts {
     pub rows: Option<String>,
     /// A window border style by name (borders.rs): the panels, the menu and an edge window drawn in it.
     pub borders: Option<String>,
+    /// A theme by name.
+    pub theme: Option<String>,
     /// The windows' background opacity.
     pub opacity: f32,
     /// A panel of the kit's controls.
@@ -861,7 +863,10 @@ pub fn shot(width: u32, height: u32, scale: u32, backdrop: Option<&Path>, out: &
     let mut warm = ctx.run_ui(egui::RawInput { max_texture_side: side, ..Default::default() }, |_| {});
     let mut deltas: Vec<_> = warm.textures_delta.set.drain().collect();
     warm.textures_delta.clear();
-    let m = Modern::new(&ctx);
+    let mut m = Modern::new(&ctx);
+    if let Some(name) = &opts.theme {
+        m.set_theme(&ctx, name);
+    }
     m.set_opacity(opts.opacity);
     if let Some(name) = &opts.rows {
         m.row_style.set(super::rows::Style::from_name(name).with_context(|| format!("no row style {name}"))?);
@@ -870,7 +875,7 @@ pub fn shot(width: u32, height: u32, scale: u32, backdrop: Option<&Path>, out: &
         m.border_style.set(super::borders::Style::from_name(name).with_context(|| format!("no border style {name}"))?);
     }
     if let Some((r, s)) = &opts.font {
-        super::theme::install_fonts_with(&ctx, Some((std::fs::read(r)?, std::fs::read(s)?)));
+        super::theme::install_fonts_with(&ctx, &m.theme, Some((std::fs::read(r)?, std::fs::read(s)?)));
     }
     let zoom = m.theme.zoom(height as f32, scale);
     ctx.set_zoom_factor(zoom);

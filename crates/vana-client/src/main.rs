@@ -665,6 +665,9 @@ enum Cmd {
         /// The panels, the menu and an edge window in a border style: pack, hairline, gilt, corners, shadow.
         #[arg(long)]
         borders: Option<String>,
+        /// A theme by name (Bronze, Neon, or one in the themes folder).
+        #[arg(long)]
+        theme: Option<String>,
         /// The windows' background opacity (config modern_opacity).
         #[arg(long, default_value_t = 0.85)]
         opacity: f32,
@@ -1538,6 +1541,7 @@ fn main() -> Result<()> {
             font_strong,
             rows,
             borders,
+            theme,
             opacity,
             kit,
             alliance,
@@ -1563,6 +1567,7 @@ fn main() -> Result<()> {
                     list,
                     rows,
                     borders,
+                    theme,
                     opacity,
                     kit,
                     alliance,

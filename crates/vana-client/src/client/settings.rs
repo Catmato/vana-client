@@ -45,6 +45,7 @@ pub struct Settings {
     pub modern_ui: bool,
     pub modern_scale: u32,
     pub modern_opacity: u32,
+    pub modern_theme: String,
     /// The mod packs in priority order (the Mods page; config `mods`).
     pub mods: Vec<crate::config::ModRef>,
     /// UI Setup's Reset pressed: this character's modern panels go back to where they start; its From: the setup
@@ -95,6 +96,7 @@ impl Settings {
             modern_ui: c.modern_ui,
             modern_scale: c.modern_scale,
             modern_opacity: pct(c.modern_opacity),
+            modern_theme: c.modern_theme.clone(),
             mods: crate::modpack::merged(&c.mods, &crate::modpack::folders()),
             reset_places: false,
             copy_ui: None,
@@ -135,6 +137,7 @@ impl Settings {
         c.modern_ui = self.modern_ui;
         c.modern_scale = self.modern_scale;
         c.modern_opacity = self.modern_opacity as f32 / 100.0;
+        c.modern_theme = self.modern_theme.clone();
         c.mods = self.mods.clone();
         c.gamepad = self.gamepad;
         c.gamepad_deadzone = self.gamepad_dead as f32 / 100.0;
@@ -197,6 +200,7 @@ enum Val {
     ModernUi,
     ModernScale,
     ModernOpacity,
+    ModernTheme,
     ResetPlaces,
     Gamepad,
     PadDeadZone,
@@ -448,6 +452,15 @@ const EXTRA_TABS: [&str; 4] = ["Maps", "Timers", "Battle", "Misc."];
 
 /// `in_game`: the volumes are the Gameplay page's there, so the Sound page leaves them out. `modern`: the minimap's and
 /// the Timers' place and size are set by dragging them there, so those rows are left out.
+/// Rows only the modern UI's Config page shows (it groups rows by name; no classic page holds them).
+const MODERN_ONLY: &[SRow] = &[row(
+    "Theme",
+    "How the modern windows look. Themes are folders in the themes folder of the game's data (not retail).",
+    Val::ModernTheme,
+    &[],
+    When::Now,
+)];
+
 fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] {
     use Val::*;
     use When::*;
@@ -902,6 +915,8 @@ pub struct SettingsUi {
     pub gpus: Vec<String>,
     /// The other characters' and jobs' modern UI setups kept (client/uiconf.rs), for UI Setup's From.
     pub profiles: Vec<(String, String)>,
+    /// The modern UI's themes by name.
+    pub themes: Vec<String>,
     /// In game: the character and job (once known) a Lua mod's switch kept per character or job is for.
     pub scope_at: Option<(String, Option<String>)>,
     /// UI Setup's stop picked but not done yet (0 As Moved, 1 Reset, then From each of `profiles`). Both replace this
@@ -973,6 +988,7 @@ impl SettingsUi {
             monitors: Vec::new(),
             gpus: Vec::new(),
             profiles: Vec::new(),
+            themes: super::modern::theme_names(),
             scope_at: None,
             ui_pick: 0,
             ui_mouse: false,
@@ -1110,6 +1126,7 @@ impl SettingsUi {
             | Val::FrameLimit
             | Val::ResetPlaces
             | Val::Monitor
+            | Val::ModernTheme
             | Val::Gpu
             | Val::Music
             | Val::Effects
@@ -1140,7 +1157,7 @@ impl SettingsUi {
     fn get(&self, v: Val) -> u32 {
         match v {
             Val::Tool(n) => self.tool_get(n),
-            Val::Size(..) | Val::Gamma | Val::Monitor | Val::Gpu => 0,
+            Val::Size(..) | Val::Gamma | Val::Monitor | Val::ModernTheme | Val::Gpu => 0,
             Val::FrameLimit => self.s.frame_limit,
             Val::Aniso => self.s.anisotropy as u32,
             Val::Antialias => self.s.antialias,
@@ -1310,6 +1327,10 @@ impl SettingsUi {
                 (self.monitors.len().max(1), self.monitors.iter().position(|m| m.0 == self.s.monitor).unwrap_or(0))
             }
             Val::Gpu => (self.gpus.len() + 1, self.gpus.iter().position(|g| *g == self.s.gpu).map_or(0, |i| i + 1)),
+            Val::ModernTheme => (
+                self.themes.len().max(1),
+                self.themes.iter().position(|t| t.eq_ignore_ascii_case(&self.s.modern_theme)).unwrap_or(0),
+            ),
             // As Moved, Reset, then From each kept setup (the pick, not done yet).
             Val::ResetPlaces => (self.profiles.len() + 2, self.ui_pick),
             Val::Music => (21, (self.s.music / 5) as usize),
@@ -1351,6 +1372,11 @@ impl SettingsUi {
             Val::Monitor => {
                 if let Some(m) = self.monitors.get(i) {
                     self.s.monitor = m.0.clone();
+                }
+            }
+            Val::ModernTheme => {
+                if let Some(t) = self.themes.get(i) {
+                    self.s.modern_theme = t.clone();
                 }
             }
             Val::Gpu => {
@@ -1399,6 +1425,7 @@ impl SettingsUi {
                     |p| format!("From {}?", super::uiconf::label(&self.profiles, p)),
                 ),
             },
+            Val::ModernTheme => self.s.modern_theme.clone(),
             Val::Gpu if self.s.gpu.is_empty() => "Default".into(),
             // The name without the driver's part ("AMD Radeon RX 6800 XT (RADV NAVI21)").
             Val::Gpu => self.s.gpu.split(" (").next().unwrap_or_default().to_string(),
@@ -1904,6 +1931,7 @@ impl SettingsUi {
         let pages = (0..PACKS).map(|t| (Kind::Settings, t)).chain((0..EXTRA_TABS.len()).map(|t| (Kind::Extras, t)));
         let ours = pages
             .flat_map(|(k, t)| rows(k, t, self.in_game, self.s.modern_ui).iter())
+            .chain(MODERN_ONLY.iter().filter(|_| self.s.modern_ui))
             .find(|r| r.label == label)
             .map(Row::from)
             .map(|mut r| {

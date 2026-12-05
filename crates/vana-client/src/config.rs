@@ -522,6 +522,8 @@ pub struct Config {
     pub modern_scale: u32,
     /// How opaque the modern windows' backgrounds are (0.1 ..= 1).
     pub modern_opacity: f32,
+    /// The modern UI's theme by name (assets/modern/themes, or a folder in the themes folder on disk).
+    pub modern_theme: String,
     pub modern_places: std::collections::BTreeMap<String, ModernLayout>,
     pub modern_chat_font: f32,
     /// The modern edge windows folded to their tabs, by panel (the minimap, Wide Scan).
@@ -838,6 +840,7 @@ impl Default for Config {
             modern_ui: false,
             modern_scale: 60,
             modern_opacity: 0.85,
+            modern_theme: "Bronze".into(),
             modern_places: Default::default(),
             modern_chat_font: 15.0,
             modern_folded: Default::default(),

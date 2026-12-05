@@ -1,0 +1,36 @@
+# Deep navy glass, cyan and violet neon edges, glowing gauges.
+name = "Neon"
+base = "Bronze"
+
+[palette]
+charcoal = "#03050b"
+surface = "#0d1528"
+bronze = "#2f5d8f"
+gold = "#8ff3ff"
+focus = "#3ec5ff"
+hp = "#ff4d74"
+mp = "#3aa8ff"
+tp = "#ffc23d"
+text = "#e9f2ff"
+muted = "#8394b8"
+accent = "#36e2ff"
+accent2 = "#b34dff"
+glow = "#2fd6ff"
+panel_top = "#121d38"
+panel_bottom = "#05080f"
+alert = "#ff3d6a"
+valid = "#2affc6"
+invalid = "#ff3d6a"
+cast = "#c78bff"
+experience = "#ffd56a"
+experience_capped = "#7fb8ff"
+
+[style]
+frame = "neon"
+rows = "neon"
+controls = "neon"
+gauges = "neon"
+radius = 10.0
+glow = 1.0
+border = 1.0
+anim = 1.0

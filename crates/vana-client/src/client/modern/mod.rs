@@ -89,7 +89,7 @@ pub use padwin::{events as pad_events, takes_keys as pad_takes_keys};
 pub use status::key as status_key;
 pub use storage::key as storage_key;
 use theme::{Art, LABEL, NAME, STRONG};
-pub use theme::{Theme, frame_image, sprite_pixels};
+pub use theme::{Theme, frame_image, names as theme_names, sprite_pixels};
 
 pub use crate::config::{ModernDock as Dock, ModernLayout as Layout, ModernPlace as Place};
 use std::collections::HashMap;
@@ -99,6 +99,9 @@ type ScanViewKey = (Option<(u64, usize, u16)>, (f32, f32), Option<(f32, f32, f32
 
 pub struct Modern {
     pub theme: Theme,
+    /// The theme last asked for (config modern_theme), and when its files were last checked for edits.
+    theme_want: String,
+    theme_checked: std::time::Instant,
     art: Art,
     /// The chat window's tab and whether its settings are open.
     chat_tab: std::cell::Cell<u8>,
@@ -203,9 +206,13 @@ pub struct Modern {
 
 impl Modern {
     pub fn new(ctx: &Context) -> Self {
-        theme::install_fonts(ctx);
+        let theme = Theme::load();
+        theme::install_fonts(ctx, &theme);
+        let look = theme.look;
         Self {
-            theme: Theme::load(),
+            theme,
+            theme_want: String::new(),
+            theme_checked: std::time::Instant::now(),
             art: Art::load(ctx),
             chat_tab: Default::default(),
             chat_settings: Default::default(),
@@ -213,8 +220,8 @@ impl Modern {
             dragging: Default::default(),
             lobby_text: Default::default(),
             opacity: std::cell::Cell::new(0.85),
-            row_style: Default::default(),
-            border_style: Default::default(),
+            row_style: std::cell::Cell::new(look.rows),
+            border_style: std::cell::Cell::new(look.frame),
             images: Default::default(),
             images_pruned: Default::default(),
             log_found: Default::default(),
@@ -265,6 +272,31 @@ impl Modern {
         }
     }
 
+    /// Switches to theme  (fonts, sprites, chrome), keeping the mods' colours.
+    pub fn set_theme(&mut self, ctx: &Context, name: &str) {
+        let t = Theme::named(name);
+        theme::install_fonts(ctx, &t);
+        self.art.set_theme_sprites(ctx, &t.sprites);
+        self.row_style.set(t.look.rows);
+        self.border_style.set(t.look.frame);
+        t.carry_skin(&self.theme);
+        log::info!("modern UI theme: {}", t.name);
+        self.theme = t;
+        self.theme_want = name.to_string();
+        self.styled = false;
+    }
+
+    /// The config's theme, or the current one's files edited: switched or read again.
+    fn follow_theme(&mut self, ctx: &Context, want: &str) {
+        let stale = self.theme_checked.elapsed().as_secs_f32() >= 1.0 && {
+            self.theme_checked = std::time::Instant::now();
+            self.theme.stale()
+        };
+        if want != self.theme_want || stale {
+            self.set_theme(ctx, want);
+        }
+    }
+
     /// The windows' background opacity from the config (Settings' Panel Opacity).
     pub fn set_opacity(&self, o: f32) {
         self.opacity.set(o.clamp(0.1, 1.0));
@@ -285,6 +317,7 @@ impl Modern {
         window: [u32; 2],
         cfg: &mut crate::config::Config,
     ) -> bool {
+        self.follow_theme(ctx, &cfg.modern_theme);
         let zoom = self.theme.zoom(window[1] as f32, cfg.modern_scale);
         if (zoom - self.zoom).abs() > 0.001 {
             ctx.set_zoom_factor(zoom);
