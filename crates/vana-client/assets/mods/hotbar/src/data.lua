@@ -687,6 +687,46 @@ function M.set_last_member(macro, k)
   pcall(storage.save)
 end
 
+-- Whether two group members are the same action (an older group's trusts are spells).
+local function same_member(a, b)
+  local x, y = a.action, b.action
+  if not (x and y) then return a.name == b.name end
+  local function kind(k) return k == "trust" and "ma" or k end
+  return kind(x.kind) == kind(y.kind) and x.name == y.name
+end
+
+-- Before group `id` is saved with members `after` in place of `before`: moves its last pick (every job's, for a
+-- shared one) to where that member will be, or to the first when it is taken out. Returns a function undoing it.
+function M.follow_last(main, id, before, after)
+  local t = storage and storage.character and storage.character.hb_last
+  if type(t) ~= "table" then return function() end end
+  local old = {}
+  for key, k in pairs(t) do
+    local job, ref = key:match("^(.-):(.+)$")
+    local was = before[tonumber(k) or 1]
+    if was and ref == tostring(id) and (M.is_sticky(id) or job == tostring(main)) then
+      local now = 1
+      for j, m in ipairs(after) do
+        if same_member(was, m) then
+          now = j
+          break
+        end
+      end
+      if now ~= k then old[key] = k end
+      t[key] = now
+    end
+  end
+  local function put(values)
+    -- A failed save may have put its own copy of the table back.
+    local now = storage.character.hb_last
+    if next(values) == nil or type(now) ~= "table" then return end
+    for key, k in pairs(values) do now[key] = k end
+    pcall(storage.save)
+  end
+  if next(old) ~= nil then pcall(storage.save) end
+  return function() put(old) end
+end
+
 function M.current_member(macro)
   return macro.group and macro.group[M.last_member(macro)] or nil
 end

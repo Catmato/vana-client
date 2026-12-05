@@ -64,14 +64,14 @@ Waltzes, Jigs, Steps, the Flourishes, Stratagems, Blood Pact: Rage and Ward, Rea
 
 **Group slots:** one slot for several actions or commands. Open a list such as Rune Enchantment, or search (`cure`
 finds Cure to Cure VI; commas search for several names at once: `kupipi, ayame, zeid`), and press **Make a Group of
-These** to take everything shown, or **Pick for a Group** to start empty and click the ones you want (`[x]` marks a
-member; click again to take it out). **Add All Shown** adds every result. Save it and put it on a slot as any macro.
-The slot shows the member used last, with a small arrow in its corner. Pressing it (its key or a click) opens the
-members in a list over the slot, the one used last under the cursor: Up / Down and Enter, or a click, runs one; the
-number keys pick one too; Escape or a click elsewhere closes it. While you edit a group, **Show Members** lists them
-in order: click one, then **Move Up**, **Move Down** or **Remove**. **Show All** or a search adds more, of any type.
-The Target menu sets every member's target, but commands keep their own. Groups are optional: one slot per rune still
-works as before.
+These** to take everything shown, or **Pick for a Group** to start a group (with the action picked, if any) and click
+the ones you want (`[x]` marks a member; click again to take it out). **Add All Shown** adds every result. Save it and
+put it on a slot as any macro. The slot shows the member used last, with a small arrow in its corner. Pressing it (its
+key or a click) opens the members in a list over the slot, the one used last under the cursor: Up / Down and Enter, or
+a click, runs one; the number keys pick one too; Escape or a click elsewhere closes it. While you edit a group, **Show
+Members** lists them in order: click one, then **Move Up**, **Move Down** or **Remove**. **Show All** or a search adds
+more, of any type. The Target menu sets every member's target, and members added later take it too; commands, equipment
+and what only you can be the target of keep their own. Groups are optional: one slot per rune still works as before.
 
 **Shared macros:** turn **Shared** on in the Builder (New on the Shared Macros tab starts with it on) and the macro is
 in every job's library, on the Shared Macros tab (a teal edge marks its tile), on every character and world, for a

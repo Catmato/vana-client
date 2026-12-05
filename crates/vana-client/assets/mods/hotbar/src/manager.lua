@@ -33,7 +33,8 @@ local layout, leave_builder
 
 local open_builder
 -- Builder state. id: entry edited (nil: new); kind: action kind (nil: typed lines); pick: {name}; line: the
--- player's line over the built one; opened: {list, name} of an opener shown; group: members ({name, action}).
+-- player's line over the built one; opened: {list, name} of an opener shown; group: members ({name, action});
+-- was_group: the entry's members as saved; chose_target: the Target menu was used.
 local E = { id = nil, kind = "ma", pick = nil, target = "t", line = nil, results = {}, opened = nil, auto_name = nil,
   group = nil, sticky = false }
 local BUILD_W = 576
@@ -508,6 +509,19 @@ local function member_index(kind, name)
   return nil
 end
 
+-- Whether the Target menu applies to a member's action: not equipment, commands or what takes only us.
+local function takes_target(a)
+  return a ~= nil and a.kind ~= "equip" and a.kind ~= "cmd" and not builder.self_only(a.kind, a.name)
+end
+
+-- The target of the first member the menu applies to (nil: none).
+local function group_target()
+  for _, m in ipairs(E.group or {}) do
+    if takes_target(m.action) then return m.action.target end
+  end
+  return nil
+end
+
 local function group_summary()
   local names = {}
   for i = 1, math.min(#E.group, 6) do names[i] = E.group[i].name end
@@ -597,7 +611,9 @@ local function set_kind(kind)
   if kind == E.kind then return end
   -- A group keeps its members across types.
   E.kind, E.pick, E.opened, E.auto_icon = kind, nil, nil, nil
-  E.target = kind == "equip" and "main" or kind == "cmd" and "" or "t"
+  local held = group_target()
+  E.target = kind == "equip" and "main" or kind == "cmd" and "" or held or "t"
+  if not held then E.chose_target = nil end
   draw_bicon()
   refresh_results(ui.get(WIN, "q").text)
   refresh_choice()
@@ -614,7 +630,7 @@ function open_builder(id, shared)
   E.id = entry and tostring(id) or nil
   E.sticky = E.id ~= nil and data.is_sticky(E.id) or (E.id == nil and shared == true)
   E.kind, E.pick, E.target, E.auto_name, E.opened, E.group = "ma", nil, "t", nil, nil, nil
-  E.browse, E.sel = nil, nil
+  E.browse, E.sel, E.was_group, E.chose_target = nil, nil, nil, nil
   local name, extra = "", ""
   if entry then
     name = entry.name or ""
@@ -624,14 +640,17 @@ function open_builder(id, shared)
     if lined then
       E.kind = nil
     elseif type(entry.group) == "table" then
-      E.group = {}
+      E.group, E.was_group = {}, entry.group
       for k, m in ipairs(entry.group) do
-        E.group[k] = { name = m.name, action = m.action and { kind = m.action.kind, name = m.action.name,
-          target = m.action.target, line = m.action.line }, lines = m.lines }
+        local a = m.action and { kind = m.action.kind, name = m.action.name, target = m.action.target,
+          line = m.action.line }
+        -- An older group saved its trusts as spells.
+        if a and a.kind == "ma" and builder.is_trust(a.name) then a.kind = "trust" end
+        E.group[k] = { name = m.name, action = a, lines = m.lines }
       end
       local first = E.group[1] and E.group[1].action
       E.kind = first and first.kind or "ja"
-      E.target = first and first.target or "t"
+      E.target = E.kind ~= "equip" and E.kind ~= "cmd" and group_target() or first and first.target or "t"
     elseif entry.action then
       E.kind = entry.action.kind
       if E.kind == "ma" and builder.is_trust(entry.action.name) then E.kind = "trust" end
@@ -667,6 +686,22 @@ local function member_of(e)
   return { name = e.title or e.name, action = { kind = E.kind, name = e.name, target = e.target or "" } }
 end
 
+-- Puts `e` in the group, on the group's target when it has one.
+local function add_member(e)
+  local m = member_of(e)
+  local settled = E.chose_target or group_target() ~= nil
+  if takes_target(m.action) then
+    if settled then
+      m.action.target = E.target
+    else
+      E.target = m.action.target
+    end
+  elseif #E.group == 0 and not E.chose_target then
+    E.target = m.action.target
+  end
+  E.group[#E.group + 1] = m
+end
+
 local function pick(index)
   local e = E.results[index]
   if not e then return end
@@ -685,9 +720,14 @@ local function pick(index)
     local k = member_index(E.kind, e.name)
     if k then
       table.remove(E.group, k)
+      -- The chosen member stays the same one.
+      if E.sel == k then
+        E.sel = nil
+      elseif E.sel and k < E.sel then
+        E.sel = E.sel - 1
+      end
     else
-      E.group[#E.group + 1] = member_of(e)
-      if #E.group == 1 then E.target = E.group[1].action.target end
+      add_member(e)
     end
     -- Stay in the choices, on the row clicked.
     E.browse = true
@@ -702,7 +742,7 @@ local function pick(index)
     E.auto_name = e.title or e.name
   end
   if not E.pick or E.pick.name ~= e.name then
-    E.target = e.target
+    E.target, E.chose_target = e.target, nil
   end
   E.pick = { name = e.name }
   -- The icon follows the pick until one is picked for it.
@@ -715,12 +755,10 @@ local function set_target(index)
   local c = target_choices()[index]
   if not c or not E.kind then return end
   E.target = c[1]
+  if E.kind ~= "equip" and E.kind ~= "cmd" then E.chose_target = true end
   -- Members that target only you keep <me>.
   for _, m in ipairs(E.group or {}) do
-    if m.action and m.action.kind ~= "equip" and m.action.kind ~= "cmd"
-      and not builder.self_only(m.action.kind, m.action.name) then
-      m.action.target = c[1]
-    end
+    if takes_target(m.action) then m.action.target = c[1] end
   end
   refresh_choice()
 end
@@ -747,7 +785,7 @@ end
 -- Makes the results a group, or a group back into one action.
 local function toggle_group()
   if E.group then
-    E.group, E.browse, E.sel = nil, nil, nil
+    E.group, E.browse, E.sel, E.chose_target = nil, nil, nil, nil
     refresh_results(ui.get(WIN, "q").text)
     refresh_choice()
     return
@@ -761,8 +799,8 @@ local function toggle_group()
     say("nothing to group: search first, or open a list such as Rune Enchantment.")
     return
   end
-  E.group, E.pick = members, nil
-  E.target = members[1].action.target
+  E.group, E.pick, E.chose_target = members, nil, nil
+  E.target = group_target() or members[1].action.target
   local name = data.trim(ui.get(WIN, "name").text)
   if name == "" or name == E.auto_name then
     local q = data.trim(ui.get(WIN, "q").text)
@@ -796,8 +834,7 @@ local function add_all_shown()
   local added = 0
   for _, e in ipairs(E.results) do
     if not e.back and not e.list and not e.member and not member_index(E.kind, e.name) then
-      E.group[#E.group + 1] = member_of(e)
-      if #E.group == 1 then E.target = E.group[1].action.target end
+      add_member(e)
       added = added + 1
     end
   end
@@ -844,7 +881,11 @@ local function save_builder()
     local c = entry.action and entry.action.kind == "cmd" and builder.command(entry.action.name)
     entry.name = c and c.title or entry.action and entry.action.name or entry.lines[1]:sub(1, 24)
   end
+  -- Each last pick stays on its member, wherever that is now.
+  local undo
+  if entry.group and E.was_group then undo = data.follow_last(S.mj, E.id, E.was_group, entry.group) end
   local id, why = data.save_entry(S.mj, E.id, entry, E.sticky)
+  if not id and undo then undo() end
   if why then
     -- A new shared macro was not made: the builder stays open with it. An edit is kept where the macro was.
     say((id and "the macro was saved, but could not be moved: " or "the macro could not be saved: ") .. why)

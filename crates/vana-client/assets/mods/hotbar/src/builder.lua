@@ -257,17 +257,25 @@ end
 
 M.MAX_RESULTS = 150
 
+-- By kind and name, as found: an action's valid targets never change, and a group asks for each of its members.
+local self_cache = {}
+
 -- Whether action `name` targets only yourself.
 function M.self_only(kind, name)
   if not ABILITY_KIND[kind] and kind ~= "ma" and kind ~= "trust" then return false end
-  for _, e in ipairs(all_of(kind)) do
-    if e.name == name and e.icon then
-      local r = e.icon.kind == "spell" and res.spell(e.icon.id) or e.icon.kind == "ability" and res.ability(e.icon.id)
-      local t = r and r.targets or 0
-      return t ~= 0 and t & ~1 == 0
+  local known = self_cache[kind] or {}
+  self_cache[kind] = known
+  if known[name] == nil then
+    for _, e in ipairs(all_of(kind)) do
+      if e.icon then
+        local r = e.icon.kind == "spell" and res.spell(e.icon.id)
+          or e.icon.kind == "ability" and res.ability(e.icon.id)
+        local t = r and r.targets or 0
+        known[e.name] = t ~= 0 and t & ~1 == 0
+      end
     end
   end
-  return false
+  return known[name] == true
 end
 
 -- Choices matching `query` (commas separate terms; any one matching is enough), at most MAX_RESULTS (`more` when

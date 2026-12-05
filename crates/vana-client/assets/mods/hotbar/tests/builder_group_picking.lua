@@ -1,15 +1,19 @@
 -- Hotbars' group building in the Builder: a search for several names, members picked by clicking, Add All Shown,
--- Move Up and Remove in the group's own list, and a group of system commands.
+-- Move Up and Remove in the group's own list, and a group of system commands. Editing a group: an older one's trusts
+-- saved as spells, the chosen member and the last pick staying on their actions, and added members taking the target.
 
 local spells = {
   [1] = { name = "Ayame", kind = 8, mp = 0, cast_time = 1, recast = 1, targets = 1 },
   [2] = { name = "Kupipi", kind = 8, mp = 0, cast_time = 1, recast = 1, targets = 1 },
   [3] = { name = "Zeid", kind = 8, mp = 0, cast_time = 1, recast = 1, targets = 1 },
+  [4] = { name = "Cure", kind = 1, mp = 8, cast_time = 1, recast = 1, targets = 0x1f },
+  [5] = { name = "Cure II", kind = 1, mp = 24, cast_time = 1, recast = 1, targets = 0x1f },
+  [6] = { name = "Dia", kind = 1, mp = 7, cast_time = 1, recast = 1, targets = 0x20 },
 }
 res = setmetatable({ spell = function(id) return spells[id] end, ability = function() end,
   job = function(id) return ({ [22] = "RUN" })[id] end }, { __index = function() return function() end end })
 game = setmetatable({ player = function() return { main_job = 22, sub_job = 0 } end,
-  spells = function() return { 1, 2, 3 } end, abilities = function() return {} end,
+  spells = function() return { 1, 2, 3, 4, 5, 6 } end, abilities = function() return {} end,
   find_items = function() return {} end,
   recasts = function() return { spells = {}, abilities = {}, totals = { spells = {}, abilities = {} } } end },
   { __index = function() return function() return {} end end })
@@ -80,3 +84,53 @@ assert(cmds and names(cmds.entry) == "Disengage,Attack", cmds and names(cmds.ent
 local first, second = cmds.entry.group[1].action, cmds.entry.group[2].action
 assert(first.name == "/attackoff" and first.target == "", first.name .. " " .. first.target)
 assert(second.name == "/attack" and second.target == "t", second.name .. " " .. second.target)
+
+-- An older group's trusts, saved as spells, are marked and taken out like any other.
+local function trust(name) return { name = name, action = { kind = "ma", name = name, target = "me" } } end
+local old = data.save_entry("RUN", nil, { name = "Old", group = { trust("Kupipi"), trust("Zeid"), trust("Ayame") } })
+manager.edit_entry(old)
+-- Zeid chosen, then Kupipi (above it) taken out from the results: Zeid stays chosen and moves down.
+click(2)
+press("grp", 3)
+click(2)
+press("grp", 3)
+press("ord", 2)
+press("bbar", 2)
+local saved = data.get_entry("RUN", old)
+assert(names(saved) == "Ayame,Zeid", names(saved))
+assert(saved.group[1].action.kind == "trust", saved.group[1].action.kind)
+
+-- The last pick follows its member when the group is reordered.
+data.set_last_member(data.macro_of("RUN", old), 2)
+manager.edit_entry(old)
+click(2)
+press("ord", 1)
+press("bbar", 2)
+assert(names(data.get_entry("RUN", old)) == "Zeid,Ayame")
+assert(data.current_member(data.macro_of("RUN", old)).name == "Zeid")
+
+-- Members added by a click or Add All Shown take the group's target.
+local function targets(entry)
+  local out = {}
+  for k, m in ipairs(entry.group) do out[k] = m.name .. " " .. m.action.target end
+  return table.concat(out, ",")
+end
+local function target_at(value)
+  for i, c in ipairs(builder.TARGETS) do
+    if c[1] == value then H("manager", { kind = "set", id = "target", index = i }) end
+  end
+end
+press("lbtn", 1)
+search("")
+press("grp", 2)
+search("cure")
+click(1)
+target_at("p1")
+search("dia")
+click(1)
+search("cure ii")
+press("grp", 2)
+press("bbar", 2)
+local lib = data.library("RUN")
+local last = lib[#lib].entry
+assert(targets(last) == "Cure p1,Dia p1,Cure II p1", targets(last))
