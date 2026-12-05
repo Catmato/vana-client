@@ -570,12 +570,13 @@ local function refresh_target(query)
   elseif E.group and label == "Target" then
     label = "Target of all members"
   end
-  -- A command group's members each keep their own, until one that takes a target is chosen.
+  -- A command group's members each keep their own, until one that takes a target is chosen; equipment members
+  -- keep their own slots, so over a group the slot menu is only for a chosen one.
   local hidden = not E.kind
   if a and a.kind == "cmd" then
     local c = builder.command(a.name)
     hidden = not (c and c.target)
-  elseif E.group and not a and E.kind == "cmd" then
+  elseif E.group and not a and (E.kind == "cmd" or E.kind == "equip") then
     hidden = true
   end
   ui.update(WIN, "target", { label = label, items = labels, at = at, hidden = hidden })
@@ -828,8 +829,8 @@ local function set_target(index)
   end
   E.target = c[1]
   if E.kind ~= "equip" and E.kind ~= "cmd" then E.chose_target = true end
-  -- Members that target only you keep <me>.
-  for _, m in ipairs(E.group or {}) do
+  -- Members that target only you keep <me>. An equipment slot is never another member's target.
+  for _, m in ipairs(E.kind ~= "equip" and E.group or {}) do
     if takes_target(m.action) then m.action.target = c[1] end
   end
   if viewing_members(query) then refresh_results(query) end

@@ -23,6 +23,13 @@ ui.on = function(id, f)
   if id == "manager" then H = f end
   on_window(id, f)
 end
+-- Whether the Builder last hid its Target menu.
+local target_hidden
+local update_window = ui.update
+ui.update = function(win, id, props)
+  if id == "target" and props.hidden ~= nil then target_hidden = props.hidden end
+  return update_window(win, id, props)
+end
 local data = require("src.data")
 data.init({ read = function() return nil end, write = function() end, decode = json.decode, encode = json.encode })
 local builder = require("src.builder")
@@ -206,3 +213,23 @@ manager.edit_entry(made)
 target_at("p2")
 press("bbar", 2)
 assert(targets(data.get_entry("RUN", made)) == "Cure p2,Cure II p1", targets(data.get_entry("RUN", made)))
+
+-- With Equip picked, equipment slots never become the other members' targets: the menu is hidden over a group unless
+-- an equipment member is chosen, and a slot chosen on it anyway changes none of them.
+press("lbtn", 1)
+search("cure")
+press("grp", 1)
+target_at("p1")
+kind("equip")
+assert(target_hidden, "the Equipment slot menu is hidden over a group")
+for i, c in ipairs(builder.EQUIP_SLOTS) do
+  if c[1] == "ring1" then H("manager", { kind = "set", id = "target", index = i }) end
+end
+kind("ma")
+assert(target_hidden == false, "the Target menu is back with the spells")
+search("dia")
+click(1)
+press("bbar", 2)
+lib = data.library("RUN")
+local mixed = lib[#lib].entry
+assert(targets(mixed) == "Cure p1,Cure II p1,Dia p1", targets(mixed))

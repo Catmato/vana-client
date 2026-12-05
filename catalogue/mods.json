@@ -1394,8 +1394,8 @@
         },
         {
           "path": "src/manager.lua",
-          "sha256": "43f4e3f75b491529fe92448ae9adc668750cc1587f0484e3684154c5a7f19118",
-          "size": 47498,
+          "sha256": "787c8ca63ad4a4bc8f28261453a1617c306bf89b096a77800814e3cc5260c697",
+          "size": 47696,
           "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/hotbar/src/manager.lua"
         },
         {
