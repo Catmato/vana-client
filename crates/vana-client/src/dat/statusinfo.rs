@@ -34,19 +34,41 @@ pub fn flags(file: &[u8], id: u16) -> Option<(bool, bool)> {
     Some((head[2] != 0, head[3] == 0xff))
 }
 
-/// The icon @0x284 as RGBA: flag byte, 16-byte name, BITMAPINFOHEADER (32 bpp), BGRA rows bottom-up. The size field
-/// @0x280 is not read (retail ignores it; the xiPrime icons carry a stale one). Alpha 0..0x80 is doubled; a set whose
-/// alpha already runs to 0xff (xiPrime) is taken as it is.
+/// The icon @0x284 as RGBA: flag byte, 16-byte name, BITMAPINFOHEADER, rows bottom-up: BGRA at 32 bpp, or at 8 bpp
+/// a BGRA palette (biClrUsed entries, 0 = 256) then one index a pixel, rows padded to 4 bytes (42 icons, ids 490..531
+/// in English file 87, e.g. Elemental Sforzo 522). The size field @0x280 is not read (retail ignores it; the xiPrime
+/// icons carry a stale one). Alpha 0..0x80 is doubled; a set whose alpha already runs to 0xff (xiPrime) is taken as
+/// it is.
 pub fn icon(file: &[u8], id: u16) -> Option<(u32, u32, Vec<u8>)> {
     let d = raw(file, id)?.get(0x284..)?;
     let h = d.get(0x11..0x11 + 40)?;
     let rd = |o: usize| u32::from_le_bytes(h[o..o + 4].try_into().unwrap()) as i32;
     let (w, ht, bpp) = (rd(4), rd(8), u16::from_le_bytes([h[14], h[15]]));
-    if bpp != 32 || !(1..=64).contains(&w) || ht == 0 || ht.abs() > 64 {
+    if !(bpp == 32 || bpp == 8) || !(1..=64).contains(&w) || ht == 0 || ht.abs() > 64 {
         return None;
     }
     let (wu, hu) = (w as usize, ht.unsigned_abs() as usize);
-    let px = d.get(0x11 + 40..0x11 + 40 + wu * hu * 4)?;
+    let paletted;
+    let px = if bpp == 8 {
+        let colours = match rd(32) {
+            0 => 256,
+            n @ 1..=256 => n as usize,
+            _ => return None,
+        };
+        let pal = d.get(0x11 + 40..0x11 + 40 + colours * 4)?;
+        let stride = (wu + 3) & !3;
+        let idx = d.get(0x11 + 40 + colours * 4..0x11 + 40 + colours * 4 + stride * hu)?;
+        let mut v = Vec::with_capacity(wu * hu * 4);
+        for y in 0..hu {
+            for &i in &idx[y * stride..y * stride + wu] {
+                v.extend_from_slice(pal.get(i as usize * 4..i as usize * 4 + 4)?);
+            }
+        }
+        paletted = v;
+        &paletted[..]
+    } else {
+        d.get(0x11 + 40..0x11 + 40 + wu * hu * 4)?
+    };
     let doubled = px.chunks(4).all(|p| p[3] <= 0x80);
     let mut out = vec![0u8; wu * hu * 4];
     for y in 0..hu {
@@ -79,6 +101,11 @@ mod tests {
         assert_eq!(super::flags(&big, 33), Some((true, false)));
         assert!(super::flags(&big, 0).unwrap().1);
         assert_eq!(super::icon(&big, 33).map(|i| (i.0, i.1)), Some((32, 32)));
+        // Elemental Sforzo's icon is 8 bpp with a palette: decoded, not all clear.
+        let (w, h, px) = super::icon(&big, 522).unwrap();
+        assert_eq!((w, h), (32, 32));
+        assert!(px.chunks(4).any(|p| p[3] == 255) && px.chunks(4).any(|p| p[3] == 0));
+        assert!((0..640).all(|id| super::icon(&big, id).is_some()));
         let small = index.read(39557).unwrap();
         assert_eq!(super::icon(&small, 33).map(|i| (i.0, i.1)), Some((16, 16)));
         for file in [&big, &small] {

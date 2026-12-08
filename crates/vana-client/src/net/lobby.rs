@@ -298,10 +298,15 @@ enum Link {
 impl Link {
     /// `key`: TLS held to that key, else plain.
     fn open(host: &str, port: u16, key: Option<super::tls::Fingerprint>) -> Result<Self> {
-        Ok(match key {
+        let link = match key {
             Some(k) => Link::Tls(Box::new(super::tls::connect_with_key(host, port, k)?)),
             None => Link::Plain(super::tcp(host, port)?),
-        })
+        };
+        // Small requests go out at once: with Nagle on, the data link's 0xFE hello (written right after the TLS
+        // Finished) could wait ~150 ms for its ack and reach LSB after the view's 0x1F, which LSB then refuses with
+        // 332 for want of a data session (seen from Vita3K on Windows, 2026-12-04).
+        link.tcp().set_nodelay(true)?;
+        Ok(link)
     }
 
     fn tcp(&self) -> &TcpStream {
