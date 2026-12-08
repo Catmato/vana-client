@@ -2,6 +2,7 @@
 //! FFXiMain (0x10355408: name, id, flags), the state gate and the handlers. MODLOG "Text commands".
 
 use super::net::NetCommand;
+use super::wire::{emote_body, is_emote};
 use super::{World, combat, event, target};
 use std::collections::HashMap;
 
@@ -194,32 +195,7 @@ pub type Table = HashMap<String, (u16, u16)>;
 
 #[cfg(test)]
 fn parse_table(dll: &[u8]) -> Option<Table> {
-    Some(parse_rows(dll)?.into_iter().map(|(n, id, f)| (n, (id, f))).collect())
-}
-
-/// The table's named rows in order (name, id, flags), found by its "/say" entry (id 1, flags 0xc3) with "/ver"
-/// before it; it ends at a negative id.
-fn parse_rows(dll: &[u8]) -> Option<Vec<(String, u16, u16)>> {
-    let mut say = [0u8; 0x18];
-    say[..4].copy_from_slice(b"/say");
-    (say[0x14], say[0x16]) = (1, 0xc3);
-    let at = dll.windows(0x18).position(|w| w == say)?.checked_sub(0x18)?;
-    let mut t = Vec::new();
-    for e in dll[at..].as_chunks::<0x18>().0 {
-        let id = i16::from_le_bytes([e[0x14], e[0x15]]);
-        if id < 0 {
-            break;
-        }
-        let end = e[..0x14].iter().position(|&b| b == 0).unwrap_or(0x14);
-        if end > 0 {
-            t.push((
-                String::from_utf8_lossy(&e[..end]).into_owned(),
-                id as u16,
-                u16::from_le_bytes([e[0x16], e[0x17]]),
-            ));
-        }
-    }
-    Some(t)
+    Some(crate::dat::tables::text_commands(dll)?.into_iter().map(|(n, id, f)| (n, (id, f))).collect())
 }
 
 /// The command table, its rows in order (for /?), and /?'s help entries and file.
@@ -234,7 +210,7 @@ fn commands() -> &'static Commands {
     // The login's game folder's DLL: help_file names a file in that folder's tables.
     static T: crate::dat::DllTable<Commands> = crate::dat::DllTable::new();
     T.get(|dll| {
-        let rows = parse_rows(dll).unwrap_or_else(|| {
+        let rows = crate::dat::tables::text_commands(dll).unwrap_or_else(|| {
             log::warn!("text command table not found in FFXiMain.dll");
             Vec::new()
         });
@@ -2902,11 +2878,6 @@ fn prcmd(w: &mut World, args: &[String], mode: Mode) -> Done {
     Ok(())
 }
 
-/// FUN_1007fcc0's command ids.
-fn is_emote(c: u16) -> bool {
-    matches!(c, 0xa2..=0xc8 | 0xcd | 0xce | 0xe3..=0xe6 | 0xeb | 0xec | 0x102)
-}
-
 /// /bell's notes (table 0x1032ca18, _stricmp): the param, 6..0x1e.
 const BELL: [(&str, u16); 51] = [
     ("c3", 19),
@@ -3005,15 +2976,6 @@ fn emote(w: &mut World, cid: u16, args: &[String], mode: Mode) -> Done {
     let t = resolve(w, target, true, false, mode).filter(|t| t.0 != w.my_id).unwrap_or((0, 0));
     let _ = w.net.commands.send(NetCommand::Packet { id: 0x05D, body: emote_body(t.0, t.1, number, m, param) });
     Ok(())
-}
-
-fn emote_body(target: u32, index: u16, number: u8, mode: u8, param: u16) -> Vec<u8> {
-    let mut b = vec![0u8; 12];
-    b[0..4].copy_from_slice(&target.to_le_bytes());
-    b[4..6].copy_from_slice(&index.to_le_bytes());
-    (b[6], b[7]) = (number, mode);
-    b[8..10].copy_from_slice(&param.to_le_bytes());
-    b
 }
 
 /// FUN_1022b430: a spell by name (case-insensitive, exact) of `kind` (0 any); its id, or Err when unknown, not

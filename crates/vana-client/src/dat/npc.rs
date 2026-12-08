@@ -295,6 +295,24 @@ pub fn load_npc(index: &DatIndex, look: &NpcLook) -> Result<Character> {
     }
 }
 
+/// Zone NPC names (FUN_10093bd0): file 0x1a40 + zone (0x150db + zone from 256), 0x20-byte records of
+/// name (24 bytes; the client clears +0x18) and u32 server id at +0x1c.
+pub fn zone_names(index: &DatIndex, zone: u16) -> HashMap<u32, String> {
+    let id = if zone < 0x100 { 0x1a40 + zone as u32 } else { 0x150db + zone as u32 };
+    let Ok(d) = index.read(id) else { return Default::default() };
+    d.as_chunks::<0x20>()
+        .0
+        .iter()
+        .filter_map(|r| {
+            let id = u32::from_le_bytes(r[0x1c..0x20].try_into().ok()?);
+            let name = &r[..r[..0x18].iter().position(|&b| b == 0).unwrap_or(0x18)];
+            (id != 0).then(|| (id, String::from_utf8_lossy(name).into_owned()))
+        })
+        // FUN_1008a930 takes the first record with the id.
+        .rev()
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

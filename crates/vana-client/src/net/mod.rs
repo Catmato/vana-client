@@ -35,6 +35,15 @@ pub fn tcp(host: &str, port: u16) -> std::io::Result<std::net::TcpStream> {
         }
         match std::net::TcpStream::connect_timeout(a, (left / (addrs.len() - k) as u32).max(Duration::from_millis(1))) {
             Ok(s) => return Ok(s),
+            // Vita3K on Windows hands a non-blocking connect's "in progress" back as EAGAIN (its posixsocket.cpp
+            // passes WSAEWOULDBLOCK through; the console says EINPROGRESS), so connect_timeout gives up at once:
+            // connect blocking there. The console never answers so.
+            Err(e) if cfg!(target_os = "vita") && e.kind() == std::io::ErrorKind::WouldBlock => {
+                match std::net::TcpStream::connect(a) {
+                    Ok(s) => return Ok(s),
+                    Err(e) => last = e,
+                }
+            }
             Err(e) => last = e,
         }
     }

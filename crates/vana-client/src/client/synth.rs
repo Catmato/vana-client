@@ -6,6 +6,7 @@ use super::World;
 use super::game_ui::GameUi;
 use super::net::NetCommand;
 use super::post::{draw_list, draw_rows, draw_slots, link, log_group9, picker_rows, system_line};
+pub use super::wire::Answer;
 use crate::audio::Ui;
 use crate::fx::sched::Who;
 use std::time::{Duration, Instant};
@@ -108,20 +109,6 @@ pub struct State {
     shown: Option<Shown>,
     anims: std::collections::HashMap<u32, Anim>,
     last: Option<Instant>,
-}
-
-/// s2c 0x06F / 0x070: Result @4, Grade @5, Count @6, ItemNo @8, BreakNo[8] @0xa; 0x070 the name @0x1e.
-#[derive(Clone, Debug)]
-pub struct Answer {
-    pub result: u8,
-    pub grade: i8,
-    pub count: u8,
-    pub item: u16,
-    pub breaks: [u16; 8],
-    pub name: String,
-    /// 0x06F CrystalNo @0x22, MaterialNo[8] @0x24.
-    pub crystal: u16,
-    pub materials: [u16; 8],
 }
 
 pub fn active(w: &World) -> bool {

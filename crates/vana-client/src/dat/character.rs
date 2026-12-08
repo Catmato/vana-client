@@ -796,6 +796,14 @@ pub fn skin(part: &MeshPart, world: &[BoneXf]) -> Vec<(Vec3, Vec3)> {
         .collect()
 }
 
+/// Skinned triangles grouped by texture name.
+pub struct PosedMesh {
+    /// Texture, (light factor, cloth 0 / 1), posed corners.
+    pub batches: Vec<(String, [f32; 2], Vec<[f32; 8]>)>,
+    pub min: Vec3,
+    pub max: Vec3,
+}
+
 /// Everything parsed from one DAT that matters for a character.
 #[derive(Clone, Default)]
 pub struct CharFile {

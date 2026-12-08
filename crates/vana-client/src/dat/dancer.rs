@@ -697,7 +697,7 @@ pub fn skin_shapes_with(m: &Model, prep: &SkinPrep, frame: Option<&[f32]>) -> Ve
 }
 
 /// Skinned triangles grouped by texture name, in the character renderer's batch format.
-pub fn skin_model(m: &Model, frame: Option<&[f32]>, out: &mut crate::render::character::PosedMesh) {
+pub fn skin_model(m: &Model, frame: Option<&[f32]>, out: &mut super::character::PosedMesh) {
     let bind: Vec<Mat4> = pose(&m.bones, None).iter().map(|x| x.inverse()).collect();
     let cur = pose(&m.bones, frame);
     for s in &m.shapes {

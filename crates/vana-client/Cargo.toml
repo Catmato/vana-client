@@ -4,6 +4,13 @@ version = "1.0.16"
 edition = "2024"
 license = "MIT"
 
+# The PS Vita build (vita/build.sh, cargo-vita): unsafe homebrew, as cargo-vita's default ["-s"] builds a safe app,
+# sandboxed away from ur0:, and the shader compiler vitaGL loads is ur0:data/libshacccg.suprx.
+[package.metadata.vita]
+title_id = "VANACLI01"
+title_name = "vana-client"
+vita_make_fself_flags = []
+
 [lints.clippy]
 # Long argument lists and nested types are accepted here (functions opted out one by one before).
 too_many_arguments = "allow"
@@ -20,19 +27,8 @@ pipewire = ["cpal/pipewire"]
 
 [dependencies]
 anyhow = "1.0.104"
-bytemuck = { version = "1.25.2", features = ["derive"] }
-clap = { version = "4.6.7", features = ["derive"] }
-cpal = { version = "0.18.2", features = ["pulseaudio"] }
-# Voice chat's noise suppression (RNNoise in Rust; BSD-3-Clause).
-nnnoiseless = { version = "0.5.2", default-features = false }
 dirs = "7.0.0"
-egui = { version = "0.37", features = ["default_fonts"] }
-# Rasterizes the modern name plates (already in the tree through egui).
-ab_glyph = "0.2"
-egui-wgpu = "0.37"
-egui-winit = "0.37"
 encoding_rs = "0.8.42"
-env_logger = "0.11.11"
 flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs"] }
 getrandom = "0.3.4"
 glam = "0.34.1"
@@ -40,22 +36,39 @@ hex = "0.4.3"
 jiff = "0.2"
 log = "0.4.34"
 memchr = "2.8.3"
-# The Lua mod layer (docs/lua-mods.md): Lua 5.4, built from source.
-mlua = { version = "0.12", features = ["lua54", "vendored", "serde"] }
 md-5 = "0.11.0"
-msi = "0.10.0"
 png = "0.18.1"
 ring = "0.17.14"
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+# The public authorities for TLS certificates (net/tls.rs), as ureq uses.
+webpki-roots = "1.0.10"
+
+# The desktop's window, GPU, audio, input and UI, its tools and its mod layer: none of them builds for the PS Vita,
+# whose build (vita/build.sh) has its own platform layer (src/vita, render/vita) over vitaGL and the SCE libraries.
+[target.'cfg(not(target_os = "vita"))'.dependencies]
+bytemuck = { version = "1.25.2", features = ["derive"] }
+clap = { version = "4.6.7", features = ["derive"] }
+cpal = { version = "0.18.2", features = ["pulseaudio"] }
+# Voice chat's noise suppression (RNNoise in Rust; BSD-3-Clause).
+nnnoiseless = { version = "0.5.2", default-features = false }
+egui = { version = "0.37", features = ["default_fonts"] }
+# Rasterizes the modern name plates (already in the tree through egui).
+ab_glyph = "0.2"
+egui-wgpu = "0.37"
+egui-winit = "0.37"
+env_logger = "0.11.11"
+# The Lua mod layer (docs/lua-mods.md): Lua 5.4, built from source.
+mlua = { version = "0.12", features = ["lua54", "vendored", "serde"] }
+msi = "0.10.0"
 pollster = "1.0.1"
 # The two-factor setup's QR code (no image or SVG output).
 qrcode = { version = "0.14", default-features = false }
 rfd = "0.15"
 texpresso = "2.0.2"
-rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 # The change notes window renders the releases' Markdown (client/notes.rs).
 pulldown-cmark = { version = "0.13", default-features = false }
-serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
 toml = { version = "0.9", features = ["preserve_order"] }
 # mod.toml settings keep their declared order.
 indexmap = { version = "2", features = ["serde"] }
@@ -64,8 +77,6 @@ tokio = { version = "1.54.0", features = ["rt-multi-thread", "net", "io-util", "
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["logging", "tls12", "ring"] }
 unrar = "0.5.8"
 ureq = "3"
-# The public authorities for TLS certificates (net/tls.rs), as ureq uses.
-webpki-roots = "1.0.10"
 wgpu = "30.0.1"
 winit = "0.30.13"
 zip = { version = "9.1.1", default-features = false, features = ["deflate-flate2-zlib-rs", "deflate64", "lzma"] }

@@ -1,11 +1,48 @@
 //! The Windows exe: its icon (assets/vana-client.rc) linked into the binaries, through rc.exe (MSVC) or windres (MinGW,
-//! cross builds too; RC_<target> or RC names another compiler), and a 16 MB main-thread stack.
+//! cross builds too; RC_<target> or RC names another compiler), and a 16 MB main-thread stack. The PS Vita's
+//! (vita/build.sh): vitaGL and the SCE libraries it needs.
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
-        return;
+    match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
+        Ok("windows") => windows(),
+        Ok("vita") => vita(),
+        _ => {}
     }
+}
+
+/// vitaGL and what it needs (its samples' LIBS) and the pad, as one group so their order doesn't matter.
+fn vita() {
+    let libs = [
+        "vitaGL",
+        "vitashark",
+        "SceShaccCgExt",
+        "mathneon",
+        "stdc++",
+        "taihen_stub",
+        "SceShaccCg_stub",
+        "SceKernelDmacMgr_stub",
+        "SceGxm_stub",
+        "SceDisplay_stub",
+        "SceAppMgr_stub",
+        "SceCommonDialog_stub",
+        "SceCtrl_stub",
+        "SceLibKernel_stub",
+        "SceKernelThreadMgr_stub",
+        "SceSysmodule_stub",
+        "SceSysmem_stub",
+        "SceIme_stub",
+        "c",
+        "m",
+    ];
+    println!("cargo:rustc-link-arg-bins=-Wl,--start-group");
+    for l in libs {
+        println!("cargo:rustc-link-arg-bins=-l{l}");
+    }
+    println!("cargo:rustc-link-arg-bins=-Wl,--end-group");
+}
+
+fn windows() {
     // Windows gives the main thread 1 MB of stack (Linux 8): a debug build's frames overflow it at start.
     match std::env::var("CARGO_CFG_TARGET_ENV").as_deref() {
         Ok("msvc") => println!("cargo:rustc-link-arg-bins=/STACK:16777216"),

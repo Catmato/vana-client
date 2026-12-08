@@ -38,20 +38,7 @@ fn angle_to(a: f32, b: f32) -> f32 {
     (b - a + std::f32::consts::PI).rem_euclid(TAU) - std::f32::consts::PI
 }
 
-/// LSB's event Mode bits (`EVENT_MODE`), as FUN_100aeea0 and the packet handlers read them.
-pub mod mode {
-    /// FUN_100983f0: with it a bound player's c2s 0x015 still goes out, carrying the event body's place.
-    pub const SEND_POSITION: u32 = 0x04;
-    pub const NO_PARTICIPANT_ANIM: u32 = 0x20;
-    pub const NO_DIALOGUE: u32 = 0x40;
-    pub const NO_IDLE_WAIT: u32 = 0x100;
-    pub const NO_BATTLE_ANIM: u32 = 0x400;
-    pub const NO_MAGIC_ANIM: u32 = 0x800;
-    pub const ALLOW_OWN_ACTION: u32 = 0x1000;
-    /// Set by the 0x032 / 0x033 / 0x034 handlers; a 0x052 mode 0 does nothing while it holds.
-    pub const PACKET_START: u32 = 0x2000;
-    pub const GROUND_SNAP_ON_END: u32 = 0x8000;
-}
+pub use super::wire::mode;
 
 /// Status 0x2f: sitting down; the idle wait lets it pass.
 const STATUS_SITTING: u8 = 0x2f;

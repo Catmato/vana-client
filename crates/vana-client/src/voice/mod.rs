@@ -4,10 +4,11 @@
 
 mod mic;
 mod play;
+mod settings;
 mod wav;
 pub mod wire;
 
-use serde::{Deserialize, Serialize};
+pub use settings::{PTT_KEYS, Settings, Talk};
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -22,73 +23,6 @@ pub const PORT: u16 = 54390;
 const GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 70, 88);
 const BEACON: Duration = Duration::from_secs(2);
 const GONE: Duration = Duration::from_secs(7);
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Talk {
-    #[default]
-    Voice,
-    Push,
-}
-
-/// Push-to-talk keys: (config name, label).
-pub const PTT_KEYS: [(&str, &str); 7] = [
-    ("mouse4", "Mouse button 4"),
-    ("mouse5", "Mouse button 5"),
-    ("right_ctrl", "Right Ctrl"),
-    ("right_alt", "Right Alt"),
-    ("right_shift", "Right Shift"),
-    ("backquote", "` (backquote)"),
-    ("caps_lock", "Caps Lock"),
-];
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Settings {
-    pub enabled: bool,
-    pub talk: Talk,
-    /// One of PTT_KEYS' names.
-    pub ptt_key: String,
-    /// Voice activity opens at this level (dBFS).
-    pub threshold_db: i32,
-    /// Percent.
-    pub mic_gain: u32,
-    pub volume: u32,
-    pub mic_muted: bool,
-    /// RNNoise on the microphone before the gain (voice/mic.rs Denoise).
-    pub noise_suppression: bool,
-    pub deafened: bool,
-    /// cpal input id; empty = the default.
-    pub input: String,
-    /// Only players on the same channel hear each other (empty is a channel too).
-    pub channel: String,
-    /// Addresses typed in: a host or IPv4, with or without a port.
-    pub peers: Vec<String>,
-    /// Players muted, by name (lowercase).
-    pub muted: Vec<String>,
-    pub show_talking: bool,
-}
-
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            talk: Talk::Voice,
-            ptt_key: "mouse4".into(),
-            threshold_db: -45,
-            mic_gain: 100,
-            volume: 100,
-            mic_muted: false,
-            noise_suppression: true,
-            deafened: false,
-            input: String::new(),
-            channel: String::new(),
-            peers: Vec::new(),
-            muted: Vec::new(),
-            show_talking: true,
-        }
-    }
-}
 
 /// Push-to-talk held (set from the window's raw input), and the key it listens to (an index into PTT_KEYS).
 static PTT_HELD: AtomicBool = AtomicBool::new(false);

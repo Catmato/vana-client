@@ -1098,13 +1098,7 @@ impl Config {
     /// - the background (0003 / 0004): half the window on a software rasterizer, three quarters on a GPU with a
     ///   window over 960 wide; the UI stays at the window's size.
     /// - a window larger than its screen (a 640x480 or 720x720 handheld) goes borderless at the screen's size.
-    pub fn low_spec_defaults(
-        &mut self,
-        class: crate::render::GpuClass,
-        window: [u32; 2],
-        monitor: Option<[u32; 2]>,
-    ) -> Vec<String> {
-        use crate::render::GpuClass;
+    pub fn low_spec_defaults(&mut self, class: GpuClass, window: [u32; 2], monitor: Option<[u32; 2]>) -> Vec<String> {
         let mut out = Vec::new();
         if class == GpuClass::Capable {
             return out;
@@ -1185,7 +1179,7 @@ mod tests {
     /// window, and a handheld screen smaller than the window goes borderless at its size.
     #[test]
     fn low_spec_defaults_on_first_start() {
-        use crate::render::GpuClass;
+        use super::GpuClass;
         let mut c = Config::default();
         assert!(c.low_spec_defaults(GpuClass::Capable, [1280, 800], Some([1920, 1080])).is_empty());
         assert_eq!(c.tool, Config::default().tool);
@@ -1421,4 +1415,15 @@ mod tests {
         assert!(device_name("Con") && device_name("nul") && device_name("COM1") && device_name("Lpt9"));
         assert!(!device_name("Conan") && !device_name("Comx") && !device_name("Nine"));
     }
+}
+
+/// How much the first start trusts the GPU with (Config::low_spec_defaults).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum GpuClass {
+    Capable,
+    /// The GL / GLES backend (no Vulkan, DX12 or Metal driver: old iGPUs, a Raspberry Pi's GL, ARM handhelds) or a
+    /// GPU without BC textures (every desktop GPU has them; mobile and SBC GPUs don't).
+    LowSpec,
+    /// A software rasterizer (llvmpipe, WARP).
+    Software,
 }

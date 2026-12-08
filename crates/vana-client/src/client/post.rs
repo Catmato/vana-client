@@ -6,6 +6,7 @@
 use super::World;
 use super::game_ui::GameUi;
 use super::net::NetCommand;
+pub use super::wire::{Pbx, Slot};
 use crate::audio::Ui;
 use std::time::{Duration, Instant};
 
@@ -35,29 +36,6 @@ mod cmd {
     pub const DELI_OPEN: u8 = 0xd;
     pub const POST_OPEN: u8 = 0xe;
     pub const POST_CLOSE: u8 = 0xf;
-}
-
-/// A box slot (FUN_100f80f0's 0x48-byte record): Stat, To / From, OpponentPBoxNo (AH gil: item id and sold count),
-/// ItemNo (0xffff gil), Stack, extdata.
-#[derive(Clone, Debug, Default)]
-pub struct Slot {
-    pub stat: u32,
-    pub name: String,
-    pub work_no: u32,
-    pub item: u16,
-    pub stack: u32,
-    pub ext: [u8; 24],
-}
-
-/// s2c 0x04B: Command @4, BoxNo @5, PostWorkNo @6, Result @0xc, ResParam1..3 @0xd, the slot from @0x10.
-#[derive(Clone, Debug)]
-pub struct Pbx {
-    pub cmd: u8,
-    pub box_no: i8,
-    pub post: i8,
-    pub result: i8,
-    pub res: [i8; 3],
-    pub slot: Slot,
 }
 
 /// The session part (S+0x2c7c8 ..) and the two UIs.

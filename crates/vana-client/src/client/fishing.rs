@@ -6,6 +6,7 @@ use super::World;
 use super::game_ui::GameUi;
 use super::input::{Input, mode};
 use super::net::NetCommand;
+pub use super::wire::FishParams;
 use crate::fx::sched::Who;
 
 /// NewFishingStart (0x38) .. NewFishingStop (0x3e).
@@ -16,20 +17,6 @@ pub fn fishing_status(s: u8) -> bool {
 /// FUN_100956c0: any of the fishing statuses, the old ones too (6, 0x26..0x2b, 0x32..0x35) and 0x38..0x3e.
 pub fn any_fishing_status(s: u8) -> bool {
     matches!(s, 6 | 0x26..=0x2b | 0x32..=0x35 | 0x38..=0x3e)
-}
-
-/// s2c 0x115 (LAB_1009fd30), packet offsets 4..0x17.
-#[derive(Clone, Copy, Debug)]
-pub struct FishParams {
-    pub stamina: u16,
-    pub delay: u16,
-    pub regen: u16,
-    pub moves: u16,
-    pub damage: u16,
-    pub heal: u16,
-    pub time: u16,
-    pub sense: u8,
-    pub special: u32,
 }
 
 /// G (DAT_10487ee8) and I (DAT_10487ee4).

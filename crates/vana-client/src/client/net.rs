@@ -1929,6 +1929,9 @@ pub fn spawn(login: MapLogin, account: String, codec: Codec, gm_window: bool) ->
     std::thread::Builder::new()
         .name("zone-net".into())
         .spawn(move || {
+            // The Vita: off the main thread's core (vita/sys.rs pin).
+            #[cfg(target_os = "vita")]
+            crate::vita::sys::pin("zone-net", 0b110);
             if let Err(e) = run(login, &account, &codec, &events_tx, &commands_rx, &shared, &st, &hk) {
                 let _ = events_tx.send(NetEvent::Error(format!("{e:#}")));
             }

@@ -4,6 +4,7 @@
 use super::World;
 use super::game_ui::GameUi;
 use super::items;
+pub use super::wire::JobInfo;
 use crate::fx::sched::Who;
 use glam::Vec3;
 use std::time::{Duration, Instant};
@@ -18,26 +19,6 @@ const MOGPOST: &str = "menu    mogpost";
 /// FUN_101d32c0: the job change effect, scheduler 'main' of file 0x13ae on (us, moogle).
 const DANCE_FILE: u32 = 0x13ae;
 const DANCE: u32 = u32::from_le_bytes(*b"main");
-
-/// s2c 0x01B: the jobs we have (bit n = job n), each job's level, and whether a support job is unlocked.
-#[derive(Clone, Copy, Debug)]
-pub struct JobInfo {
-    /// @8 / @0xb: the main and support job (s2c 0x044 is kept only for these, FUN_100f1050).
-    pub main: u8,
-    pub sub: u8,
-    pub flags: u32,
-    pub levels: [u8; 24],
-    pub sub_ok: bool,
-    /// Encumbered equipment slots (low 16 bits) and stat debilitations (player +0x40df0, s2c 0x01B @0x60).
-    pub encumbrance: u32,
-    /// @0x64 can_thumbs_up_mentor (player +0x40dea: 1..3 let charlnk thumb up a ranked mentor).
-    pub thumbs: u8,
-    /// @0x65 mentor, @0x66 mastery rank, @0x68 the jobs with a master level (bit n), @0x6c + n their levels.
-    pub mentor: u8,
-    pub mastery: u8,
-    pub ml_jobs: u32,
-    pub ml_levels: [u8; 24],
-}
 
 /// The Mog House / nomad object's request (+0x812..0x814): pending until c2s 0x100 goes; the last one is kept.
 #[derive(Clone, Copy, Debug)]

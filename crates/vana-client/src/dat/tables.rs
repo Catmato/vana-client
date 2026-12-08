@@ -664,6 +664,31 @@ pub fn conquest(dll: &[u8]) -> Result<CnqTables> {
     Ok(t)
 }
 
+/// The table's named rows in order (name, id, flags), found by its "/say" entry (id 1, flags 0xc3) with "/ver"
+/// before it; it ends at a negative id.
+pub fn text_commands(dll: &[u8]) -> Option<Vec<(String, u16, u16)>> {
+    let mut say = [0u8; 0x18];
+    say[..4].copy_from_slice(b"/say");
+    (say[0x14], say[0x16]) = (1, 0xc3);
+    let at = dll.windows(0x18).position(|w| w == say)?.checked_sub(0x18)?;
+    let mut t = Vec::new();
+    for e in dll[at..].as_chunks::<0x18>().0 {
+        let id = i16::from_le_bytes([e[0x14], e[0x15]]);
+        if id < 0 {
+            break;
+        }
+        let end = e[..0x14].iter().position(|&b| b == 0).unwrap_or(0x14);
+        if end > 0 {
+            t.push((
+                String::from_utf8_lossy(&e[..end]).into_owned(),
+                id as u16,
+                u16::from_le_bytes([e[0x16], e[0x17]]),
+            ));
+        }
+    }
+    Some(t)
+}
+
 #[cfg(test)]
 mod tests {
     use super::Tables;

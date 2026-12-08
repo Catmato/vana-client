@@ -51,15 +51,7 @@ pub fn ops() {
     }
 }
 
-/// Event camera file of opcode 0x45 (FUN_100b26f0 with base 0x77f0, FUN_100b26c0 remaps n >= 300).
-pub fn camera_file(n: u32) -> u32 {
-    let n = match n {
-        600.. => n + 0x9adb,
-        300..600 => n + 0x6551,
-        _ => n,
-    };
-    0x77f0 + n
-}
+pub use crate::event_vm::camera_file;
 
 /// `cs-shot`: renders the camera paths an event scheduler plays (event camera file `n`, tag `sched`) in a zone.
 pub fn cs_shot(
@@ -78,7 +70,7 @@ pub fn cs_shot(
     let evte = Title::parse(&index.read(file)?)?;
     let ops = evte.scheduler(sched)?;
     std::fs::create_dir_all(out_dir)?;
-    let scene = crate::load_zone_scene(zone)?;
+    let scene = crate::desktop::load_zone_scene(zone)?;
     let (mut cams, mut names) = (Vec::new(), Vec::new());
     for op in ops {
         println!("op {op:?}");

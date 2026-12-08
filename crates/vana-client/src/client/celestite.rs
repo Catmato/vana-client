@@ -6,6 +6,7 @@ use super::World;
 use super::game_ui::GameUi;
 use super::merits::{HELP, PointList, PointRow};
 use super::net::NetCommand;
+pub use super::wire::CelData;
 use crate::audio::Ui;
 
 pub const MAIN: &str = "menu    fe_main";
@@ -40,26 +41,7 @@ const PITCH: f32 = 18.0;
 const EQUIP_COLS: [f32; 2] = [0.0, 36.0];
 const INVEN_COLS: [f32; 2] = [0.0, 18.0];
 
-/// s2c 0x08F (FUN_100e5290): 0x2b dwords to session +0x2d67c. The first eight are the owned bits (FUN_10118110: bit
-/// n = celestite n), then seven 0x14-byte records by set number (FUN_10117b10: set 0..5 is record 1..6, record 0
-/// is never read): ten slot bytes (FUN_10117a90: 0 a closed slot, else its label) and the ten celestites worn
-/// (FUN_10117a30).
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct CelData {
-    pub owned: [u32; 8],
-    pub sets: [[u8; 20]; 7],
-}
-
 impl CelData {
-    /// The packet from its header on (0xb0 bytes).
-    pub fn parse(p: &[u8]) -> Option<Self> {
-        let b = p.get(4..0xb0)?;
-        Some(Self {
-            owned: std::array::from_fn(|i| u32::from_le_bytes(b[4 * i..4 * i + 4].try_into().unwrap())),
-            sets: std::array::from_fn(|s| b[0x20 + 0x14 * s..0x34 + 0x14 * s].try_into().unwrap()),
-        })
-    }
-
     fn owns(&self, n: u8) -> bool {
         self.owned[n as usize >> 5] >> (n & 31) & 1 != 0
     }

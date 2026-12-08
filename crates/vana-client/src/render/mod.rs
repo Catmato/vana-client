@@ -85,16 +85,10 @@ impl PipeCache {
     }
 }
 
-/// How much the first start trusts the GPU with (Config::low_spec_defaults).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum GpuClass {
-    Capable,
-    /// The GL / GLES backend (no Vulkan, DX12 or Metal driver: old iGPUs, a Raspberry Pi's GL, ARM handhelds) or a
-    /// GPU without BC textures (every desktop GPU has them; mobile and SBC GPUs don't).
-    LowSpec,
-    /// A software rasterizer (llvmpipe, WARP).
-    Software,
-}
+pub use crate::config::GpuClass;
+
+/// A material's two maps on the GPU (normal, roughness / metal): material::Material::gpu.
+pub type MaterialMaps = (wgpu::TextureView, wgpu::TextureView);
 
 impl GpuClass {
     /// `features`: the adapter's, not the device's (BC is left off the device on GL).

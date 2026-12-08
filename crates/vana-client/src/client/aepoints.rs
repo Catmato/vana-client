@@ -4,6 +4,7 @@
 use super::World;
 use super::game_ui::GameUi;
 use super::merits::{PointList, PointRow, bluehelp};
+pub use super::wire::AeData;
 use crate::audio::Ui;
 use crate::dat::merits::AeTables;
 use std::sync::Arc;
@@ -18,14 +19,6 @@ const CURSOR: u32 = 0x8080_3040;
 /// DAT_10371870: the cell columns of fp_cat and fp_cat2.
 const COLS: [f32; 6] = [0.0, 6.0, 252.0, 253.0, 290.0, 357.0];
 const ROWS: usize = 10;
-
-/// s2c 0x08E (FUN_100e5140): the points, the upgrades and the next costs by attribute id.
-#[derive(Clone, Copy, Debug)]
-pub struct AeData {
-    pub points: u16,
-    pub upgrades: [u8; 32],
-    pub costs: [u16; 32],
-}
 
 pub struct AeUi {
     cursor: usize,

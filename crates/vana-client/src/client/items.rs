@@ -6,6 +6,7 @@ use super::World;
 use super::game_ui::GameUi;
 use super::net::NetCommand;
 use super::scrollbar::{Msg, Owner, rows};
+pub use super::wire::CharStats;
 use crate::audio::Ui;
 use crate::dat::items::Item;
 use crate::inventory::{ItemInfo, ItemList, Persona, ROW_PITCH, Slot, Stats, VISIBLE_ROWS, build_rows};
@@ -29,37 +30,6 @@ pub(super) const JOBS: [&str; 23] = [
     "", "WAR", "MNK", "WHM", "BLM", "RDM", "THF", "PLD", "DRK", "BST", "BRD", "RNG", "SAM", "NIN", "DRG", "SMN", "BLU",
     "COR", "PUP", "DNC", "SCH", "GEO", "RUN",
 ];
-
-/// s2c 0x061 (GP_SERV_COMMAND_CLISTATUS) fields the status panel shows.
-#[derive(Clone, Debug, Default)]
-pub struct CharStats {
-    pub hp_max: u32,
-    pub mp_max: u32,
-    pub main: (u8, u8),
-    pub sub: (u8, u8),
-    pub base: [i32; 7],
-    pub adj: [i32; 7],
-    pub atk: i32,
-    pub def: i32,
-    pub elem: [i32; 8],
-    pub su: u8,
-    pub ilvl: u8,
-    /// u32 @0x58 (faction bits 0..4, rank, points; FUN_100994a0) and @0x60 (bit 0: in the Unity chat, FUN_100a3680).
-    pub unity: u32,
-    pub unity_flag: u32,
-    /// u32 @0x5c: the Unity evaluation, this week (low u16) and the previous one (high u16).
-    pub unity_eval: u32,
-    /// EXP / to the next level (u16 @0x10 / @0x12), title @0x44, rank @0x46, rank points @0x48, home point zone @0x4a,
-    /// nation @0x50; master level @0x65, its flags @0x66 (bit 0 unlocked), exemplar points @0x68 / next @0x6c.
-    pub exp: (u16, u16),
-    pub title: u16,
-    pub rank: u16,
-    pub rank_points: u16,
-    pub home: u16,
-    pub nation: u8,
-    pub ml: (u8, u8),
-    pub ml_exp: (u32, u32),
-}
 
 #[derive(Default)]
 pub struct Inventory {

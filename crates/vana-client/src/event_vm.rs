@@ -14,6 +14,16 @@ const FREE: u16 = 0xff;
 const POS: f32 = 0.001;
 const DIR: f32 = std::f32::consts::TAU / 4096.0;
 
+/// Event camera file of opcode 0x45 (FUN_100b26f0 with base 0x77f0, FUN_100b26c0 remaps n >= 300).
+pub fn camera_file(n: u32) -> u32 {
+    let n = match n {
+        600.. => n + 0x9adb,
+        300..600 => n + 0x6551,
+        _ => n,
+    };
+    0x77f0 + n
+}
+
 /// An operand as the handler read it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Arg {
@@ -449,8 +459,9 @@ struct ChoiceState {
 }
 
 pub struct Runtime {
-    blocks: Vec<Block>,
-    dialog: Option<Dialog>,
+    /// Read only: shared with the caller's copy (start_shared; the Vita keeps a zone's files for every event).
+    blocks: std::sync::Arc<Vec<Block>>,
+    dialog: Option<std::sync::Arc<Dialog>>,
     vms: Vec<Vm>,
     bodies: Vec<Body>,
     pub start: Start,
@@ -519,6 +530,17 @@ impl Runtime {
     pub fn start(
         blocks: Vec<Block>,
         dialog: Option<Dialog>,
+        start: Start,
+        mem: Memory,
+        host: &mut dyn Host,
+    ) -> Runtime {
+        Self::start_shared(std::sync::Arc::new(blocks), dialog.map(std::sync::Arc::new), start, mem, host)
+    }
+
+    /// start with the event and dialogue files shared rather than owned (no copy per event).
+    pub fn start_shared(
+        blocks: std::sync::Arc<Vec<Block>>,
+        dialog: Option<std::sync::Arc<Dialog>>,
         start: Start,
         mem: Memory,
         host: &mut dyn Host,
@@ -1240,7 +1262,7 @@ impl Runtime {
     /// Scheduler ops: file id from the op's base (0x77f0 remaps n, FUN_100b26c0).
     fn sched(&self, v: usize, base: u32) -> Option<(u32, String, u32, u32)> {
         let n = self.val(v, 1) as u32;
-        let n = if base == 0x77f0 { crate::eventdump::camera_file(n) - 0x77f0 } else { n };
+        let n = if base == 0x77f0 { camera_file(n) - 0x77f0 } else { n };
         let (a, t) = (self.actor_at(v, 3), self.actor_at(v, 7));
         Some((base + n, four_cc(self.u32_at(v, 0xb)), a, t))
     }
@@ -3217,6 +3239,7 @@ pub fn run_scripted(rt: &mut Runtime, host: &mut Scripted, max_frames: u32) -> O
 }
 
 /// `event-run`: runs one event headless and prints its effects.
+#[cfg(not(target_os = "vita"))]
 pub fn run_cli(
     zone: u16,
     event: u16,
@@ -3260,6 +3283,7 @@ pub fn run_cli(
 
 /// `event-sweep`: runs every event id of each zone headless (first option at every choice) and counts
 /// how many finish, fault or hang.
+#[cfg(not(target_os = "vita"))]
 pub fn sweep(zones: &[u16]) -> anyhow::Result<()> {
     let index = crate::dat::DatIndex::open(&crate::config::Config::load().ffxi_dir())?;
     let zones: Vec<u16> = if zones.is_empty() { (0..300).collect() } else { zones.to_vec() };

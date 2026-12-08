@@ -24,13 +24,7 @@ struct Uniforms {
     misc: [f32; 4],
 }
 
-/// Skinned triangles grouped by texture name.
-pub struct PosedMesh {
-    /// Texture, (light factor, cloth 0 / 1), posed corners.
-    pub batches: Vec<(String, [f32; 2], Vec<[f32; 8]>)>,
-    pub min: Vec3,
-    pub max: Vec3,
-}
+pub use crate::dat::character::PosedMesh;
 
 /// Poses the skeleton with the given animation frames and skins every part.
 pub fn pose_character(ch: &Character, anims: &[(&crate::dat::character::Animation, f32)]) -> PosedMesh {

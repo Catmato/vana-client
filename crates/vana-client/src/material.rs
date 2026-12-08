@@ -21,7 +21,7 @@ pub struct Material {
     pub normal: Vec<u8>,
     pub rough_metal: Vec<u8>,
     /// The two maps on the GPU (normal, roughness / metal), uploaded once for every texture that shares them.
-    pub gpu: std::sync::OnceLock<(wgpu::TextureView, wgpu::TextureView)>,
+    pub gpu: std::sync::OnceLock<crate::render::MaterialMaps>,
 }
 
 impl Material {

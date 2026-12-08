@@ -6,6 +6,7 @@
 use super::World;
 use super::game_ui::GameUi;
 use super::net::NetCommand;
+pub use super::wire::{AucPacket, Parcel};
 use crate::audio::Ui;
 use crate::inventory::ItemInfo;
 use crate::net::search::{AhReply, AhSale};
@@ -36,66 +37,6 @@ const SORT_FILE: usize = 0x574;
 /// The list windows: 10 rows of 18 px from (4, 4).
 const ROWS: usize = 10;
 const PITCH: f32 = 18.0;
-
-/// One parcel slot (S+0x2cc8c + 0x28 k): a listing or a bid, as the server last sent it.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Parcel {
-    pub stat: u8,
-    pub name: String,
-    pub item: u16,
-    pub qty: u8,
-    pub cat: u8,
-    pub price: u32,
-    pub market: u32,
-    pub lot: u32,
-    pub time: u32,
-}
-
-/// s2c 0x04C (and the c2s 0x04E layout): command, slot, result, status, the parameters and the parcel.
-#[derive(Clone, Debug, Default)]
-pub struct AucPacket {
-    pub cmd: u8,
-    pub slot: i8,
-    pub result: u8,
-    #[allow(dead_code)] // format field, not read
-    pub status: i8,
-    pub p8: u32,
-    pub pc: u16,
-    pub pe: u16,
-    pub p10: u32,
-    pub parcel: Parcel,
-}
-
-impl AucPacket {
-    /// From the packet bytes (offsets with the header).
-    pub fn parse(p: &[u8]) -> Self {
-        let b = |o: usize| p.get(o).copied().unwrap_or(0);
-        let w = |o: usize| u16::from_le_bytes([b(o), b(o + 1)]);
-        let d = |o: usize| u32::from_le_bytes([b(o), b(o + 1), b(o + 2), b(o + 3)]);
-        let name: String = (0x18..0x28).map(b).take_while(|&c| c != 0).map(|c| c as char).collect();
-        AucPacket {
-            cmd: b(4),
-            slot: b(5) as i8,
-            result: b(6),
-            status: b(7) as i8,
-            p8: d(8),
-            pc: w(0xc),
-            pe: w(0xe),
-            p10: d(0x10),
-            parcel: Parcel {
-                stat: b(0x14),
-                name,
-                item: w(0x28),
-                qty: b(0x2a),
-                cat: b(0x2b),
-                price: d(0x2c),
-                market: d(0x30),
-                lot: d(0x34),
-                time: d(0x38),
-            },
-        }
-    }
-}
 
 /// c2s 0x04E (FUN_100df8e0): command, slot, price, the 0xc / 0xe words, stacks.
 fn send(w: &World, cmd: u8, slot: i8, p8: u32, pc: u16, pe: u16, p10: u32) {
