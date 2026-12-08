@@ -10,8 +10,10 @@ use std::collections::HashMap;
 const CELL: f32 = 4.0;
 /// Margin a triangle is registered with around its bounds (camera ray sampling).
 const MARGIN: f32 = 0.4;
-/// TriCells::build: the index covers cells within this many of the origin (16,384 units; maps reach ~2,000).
-const FAR_CELL: i32 = 4096;
+/// TriCells::build: how far past the zone's own collision grid the index reaches, in units. Retail finds no
+/// collision outside that grid (Grid::faces); triangles overhang its edge by up to 40.5 units (every zone with
+/// collision checked: 52 of 639 overhang, Ceizak's parked objects aside).
+const GRID_SLACK: f32 = 64.0;
 /// The swept sphere: radius, centre this far above the feet (FUN_10167b10).
 const R: f32 = 0.5;
 /// |n.y| above this is a floor or ceiling to the sweep, else a wall (_DAT_1032af84).
@@ -195,7 +197,8 @@ struct TriCells {
 }
 
 impl TriCells {
-    fn build(n: usize, tri: impl Fn(usize) -> [Vec3; 3]) -> TriCells {
+    /// `bound`: the half-extents (x, z) the index covers around the origin; None: all of every triangle.
+    fn build(n: usize, tri: impl Fn(usize) -> [Vec3; 3], bound: Option<(f32, f32)>) -> TriCells {
         let span = |t: &[Vec3; 3]| {
             let (lo, hi) = (t[0].min(t[1]).min(t[2]), t[0].max(t[1]).max(t[2]));
             (cell(lo.x - MARGIN, lo.z - MARGIN), cell(hi.x + MARGIN, hi.z + MARGIN))
@@ -203,13 +206,17 @@ impl TriCells {
         if n == 0 {
             return TriCells::default();
         }
-        // Ours: the index stops at FAR_CELL (each triangle's span clamped to it, so every cell within holds what it
-        // did). Some zones park objects millions of units off the map (Ceizak Battlegrounds, scene 705: z
-        // -9,932,920), which stretched the grid to 750 M cells (3 GB: a 64-bit PC reserves it lazily, the PS Vita's
-        // 32-bit heap cannot: "capacity overflow", console run 053). Nobody stands out there.
+        // The index stops at `bound` (each triangle's span clamped to it, so every cell within holds what it did).
+        // Ceizak Battlegrounds (scene 705) parks objects 9.9 million units outside its grid (z -9,932,920), which
+        // stretched an unbounded index to 750 M cells (3 GB: a 64-bit PC reserves it lazily, the PS Vita's 32-bit
+        // heap cannot: "capacity overflow"). Retail never reaches them: its grid ends at the file's.
+        let (lim_lo, lim_hi) = match bound {
+            Some((bx, bz)) => (cell(-bx, -bz), cell(bx, bz)),
+            None => ((i32::MIN, i32::MIN), (i32::MAX, i32::MAX)),
+        };
         let span = |t: &[Vec3; 3]| {
             let (a, b) = span(t);
-            ((a.0.max(-FAR_CELL), a.1.max(-FAR_CELL)), (b.0.min(FAR_CELL), b.1.min(FAR_CELL)))
+            ((a.0.max(lim_lo.0), a.1.max(lim_lo.1)), (b.0.min(lim_hi.0), b.1.min(lim_hi.1)))
         };
         let near = |(a, b): ((i32, i32), (i32, i32))| a.0 <= b.0 && a.1 <= b.1;
         let (mut lo, mut hi) = ((i32::MAX, i32::MAX), (i32::MIN, i32::MIN));
@@ -520,7 +527,10 @@ impl Ground {
         let obj_cover = c.objects.iter().map(|o| o.flags & 4 != 0).collect();
         let obj_key = c.objects.iter().map(|o| map_key_of(o.flags)).collect();
         let obj_area = c.objects.iter().map(|o| o.area).collect();
-        let cells = TriCells::build(n, corner);
+        // The zone's own grid (4 units a cell, centred on the origin) and the slack past it.
+        let bound = (c.grid.0 > 0 && c.grid.1 > 0)
+            .then(|| (c.grid.0 as f32 * 2.0 + GRID_SLACK, c.grid.1 as f32 * 2.0 + GRID_SLACK));
+        let cells = TriCells::build(n, corner, bound);
         let entries =
             c.entries.iter().map(|e| (e.first, e.count, c.objects[e.object as usize].flags & 2 != 0)).collect();
         let bounds = c
@@ -1345,7 +1355,7 @@ pub(super) mod tests {
         let bounds = vec![tris.iter().flatten().fold((Vec3::MAX, Vec3::MIN), |(lo, hi), v| (lo.min(*v), hi.max(*v)))];
         let verts: Vec<Vec3> = tris.iter().flatten().copied().collect();
         let idx: Vec<[u32; 3]> = (0..n as u32).map(|i| [3 * i, 3 * i + 1, 3 * i + 2]).collect();
-        let cells = TriCells::build(n, |i| idx[i].map(|k| verts[k as usize]));
+        let cells = TriCells::build(n, |i| idx[i].map(|k| verts[k as usize]), None);
         // One MZB entry listed in every cell of a 256-unit grid, for cam_ray.
         let grid = Some(Grid {
             w: 64,
