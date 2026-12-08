@@ -1,0 +1,401 @@
+//! The PS Vita's renderer, over vitaGL (main.rs puts it in place of render/mod.rs for target_os = "vita"). It keeps
+//! the names the shared modules reach for in `crate::render` (NEAR, MaterialMaps, SkinMesh) and draws
+//! what milestone 1 needs: the zone's scene (zone.rs) and GPU-skinned characters (actor.rs), as the PoC's tests 3
+//! and 4 measured them on the console.
+
+pub mod actor;
+pub mod gl;
+pub mod hud;
+pub mod sky;
+pub mod zone;
+
+use crate::dat::character::Character;
+use anyhow::{Result, bail};
+use gl::*;
+use std::collections::HashMap;
+use std::ffi::CString;
+use std::path::Path;
+
+/// The near clip plane (fx/emit.rs reads it as the desktop's).
+pub const NEAR: f32 = 0.1;
+
+/// material::Material::gpu: the material pack's maps are not drawn on the Vita, so nothing is kept.
+pub type MaterialMaps = ();
+
+/// The screen.
+pub const W: i32 = 960;
+pub const H: i32 = 544;
+
+/// Bones the skinning shader takes (rows of 3 x 4 in `bones[300]`, actor.rs), counted in a look's palette (the bones
+/// its mesh weights), not its skeleton: a Mithra's skeleton has 108 bones, and an upload of more than 300 rows left
+/// the shader with none (run 003: the body collapsed, only the wand showed).
+pub const MAX_BONES: usize = 100;
+
+/// One corner for GPU skinning: both influences' weighted position (w = weight) and normal, the two bones, uv.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct SkinVertex {
+    pub p0: [f32; 4],
+    pub p1: [f32; 4],
+    pub n0: [f32; 3],
+    pub n1: [f32; 3],
+    pub bones: [f32; 2],
+    pub uv: [f32; 2],
+}
+
+/// A mesh part's corners (one per distinct (vertex, uv)), its triangles as 16-bit indices, and its draws by texture
+/// name: (texture, first index, index count).
+pub struct SkinPart {
+    pub verts: Vec<SkinVertex>,
+    pub indices: Vec<u16>,
+    pub groups: Vec<(String, i32, i32)>,
+}
+
+/// A model's skinned bind-pose corners, built on the loader thread (Character::prepare); actor.rs uploads them.
+pub struct SkinMesh {
+    pub parts: Vec<SkinPart>,
+    /// Lowest y of the bind pose (y is down: the top of the model); stub models a few millimetres tall stay hidden.
+    pub top: f32,
+    /// The skeleton's bones the vertices use, in palette order: a vertex's bone numbers index this.
+    pub palette: Vec<u16>,
+    /// More bones used than MAX_BONES (the rest drawn on the last).
+    pub clamped: bool,
+}
+
+impl SkinMesh {
+    pub fn build(ch: &Character) -> Self {
+        // The palette: every bone an influence names, in skeleton order.
+        let mut used = std::collections::BTreeSet::new();
+        for mesh in &ch.parts {
+            for inf in &mesh.vertices {
+                used.insert(inf.first().map_or(0, |i| i.bone));
+                used.insert(inf.get(1).map_or(0, |i| i.bone));
+            }
+        }
+        let palette: Vec<u16> = used.iter().map(|&b| b as u16).collect();
+        let clamped = palette.len() > MAX_BONES;
+        let slot: HashMap<usize, usize> = used.iter().enumerate().map(|(k, &b)| (b, k)).collect();
+        let bone = |b: usize| slot.get(&b).copied().unwrap_or(0).min(MAX_BONES - 1) as f32;
+        let mut parts = Vec::new();
+        let mut top = 0.0f32;
+        // `wepN` meshes the model starts with hidden (the range slot's wep2: render/mod.rs hidden_weps) are left
+        // out: nothing here shows them yet (retail's shot / song op 0x75), and drawn at rest a bow lay at the feet.
+        let hidden = ch.init_hidden_mask();
+        let wep = |name: &str| name.trim_end_matches(['\0', ' ']).strip_prefix("wep").and_then(|d| d.parse::<u8>().ok());
+        for mesh in ch.parts.iter().filter(|m| wep(&m.name).is_none_or(|n| n >= 16 || hidden & 1 << n == 0)) {
+            let mut corner_of: HashMap<(u16, u32, u32), u16> = HashMap::new();
+            let mut verts: Vec<SkinVertex> = Vec::new();
+            let mut indices: Vec<u16> = Vec::new();
+            let mut groups = Vec::new();
+            let mut full = false;
+            for g in &mesh.groups {
+                let first = indices.len() as i32;
+                for tri in &g.triangles {
+                    if tri.iter().any(|c| c.vertex as usize >= mesh.vertices.len()) {
+                        continue;
+                    }
+                    if verts.len() + 3 > 65535 {
+                        full = true;
+                        break;
+                    }
+                    for c in tri {
+                        let key = (c.vertex, c.uv[0].to_bits(), c.uv[1].to_bits());
+                        let i = *corner_of.entry(key).or_insert_with(|| {
+                            let inf = &mesh.vertices[c.vertex as usize];
+                            let i0 = inf.first().copied().unwrap_or_default();
+                            let i1 = inf.get(1).copied().unwrap_or_default();
+                            verts.push(SkinVertex {
+                                p0: [i0.pos.x, i0.pos.y, i0.pos.z, i0.weight],
+                                p1: [i1.pos.x, i1.pos.y, i1.pos.z, i1.weight],
+                                n0: i0.normal.to_array(),
+                                n1: i1.normal.to_array(),
+                                bones: [bone(i0.bone), bone(i1.bone)],
+                                uv: c.uv,
+                            });
+                            (verts.len() - 1) as u16
+                        });
+                        indices.push(i);
+                    }
+                }
+                let count = indices.len() as i32 - first;
+                if count > 0 {
+                    groups.push((g.texture.clone(), first, count));
+                }
+            }
+            if full {
+                log::warn!("a mesh part of over 65535 corners: cut short");
+            }
+            if !groups.is_empty() {
+                parts.push(SkinPart { verts, indices, groups });
+            }
+        }
+        // The height as it stands: its idle motion's first frame (the client's own CPU skin, once). Not the rest
+        // pose: a PC skeleton's rest pose puts a Mithra's top 0.1 above her feet, under the stub-model cut (run 002).
+        let idle = ["idl", "chi"].iter().map(|n| ch.find_animations(n)).find(|v| !v.is_empty()).unwrap_or_default();
+        let frames: Vec<_> = idle.iter().map(|a| (*a, 0.0)).collect();
+        let stand = crate::dat::character::pose(&ch.skeleton, &frames);
+        for mesh in &ch.parts {
+            for (p, _) in crate::dat::character::skin(mesh, &stand) {
+                top = top.min(p.y);
+            }
+        }
+        SkinMesh { parts, top, palette, clamped }
+    }
+}
+
+/// Compiles a CG shader with vitaGL's runtime compiler (libshacccg). On failure the compiler's own messages are
+/// logged: vdpm's vitaGL keeps no info log, so the source is compiled again straight through vitashark.
+pub fn compile(kind: GLenum, src: &str, what: &str) -> Result<GLuint> {
+    unsafe {
+        let s = glCreateShader(kind);
+        let c = CString::new(src).unwrap();
+        let p = c.as_ptr();
+        let len = src.len() as GLint;
+        glShaderSource(s, 1, &p, &len);
+        glCompileShader(s);
+        let gl_error = glGetError();
+        let mut ok = 0;
+        glGetShaderiv(s, GL_COMPILE_STATUS, &mut ok);
+        if ok == 0 {
+            // GL_INVALID_OPERATION (0x502) from glCompileShader: the compiler did not load.
+            log::error!("{what} shader did not compile; GL error {gl_error:#x}; the compiler's messages:");
+            let kind = if kind == GL_CG_FRAGMENT_SHADER_EXT { SHARK_FRAGMENT_SHADER } else { SHARK_VERTEX_SHADER };
+            shark_install_log_cb(Some(shark_log));
+            let mut size = 0u32;
+            let prog = shark_compile_shader(c.as_ptr(), &mut size, kind);
+            shark_clear_output();
+            log::error!(
+                "  (direct compile: {})",
+                if prog.is_null() { "failed too".to_string() } else { format!("succeeded, {size} bytes") }
+            );
+            bail!("{what} shader did not compile");
+        }
+        Ok(s)
+    }
+}
+
+unsafe extern "C" fn shark_log(msg: *const std::ffi::c_char, level: i32, line: i32) {
+    let msg = if msg.is_null() { "".into() } else { unsafe { std::ffi::CStr::from_ptr(msg) }.to_string_lossy() };
+    let level = ["info", "warning", "error"].get(level as usize).copied().unwrap_or("?");
+    log::error!("  shader line {line}: {level}: {}", msg.trim_end());
+}
+
+/// Links a program, the attributes bound to locations 0.. in order.
+pub fn link(vs: GLuint, fs: GLuint, what: &str, attribs: &[&str]) -> Result<GLuint> {
+    unsafe {
+        let p = glCreateProgram();
+        glAttachShader(p, vs);
+        glAttachShader(p, fs);
+        for (i, name) in attribs.iter().enumerate() {
+            let n = CString::new(*name).unwrap();
+            glBindAttribLocation(p, i as GLuint, n.as_ptr());
+        }
+        glLinkProgram(p);
+        let mut ok = 0;
+        glGetProgramiv(p, GL_LINK_STATUS, &mut ok);
+        if ok == 0 {
+            bail!("{what} program did not link");
+        }
+        Ok(p)
+    }
+}
+
+pub fn uniform(p: GLuint, name: &str) -> GLint {
+    let n = CString::new(name).unwrap();
+    unsafe { glGetUniformLocation(p, n.as_ptr()) }
+}
+
+pub fn as_bytes<T: Copy>(v: &[T]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v)) }
+}
+
+pub fn buffer(target: GLenum, bytes: &[u8]) -> GLuint {
+    let mut b = 0;
+    unsafe {
+        glGenBuffers(1, &mut b);
+        glBindBuffer(target, b);
+        glBufferData(target, bytes.len() as GLsizeiptr, bytes.as_ptr().cast(), GL_STATIC_DRAW);
+    }
+    b
+}
+
+/// Textures on the GPU by name, with a white 4 x 4 for names not found; freed on drop.
+pub struct TextureSet {
+    pub names: HashMap<String, GLuint>,
+    pub white: GLuint,
+    pub bytes: usize,
+}
+
+impl TextureSet {
+    /// DXT1 / DXT3 uploaded as stored, the rest as RGBA8.
+    pub fn upload(textures: &[crate::dat::zone::Texture]) -> Self {
+        let mut names = HashMap::new();
+        let mut bytes = 0usize;
+        let new_texture = || {
+            let mut t = 0;
+            unsafe {
+                glGenTextures(1, &mut t);
+                glBindTexture(GL_TEXTURE_2D, t);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+                glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+            }
+            t
+        };
+        let white = new_texture();
+        let px = [255u8; 4 * 16];
+        unsafe {
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA as GLint, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, px.as_ptr().cast());
+        }
+        for t in textures {
+            if names.contains_key(&t.name) {
+                continue;
+            }
+            let id = new_texture();
+            unsafe {
+                match &t.dxt {
+                    Some((dxt3, blocks)) => {
+                        let fmt =
+                            if *dxt3 { GL_COMPRESSED_RGBA_S3TC_DXT3_EXT } else { GL_COMPRESSED_RGBA_S3TC_DXT1_EXT };
+                        glCompressedTexImage2D(
+                            GL_TEXTURE_2D,
+                            0,
+                            fmt,
+                            t.width as GLsizei,
+                            t.height as GLsizei,
+                            0,
+                            blocks.len() as GLsizei,
+                            blocks.as_ptr().cast(),
+                        );
+                        bytes += blocks.len();
+                    }
+                    None => {
+                        let p = t.rgba();
+                        glTexImage2D(
+                            GL_TEXTURE_2D,
+                            0,
+                            GL_RGBA as GLint,
+                            t.width as GLsizei,
+                            t.height as GLsizei,
+                            0,
+                            GL_RGBA,
+                            GL_UNSIGNED_BYTE,
+                            p.as_ptr().cast(),
+                        );
+                        bytes += p.len();
+                    }
+                }
+                let e = glGetError();
+                if e != 0 {
+                    log::warn!("texture {} ({}x{}): GL error {e:#x}", t.name, t.width, t.height);
+                }
+            }
+            names.insert(t.name.clone(), id);
+        }
+        TextureSet { names, white, bytes }
+    }
+
+    pub fn get(&self, name: &str) -> GLuint {
+        self.names.get(name).copied().unwrap_or(self.white)
+    }
+}
+
+impl Drop for TextureSet {
+    fn drop(&mut self) {
+        let ids: Vec<GLuint> = self.names.values().copied().chain([self.white]).collect();
+        unsafe { glDeleteTextures(ids.len() as GLsizei, ids.as_ptr()) };
+    }
+}
+
+/// The six planes of a GL view-projection (Gribb / Hartmann), inward-facing.
+pub fn frustum(vp: &glam::Mat4) -> [glam::Vec4; 6] {
+    let r = [vp.row(0), vp.row(1), vp.row(2), vp.row(3)];
+    let n = |p: glam::Vec4| p / p.truncate().length();
+    [n(r[3] + r[0]), n(r[3] - r[0]), n(r[3] + r[1]), n(r[3] - r[1]), n(r[3] + r[2]), n(r[3] - r[2])]
+}
+
+pub fn visible(planes: &[glam::Vec4; 6], c: glam::Vec3, r: f32) -> bool {
+    planes.iter().all(|p| p.truncate().dot(c) + p.w >= -r)
+}
+
+/// Starts vitaGL: the shader compiler module first (its loader's error code logged: 0x80010002 is a safe-mode build,
+/// which cannot see ur0:), then the display. vitaGL takes the RAM newlib's heap leaves, all but 16 MiB.
+pub fn init(vsync: bool) -> Result<()> {
+    let r = unsafe { shark_init(std::ptr::null()) };
+    if r < 0 {
+        bail!("the shader compiler ur0:data/libshacccg.suprx did not load: error {:#010x}", r as u32);
+    }
+    // Its result is not success: GL_TRUE means the display could not take W x H and it fell back to its largest.
+    if unsafe { vglInitExtended(0x100000, W, H, 16 << 20, MSAA_NONE) } != 0 {
+        log::warn!("vitaGL: {W}x{H} not available, fell back to the display's largest size");
+    }
+    unsafe {
+        vglWaitVblankStart(if vsync { GL_TRUE } else { GL_FALSE });
+        glViewport(0, 0, W, H);
+        glEnable(GL_DEPTH_TEST);
+        glDepthFunc(GL_LEQUAL);
+        glCullFace(GL_BACK);
+    }
+    Ok(())
+}
+
+/// A plain frame (loading, and the last frame before exit). vitaGL's splash thread runs until the first frame
+/// starts: a frame must be drawn before the process exits, or the splash faults in SceGxm (PoC test 3, runs 1-2).
+pub fn clear_frame(rgb: [f32; 3]) {
+    unsafe {
+        glClearColor(rgb[0], rgb[1], rgb[2], 1.0);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        vglSwapBuffers(GL_FALSE);
+    }
+}
+
+pub fn begin_frame(sky: [f32; 3]) {
+    unsafe {
+        glClearColor(sky[0], sky[1], sky[2], 1.0);
+        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    }
+}
+
+/// `dialog`: a system dialog (the keyboard) is up, which vitaGL updates and draws over the frame.
+pub fn end_frame(dialog: bool) {
+    unsafe { vglSwapBuffers(if dialog { GL_TRUE } else { GL_FALSE }) };
+}
+
+/// The back buffer as a PNG (call before end_frame); written on a thread of its own.
+pub fn screenshot(path: &Path) {
+    let mut px = vec![0u8; (W * H * 4) as usize];
+    unsafe { glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, px.as_mut_ptr().cast()) };
+    // The PNG encoding and the write to the card took ~2 s a shot on the main thread (run 001): on a thread.
+    let path = path.to_path_buf();
+    let spawned = std::thread::Builder::new().name("screenshot".into()).spawn(move || {
+        // GL rows run bottom to top.
+        let row = (W * 4) as usize;
+        let mut flipped = Vec::with_capacity(px.len());
+        for y in (0..H as usize).rev() {
+            flipped.extend_from_slice(&px[y * row..(y + 1) * row]);
+        }
+        drop(px);
+        let result = (|| -> Result<()> {
+            let f = std::io::BufWriter::new(std::fs::File::create(&path)?);
+            let mut e = png::Encoder::new(f, W as u32, H as u32);
+            e.set_color(png::ColorType::Rgba);
+            e.set_depth(png::BitDepth::Eight);
+            e.write_header()?.write_image_data(&flipped)?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => log::info!("screenshot: {}", path.display()),
+            Err(e) => log::warn!("screenshot {}: {e:#}", path.display()),
+        }
+    });
+    if let Err(e) = spawned {
+        log::warn!("screenshot thread: {e}");
+    }
+}
+
+/// vitaGL's pools, free of total, MiB: (VRAM, RAM, phycont).
+pub fn memory() -> [(f64, f64); 3] {
+    let mib = |b: usize| b as f64 / 1048576.0;
+    unsafe { [VGL_MEM_VRAM, VGL_MEM_RAM, VGL_MEM_PHYCONT].map(|k| (mib(vglMemFree(k)), mib(vglMemTotal(k)))) }
+}

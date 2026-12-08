@@ -1,0 +1,253 @@
+//! The PS Vita client (main.rs for target_os = "vita"): log in with the settings in `vita.txt`, zone in, draw the
+//! zone (its interiors as we walk in) with its NPCs and players (GPU-skinned), move, target, read the chat log, talk
+//! to NPCs and doors, type lines and GM commands. The milestones are in world.rs. No sound or effects yet.
+//!
+//! Its files live under ux0:data/vana-client: `vita.txt` (below), config.json (the desktop's settings file, read
+//! for the server's ports and the client version), the game in `FINAL FANTASY XI`, and every run's log as
+//! logs/run_NNN.txt, never written over (screenshots beside it as run_NNN_shot_N.png), and `autotest.txt` when an
+//! unattended run is wanted (vita/autotest.rs; without it nothing scripted runs).
+//!
+//! `vita.txt`, `key=value` lines: `host`, `user`, `password` (kept in plain text: delete the file when done),
+//! `character` (default the first), `auth_port` (default 54231), `far` (draw distance, default 200), `fov` (degrees,
+//! default 50), `vsync` (1 default), `invert_y` (the right stick's up / down, 1 default: up lowers the camera). Without a password there, `login.txt` (the PoC's LOGIN.TXT: host, user and
+//! password lines) gives the login.
+//!
+//! Pad: left stick moves (pushed past 90% runs, else walks), right stick turns the camera, D-pad up / down zooms
+//! (not while a menu has it), D-pad right / left pick the next / previous target, CIRCLE drops it, CROSS talks to an
+//! NPC or door (else opens the action menu, vita/actions.rs), SQUARE dismounts or disengages, TRIANGLE makes the
+//! chat log large (D-pad left / right scroll it then), SELECT takes a screenshot.
+//! START opens the menu (vita/menu.rs): type a line, lines sent before, GM commands, warps, /logout (KO'd: the home
+//! point). Only while logging in or zoning, with no world shown, START held two seconds logs out.
+
+mod actions;
+mod autotest;
+mod chat;
+mod doors;
+mod event;
+pub(crate) mod lamps;
+mod menu;
+mod session;
+pub(crate) mod sys;
+mod world;
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+pub const ROOT: &str = "ux0:data/vana-client";
+
+pub struct Settings {
+    pub host: String,
+    pub user: String,
+    pub password: String,
+    pub character: Option<String>,
+    pub auth_port: u16,
+    pub view_port: u16,
+    pub data_port: u16,
+    pub version: String,
+    pub far: f32,
+    pub fov: f32,
+    pub vsync: bool,
+    /// Right stick y inverted (pushing up lowers the camera to look up).
+    pub invert_y: bool,
+}
+
+impl Settings {
+    fn read(path: &Path, cfg: &crate::config::Config) -> Self {
+        let mut s = Settings {
+            host: cfg.server.clone(),
+            user: cfg.username.clone(),
+            password: String::new(),
+            character: None,
+            auth_port: cfg.auth_port,
+            view_port: cfg.view_port,
+            data_port: cfg.data_port,
+            version: cfg.client_version.clone(),
+            far: 200.0,
+            fov: 50.0,
+            vsync: true,
+            invert_y: true,
+        };
+        for line in std::fs::read_to_string(path).unwrap_or_default().lines() {
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let v = v.trim();
+            if v.is_empty() {
+                continue;
+            }
+            match k.trim() {
+                "host" => s.host = v.to_string(),
+                "user" => s.user = v.to_string(),
+                "password" => s.password = v.to_string(),
+                "character" => s.character = Some(v.to_string()),
+                "auth_port" => s.auth_port = v.parse().unwrap_or(s.auth_port),
+                "far" => s.far = v.parse().unwrap_or(s.far),
+                "fov" => s.fov = v.parse().unwrap_or(s.fov),
+                "vsync" => s.vsync = v != "0",
+                "invert_y" => s.invert_y = v != "0",
+                // Never logged: the line may hold the password.
+                _ => log::warn!("vita.txt: unknown key {:?} ignored", k.trim()),
+            }
+        }
+        // The PoC's login file, moved beside it: host, user, password, one a line (optional fourth: the auth port).
+        if s.password.is_empty()
+            && let Ok(text) = std::fs::read_to_string(path.with_file_name("login.txt"))
+        {
+            let l: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+            if l.len() >= 3 {
+                (s.host, s.user, s.password) = (l[0].to_string(), l[1].to_string(), l[2].to_string());
+                s.auth_port = l.get(3).and_then(|p| p.parse().ok()).unwrap_or(s.auth_port);
+                log::info!("login from login.txt");
+            }
+        }
+        if s.password.is_empty() {
+            log::warn!("no password: put password=... in vita.txt, or the PoC's LOGIN.TXT here as login.txt");
+        }
+        s
+    }
+}
+
+/// The log's writer thread's mailbox (start_log). Lines are written off the calling thread: the memory card's writes
+/// stall now and then for 50-250 ms, and with every line written and flushed in place, under one lock, the main
+/// thread waited on the network thread's lines (console runs 038-040, the hitch log: stalls in any part of a frame
+/// that logged).
+static LOG_TX: std::sync::OnceLock<Mutex<std::sync::mpsc::Sender<LogMsg>>> = std::sync::OnceLock::new();
+
+enum LogMsg {
+    Line(String),
+    /// Everything before it written; then the answer.
+    Flush(std::sync::mpsc::Sender<()>),
+}
+
+/// The log's lines so far onto the card, waiting up to a second (a panic, the exit).
+pub fn log_flush() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    if let Some(l) = LOG_TX.get() {
+        let _ = l.lock().unwrap_or_else(|e| e.into_inner()).send(LogMsg::Flush(tx));
+        let _ = rx.recv_timeout(std::time::Duration::from_secs(1));
+    }
+}
+
+/// logs/run_NNN: this run's other files are named after it, `run_NNN_<what>`.
+static RUN_PREFIX: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// The build number, shown under the FPS counter and in the run log: `VANA_BUILD` at compile time (vita/build.sh
+/// passes it on; e.g. `VANA_BUILD=060 bash vita/build.sh`), "dev" without it.
+pub const BUILD: &str = match option_env!("VANA_BUILD") {
+    Some(b) => b,
+    None => "dev",
+};
+
+/// A file of this run's, beside its log: logs/run_NNN_<what>.
+pub fn run_file(what: &str) -> PathBuf {
+    let p = RUN_PREFIX.get().cloned().unwrap_or_else(|| PathBuf::from(ROOT).join("run"));
+    let mut s = p.into_os_string();
+    s.push(format!("_{what}"));
+    PathBuf::from(s)
+}
+
+struct Logger;
+
+impl log::Log for Logger {
+    fn enabled(&self, m: &log::Metadata) -> bool {
+        m.level() <= log::Level::Info
+    }
+    fn log(&self, r: &log::Record) {
+        if !self.enabled(r.metadata()) {
+            return;
+        }
+        let line = format!("[{:5}] {}: {}\n", r.level(), r.target(), r.args());
+        if let Some(l) = LOG_TX.get() {
+            let _ = l.lock().unwrap_or_else(|e| e.into_inner()).send(LogMsg::Line(line));
+        }
+    }
+    fn flush(&self) {}
+}
+
+/// Every run its own log, logs/run_NNN.txt, the next number free: a run never writes over an earlier one.
+fn start_log(root: &Path) -> u32 {
+    let logs = root.join("logs");
+    let _ = std::fs::create_dir_all(&logs);
+    let run = (1..10000u32).find(|n| !logs.join(format!("run_{n:03}.txt")).exists()).unwrap_or(0);
+    let file =
+        std::fs::OpenOptions::new().create_new(true).write(true).open(logs.join(format!("run_{run:03}.txt"))).ok();
+    let (tx, rx) = std::sync::mpsc::channel::<LogMsg>();
+    let _ = LOG_TX.set(Mutex::new(tx));
+    let _ = std::thread::Builder::new().name("log".into()).stack_size(64 << 10).spawn(move || {
+        sys::pin("log", 0b110);
+        let mut out = file.map(|f| std::io::BufWriter::with_capacity(32 << 10, f));
+        // Each wake-up writes all that waits, then flushes once: lines reach the card within a moment of being
+        // logged, in batches.
+        while let Ok(first) = rx.recv() {
+            let mut acks = Vec::new();
+            for m in std::iter::once(first).chain(rx.try_iter()) {
+                match m {
+                    LogMsg::Line(line) => {
+                        print!("{line}");
+                        if let Some(o) = out.as_mut() {
+                            let _ = o.write_all(line.as_bytes());
+                        }
+                    }
+                    LogMsg::Flush(a) => acks.push(a),
+                }
+            }
+            if let Some(o) = out.as_mut() {
+                let _ = o.flush();
+            }
+            for a in acks {
+                let _ = a.send(());
+            }
+        }
+    });
+    let _ = RUN_PREFIX.set(logs.join(format!("run_{run:03}")));
+    let _ = log::set_logger(&Logger);
+    log::set_max_level(log::LevelFilter::Info);
+    run
+}
+
+pub fn heap_line() -> String {
+    let (used, taken) = sys::heap_mib();
+    let (main, cdram, phycont) = sys::free_mib();
+    format!(
+        "heap {used:.1} MiB in use of {taken:.1}; system free: main {main:.1}, CDRAM {cdram:.1}, phycont {phycont:.1}"
+    )
+}
+
+pub fn main() {
+    let root = PathBuf::from(ROOT);
+    let _ = std::fs::create_dir_all(&root);
+    let run = start_log(&root);
+    std::panic::set_hook(Box::new(|p| {
+        log::error!("panic: {p}");
+        log_flush();
+    }));
+    // The client's own files (config.json, the TLS certificate pins) beside it under ROOT.
+    unsafe { std::env::set_var("FFXI_CONFIG", root.join("config.json")) };
+    log::info!(
+        "vana-client {} build {BUILD} on the PS Vita, run {run:03}, started {} (console clock, UTC); {}",
+        env!("CARGO_PKG_VERSION"),
+        jiff::Timestamp::now().strftime("%Y-%m-%d %H:%M:%S"),
+        heap_line()
+    );
+    let cfg = crate::config::Config::load();
+    let game = if cfg.ffxi_dir().join("VTABLE.DAT").is_file() { cfg.ffxi_dir() } else { root.join("FINAL FANTASY XI") };
+    let settings = Settings::read(&root.join("vita.txt"), &cfg);
+
+    if let Err(e) = crate::render::init(settings.vsync) {
+        log::error!("graphics: {e:#}");
+        return;
+    }
+    sys::pad_init();
+    let result = world::run(&game, &settings);
+    if let Err(e) = &result {
+        log::error!("{e:#}");
+        // A few seconds of red, so a failure is seen before the app closes; the log says why.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        while std::time::Instant::now() < until {
+            crate::render::clear_frame([0.5, 0.05, 0.05]);
+        }
+    }
+    // vitaGL's splash thread must have seen a frame before the process ends (render/vita clear_frame).
+    crate::render::clear_frame([0.0; 3]);
+    log::info!("exit; {}", heap_line());
+    log_flush();
+}

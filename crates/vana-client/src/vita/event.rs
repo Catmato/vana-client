@@ -1,0 +1,314 @@
+//! NPC talk and the zone's event scripts: the shared VM (event_vm.rs) with a slim host. The desktop's driver
+//! (client/event.rs) also stages cutscenes (cameras, schedulers, actor motions, fades); here only what a
+//! conversation needs runs: the dialogue window, choices, and the packets the script sends. Everything else the VM
+//! asks for is logged and let pass, so the script carries on and the server hears its end.
+
+use crate::client::net::{EventStart, NetCommand};
+use crate::dat::DatIndex;
+use crate::dat::dialog::Dialog;
+use crate::dat::event::Block;
+use crate::event_vm::{self, Effect, Host, Memory, PLAYER, Packet, Runtime, Start};
+use std::time::Instant;
+
+/// c2s 0x01A talk reaches this far (client/event.rs TALK_RANGE).
+pub const TALK_RANGE: f32 = 6.0;
+
+/// The dialogue window's text.
+pub struct Msg {
+    pub lines: Vec<String>,
+    /// Waits for a button (7f 31); else it closes after `wait` ticks.
+    pub prompt: bool,
+    pub wait: f32,
+    pub open: f32,
+}
+
+pub struct Choice {
+    pub question: String,
+    pub options: Vec<(u32, String)>,
+    pub cursor: usize,
+}
+
+/// What the host gathers during a VM tick, for the world to act on.
+#[derive(Default)]
+struct Ui {
+    msg: Option<Msg>,
+    choice: Option<Choice>,
+    /// Lines for the chat log.
+    log: Vec<String>,
+    sends: Vec<NetCommand>,
+}
+
+/// A running event.
+pub struct Event {
+    pub start: EventStart,
+    rt: Runtime,
+    ui: Ui,
+    vm_ticks: f32,
+    idle_since: Option<Instant>,
+    /// The server's 0x052 came: an idle script is over.
+    released: bool,
+}
+
+/// What the host asks the world for.
+pub struct Who<'a> {
+    pub me: u32,
+    pub my_name: &'a str,
+    pub female: bool,
+    /// An entity's shown name.
+    pub name: &'a dyn Fn(u32) -> Option<String>,
+    /// Where an entity (or we, by our id) stands now and its direction byte: the event's actors start there.
+    pub place: &'a dyn Fn(u32) -> Option<([f32; 3], u8)>,
+}
+
+struct VitaHost<'a> {
+    ui: &'a mut Ui,
+    index: u16,
+    who: &'a Who<'a>,
+}
+
+impl Host for VitaHost<'_> {
+    fn effect(&mut self, e: Effect) {
+        match e {
+            Effect::Message { text, prompt, wait, .. } => {
+                let lines: Vec<String> = text.split('\n').map(str::to_string).collect();
+                self.ui.log.extend(lines.iter().filter(|l| !l.trim().is_empty()).cloned());
+                self.ui.msg =
+                    Some(Msg { lines, prompt: prompt && wait.is_none(), wait: wait.unwrap_or(0) as f32, open: 0.0 });
+            }
+            Effect::Choice { question, options, cursor, .. } => {
+                log::info!("event choice: {question:?} {:?}", options.iter().map(|o| &o.1).collect::<Vec<_>>());
+                self.ui.choice = Some(Choice { question, options, cursor });
+            }
+            Effect::Send(p) => {
+                let index = self.index;
+                let c = match p {
+                    Packet::EventUpdate { head, option } => NetCommand::EventEnd {
+                        target: head.target,
+                        index,
+                        option,
+                        zone: head.zone,
+                        event: head.event,
+                        mode: 1,
+                    },
+                    Packet::EventEnd { head, option } => NetCommand::EventEnd {
+                        target: head.target,
+                        index,
+                        option,
+                        zone: head.zone,
+                        event: head.event,
+                        mode: 0,
+                    },
+                    Packet::EventPos { head, x, y, z, dir, option } => NetCommand::EventPos {
+                        pos: [x, y, z],
+                        dir: dir_of(dir),
+                        target: head.target,
+                        index,
+                        option,
+                        zone: head.zone,
+                        event: head.event,
+                    },
+                    Packet::Passwords { head, text } => {
+                        let mut body = Vec::with_capacity(24);
+                        body.extend_from_slice(&head.target.to_le_bytes());
+                        body.extend_from_slice(&index.to_le_bytes());
+                        body.extend_from_slice(&[0, 0]);
+                        body.extend_from_slice(&text);
+                        NetCommand::Packet { id: 0x060, body }
+                    }
+                    Packet::Raw { id, body } => NetCommand::Packet { id, body },
+                };
+                log::info!("event sends {c:?}");
+                self.ui.sends.push(c);
+            }
+            Effect::End { option, cancelled } => log::info!("event end: option {option:#x}, cancelled {cancelled}"),
+            Effect::Fault { actor, pc, op } => log::warn!("event fault: actor {actor:#x} pc {pc:#x} op {op:#x}"),
+            other => log::debug!("event: {}", event_vm::describe(&other)),
+        }
+    }
+
+    fn name(&self, actor: u32) -> String {
+        let id = if actor == PLAYER { self.who.me } else { actor };
+        if id == self.who.me {
+            return self.who.my_name.to_string();
+        }
+        (self.who.name)(id).unwrap_or_default()
+    }
+
+    fn female(&self) -> bool {
+        self.who.female
+    }
+
+    /// A bound actor's start (client/event.rs place). Without it every actor began at (0, 0, 0) and a script's walk
+    /// to a spot (op 0x1e / 0x1f) took its whole way from there: Lucia's ferry event (0xdd) walked the guard and us
+    /// ~44 units each, over a minute, before sending us to the pier (console run 034).
+    fn place(&self, actor: u32) -> ([f32; 3], f32) {
+        let id = if actor == PLAYER { self.who.me } else { actor };
+        (self.who.place)(id).map_or(([0.0; 3], 0.0), |(p, d)| (p, d as f32 / 256.0 * std::f32::consts::TAU))
+    }
+}
+
+/// Radians to the packets' direction byte (client/event.rs dir_of).
+fn dir_of(rad: f32) -> u8 {
+    ((rad / std::f32::consts::TAU * 256.0).round().rem_euclid(256.0)) as u8
+}
+
+/// A block bound to the event (client/event.rs bound_block).
+fn bound_block(b: &Block, event: u16) -> bool {
+    b.events.iter().any(|(id, _)| *id == event || *id == 0xfffe)
+}
+
+/// A zone's event scripts and dialogue, read once (World::event_files): read at every event start, they cost the
+/// main thread ~310 ms in Lower Jeuno (console run 042, a door's event 0x40).
+pub struct Files {
+    pub blocks: std::sync::Arc<Vec<crate::dat::event::Block>>,
+    pub dialog: Option<std::sync::Arc<Dialog>>,
+}
+
+impl Files {
+    pub fn load(index: &DatIndex, fz: u16) -> Files {
+        let blocks = crate::dat::event::load(index, fz)
+            .map_err(|e| log::warn!("event file of zone {fz}: {e:#}"))
+            .unwrap_or_default();
+        let dialog = Dialog::load(index, fz).map_err(|e| log::warn!("dialogue of zone {fz}: {e:#}")).ok();
+        Files { blocks: std::sync::Arc::new(blocks), dialog: dialog.map(std::sync::Arc::new) }
+    }
+}
+
+/// The zone whose event and dialogue files the event reads (client/event.rs file_zone).
+pub fn file_zone(s: &EventStart, current: u16) -> u16 {
+    if (1000..=0x513).contains(&current) {
+        current + 1000
+    } else if s.zone == s.zone2 {
+        s.zone
+    } else {
+        s.zone2 + 1000
+    }
+}
+
+impl Event {
+    /// Loads the event's script; None when the zone's file has nothing for it (the caller ends it at once).
+    pub fn start(
+        files: &Files,
+        s: EventStart,
+        zone: u16,
+        mem: Memory,
+        names: Option<std::sync::Arc<dyn crate::dat::names::NameSource>>,
+        who: &Who,
+    ) -> Option<Event> {
+        let fz = file_zone(&s, zone);
+        if !files.blocks.iter().any(|b| bound_block(b, s.event)) {
+            log::warn!("event {:#x}: no script in zone {fz}", s.event);
+            return None;
+        }
+        // Shared with the VM, not copied (a copy cost ~31 ms on the console, run 043).
+        let (blocks, dialog) = (files.blocks.clone(), files.dialog.clone());
+        let start =
+            Start { zone: s.zone, event: s.event, target: s.target, params: s.params, strings: s.strings.clone() };
+        let mut ui = Ui::default();
+        let rt = {
+            let mut host = VitaHost { ui: &mut ui, index: s.index, who };
+            let mut rt = Runtime::start_shared(blocks, dialog, start, mem, &mut host);
+            if let Some(n) = names {
+                rt.set_names(n);
+            }
+            rt
+        };
+        Some(Event { start: s, rt, ui, vm_ticks: 0.0, idle_since: None, released: false })
+    }
+
+    pub fn msg(&self) -> Option<&Msg> {
+        self.ui.msg.as_ref()
+    }
+
+    pub fn choice(&self) -> Option<&Choice> {
+        self.ui.choice.as_ref()
+    }
+
+    pub fn params(&mut self, num: [u32; 8]) {
+        self.rt.params(num);
+    }
+
+    pub fn strings(&mut self, s: Vec<String>) {
+        self.rt.set_strings(s);
+    }
+
+    pub fn release(&mut self, mode: u8, event: u16) {
+        self.released = true;
+        self.rt.release(mode, event);
+    }
+
+    /// s2c 0x05B / 0x065 position modes 1 and 2 end the event's 0x05C round trip (client/event.rs position_ack,
+    /// FUN_1009d500). Without it an event that moves us (Selbina's ferry, Lucia's event 0xdd: "Please proceed to the
+    /// pier") waited for ever with its window up (console run 034).
+    pub fn position_ack(&mut self) {
+        self.rt.position_ack();
+    }
+
+    /// The window's button: the message goes on.
+    pub fn advance(&mut self) {
+        if self.ui.msg.take().is_some() {
+            self.rt.close_message();
+        }
+    }
+
+    pub fn move_cursor(&mut self, by: isize) {
+        if let Some(c) = &mut self.ui.choice {
+            let n = c.options.len().max(1) as isize;
+            c.cursor = (c.cursor as isize + by).rem_euclid(n) as usize;
+        }
+    }
+
+    /// Picks the cursor's option, or cancels (None) when the script allows it.
+    pub fn choose(&mut self, pick: bool) {
+        if let Some(c) = self.ui.choice.take() {
+            let id = if pick { c.options.get(c.cursor).map(|o| o.0) } else { None };
+            log::info!("event choice: {id:?}");
+            self.rt.choose(id);
+        }
+    }
+
+    /// Runs the VM for `dt` (in 60 Hz ticks, at most 4 a frame). Returns the packets to send and the log lines;
+    /// `done` set once the event is over (the server has been told).
+    pub fn tick(&mut self, dt: f32, who: &Who) -> (Vec<NetCommand>, Vec<String>, bool) {
+        let ticks = dt * 60.0;
+        if let Some(m) = &mut self.ui.msg {
+            m.open += ticks;
+            if !m.prompt && m.open >= m.wait.max(1.0) {
+                self.ui.msg = None;
+                self.rt.close_message();
+            }
+        }
+        self.vm_ticks = (self.vm_ticks + ticks).min(4.0);
+        while self.vm_ticks >= 1.0 && !self.rt.done() {
+            self.vm_ticks -= 1.0;
+            let mut host = VitaHost { ui: &mut self.ui, index: self.start.index, who };
+            self.rt.tick(&mut host, 1.0);
+        }
+        let mut done = self.rt.done();
+        if !done && self.rt.idle() && self.ui.msg.is_none() && self.ui.choice.is_none() {
+            // Every thread ended without an end op: the server ends these (0x052), else we cancel.
+            let since = *self.idle_since.get_or_insert_with(Instant::now);
+            if self.released || since.elapsed().as_secs_f32() > 10.0 {
+                let s = &self.start;
+                log::info!("event {:#x}: idle, cancelled", s.event);
+                self.ui.sends.push(NetCommand::EventEnd {
+                    target: s.target,
+                    index: s.index,
+                    option: 0x4000_0000,
+                    zone: s.zone,
+                    event: s.event,
+                    mode: 0,
+                });
+                done = true;
+            }
+        } else {
+            self.idle_since = None;
+        }
+        (std::mem::take(&mut self.ui.sends), std::mem::take(&mut self.ui.log), done)
+    }
+
+    /// The VM's M / G registers and name slots, kept between events.
+    pub fn memory(&self) -> Memory {
+        self.rt.mem.clone()
+    }
+}

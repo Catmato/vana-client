@@ -1,0 +1,5305 @@
+//! The game, milestone 1: the zone, the actors the network thread reports (NPCs and players, their looks loaded on
+//! a thread of their own and drawn GPU-skinned with their idle / walk / run motions), our own movement on the zone's
+//! collision (the desktop's ground.rs, its 30 Hz steps), an orbit camera, and the 0x015 position updates through the
+//! network thread's shared SelfState.
+//!
+//! Milestone 2 adds zoning through the zone lines (the server moves us; the old zone and looks are dropped, the new
+//! zone loaded) and a HUD in the game's own font: the zone's name, our name / job / HP / MP / TP, and name plates.
+//!
+//! Milestone 3 adds targeting (D-pad right / left, R / L before build 043, cycle through what is in view, nearest first; the target goes to the server in
+//! 0x015, CROSS checks it) with a target panel, and the chat log: chat, system and battle messages in the game's own
+//! text and colours (dat/battle.rs).
+//!
+//! Milestone 4 adds talking to NPCs and doors (CROSS on the target, c2s 0x01A): the server's event scripts run on
+//! the shared VM (vita/event.rs) with a dialogue window and choices; doors' boxes open in the collision as their
+//! state changes and swing (vita/doors.rs); the server's zone lines (0x036 and friends) go to the log. Building
+//! interiors (sub-areas) load as we walk in; the Mog House is its own scene with its door's exit menu. The START
+//! menu (vita/menu.rs) types lines through the system keyboard: chat, emotes, and the server's GM commands.
+//!
+//! Milestone 5, combat: engaging, melee swings with their lines held to the hit, draw / sheathe, hit reactions
+//! (fading single-frame poses) and knockback, motion blends posed region by region, cast poses and monster TP move
+//! motions from their effect files (World::action_motion), our status icons with their timers and the effects that
+//! stop our movement, and the retail action menu (vita/actions.rs). An FPS counter sits top right; a scripted run
+//! (vita/autotest.rs) drives the pad for unattended tests.
+
+use super::Settings;
+use super::chat::Log;
+use super::event::{self, Event};
+use super::lamps::{self, Lamp};
+use super::menu::{self, Item, Menu, Page};
+use super::sys::{self, Ime, Pad, button};
+use crate::client::ground::{self, Ground};
+use crate::client::myroom;
+use crate::client::net::BattleMessage;
+use crate::client::net::{EntityKind, EventStart, MotionState, NetCommand, NetEvent, NetHandle, ZoneText};
+use crate::dat::battle::{self, BattleText, Ctx, Relation, Who};
+use crate::dat::character::{Animation, Character, Look};
+use crate::dat::collision::Collision;
+use crate::dat::npc::NpcLook;
+use crate::dat::zone::{Keys, Region};
+use crate::dat::{self, DatIndex};
+use crate::render::actor::{ActorGpu, Program as CharProgram};
+use crate::render::hud::Hud;
+use crate::render::zone::{Atmos, PointLight, Programs, ZoneGpu};
+use crate::render::{self, SkinMesh};
+use anyhow::{Context, Result, bail};
+use glam::{Mat4, Vec3};
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::time::{Duration, Instant};
+
+/// D3DRS_AMBIENT from an env's ambient colour (render/zone.wgsl ambient_rs): bytes floor(min(a, 1) x 128), / 255.
+fn ambient_rs(a: Vec3) -> [f32; 3] {
+    ((a.min(Vec3::ONE) * 128.0).floor() / 255.0).to_array()
+}
+
+const LOADING: [f32; 3] = [0.08, 0.08, 0.12];
+/// Characters further than this are not posed or drawn.
+const CHAR_FAR: f32 = 80.0;
+
+/// How often a character drawn at distance `d` is posed again (frames): every frame near, every 2nd beyond
+/// POSE_MID, every 3rd beyond POSE_FAR (anyone engaged and our targets: every frame, draw_actors). The budget
+/// pass: posing was the biggest part of the characters' cost in crowds (console runs 035-041: up to 3.2 ms of ~6;
+/// run 045 with 073's 12 / 25: 1.6). The motion still advances every frame and the body still moves and turns
+/// every frame; only the limbs update less often. User, run 046 (073): a Damselfly's wings beat near the frame
+/// rate, so posing every 2nd / 3rd frame slowed the flutter (aliasing: expected, an observation); 12 yalms was too close for players
+/// fighting near us: now 25 / 40.
+fn pose_every(d: f32) -> u32 {
+    if d < POSE_MID {
+        1
+    } else if d < POSE_FAR {
+        2
+    } else {
+        3
+    }
+}
+const POSE_MID: f32 = 25.0;
+const POSE_FAR: f32 = 40.0;
+/// A remote actor this far from where it is drawn jumps there.
+const SNAP: f32 = 20.0;
+const WHITE: [u8; 4] = [255, 255, 255, 255];
+/// Name plates show this close.
+const PLATE_FAR: f32 = 25.0;
+/// A name plate's line of sight is cast again every this many frames (draw_hud).
+const PLATE_RECHECK: u32 = 4;
+/// The zone's name in large letters for this long after a zone-in.
+const BANNER: Duration = Duration::from_secs(5);
+/// No zone-in this long after logging in or zoning: give up.
+const ZONE_IN_WAIT: Duration = Duration::from_secs(90);
+/// Targets are picked this close to us, and dropped past the second distance.
+const TARGET_FAR: f32 = 30.0;
+const TARGET_DROP: f32 = 50.0;
+const NPC_GREEN: [u8; 4] = [150, 240, 150, 255];
+
+/// Job abbreviations by job id (the 0x061 main / sub job).
+const JOBS: [&str; 23] = [
+    "", "WAR", "MNK", "WHM", "BLM", "RDM", "THF", "PLD", "DRK", "BST", "BRD", "RNG", "SAM", "NIN", "DRG", "SMN", "BLU",
+    "COR", "PUP", "DNC", "SCH", "GEO", "RUN",
+];
+
+/// A look, loaded: what posing needs, its GPU side, and its region chunks by motion name.
+struct Model {
+    ch: Character,
+    gpu: ActorGpu,
+    /// Stub models (a few millimetres tall) stay hidden, as the desktop's Actor::shown.
+    shown: bool,
+    /// The idle pose's top (y is down: negative), model units.
+    top: f32,
+    skirtless: bool,
+    chunks: RefCell<HashMap<String, Rc<Vec<usize>>>>,
+}
+
+impl Model {
+    /// FUN_100cb500's region chunks of a motion: the first chunk per region 0..6 named with its 3 letters (the skirt
+    /// region 2 left out of a skirtless look), indices into the animations.
+    fn find(&self, name: &str) -> Vec<usize> {
+        let prefix = name.get(..3).unwrap_or(name).as_bytes();
+        let mut regions = [false; 7];
+        let mut out = Vec::new();
+        for (i, a) in self.ch.animations.iter().enumerate() {
+            let n = a.name.trim_end().as_bytes();
+            if n.len() == 4 && n.starts_with(prefix) && (b'0'..=b'6').contains(&n[3]) {
+                let r = (n[3] - b'0') as usize;
+                if !regions[r] && !(r == 2 && self.skirtless) {
+                    regions[r] = true;
+                    out.push(i);
+                }
+            }
+        }
+        out
+    }
+
+    /// The chunks for a motion, falling back to the stand motion, then `idl`, then `chi` (IDLE_STAND_INS).
+    fn chunks(&self, name: &str) -> Rc<Vec<usize>> {
+        if let Some(v) = self.chunks.borrow().get(name) {
+            return v.clone();
+        }
+        let v = Rc::new(
+            [name, self.ch.motions.idle, "idl", "chi"]
+                .iter()
+                .map(|n| self.find(n))
+                .find(|v| !v.is_empty())
+                .unwrap_or_default(),
+        );
+        self.chunks.borrow_mut().insert(name.to_string(), v.clone());
+        v
+    }
+
+    /// A motion's chunks with a motion set on top (actmotion.rs find: the set first, a region it fills is not taken
+    /// from the model), falling back as `chunks` does.
+    fn chunks_with<'m>(&'m self, set: Option<&'m MotionSet>, name: &str) -> Vec<&'m Animation> {
+        let Some(set) = set else {
+            return self.chunks(name).iter().map(|&i| &self.ch.animations[i]).collect();
+        };
+        for n in [name, self.ch.motions.idle, "idl", "chi"] {
+            let prefix = n.get(..3).unwrap_or(n).as_bytes();
+            let mut regions = [false; 7];
+            let mut out = Vec::new();
+            for anims in [&set.animations, &self.ch.animations] {
+                for a in anims.iter() {
+                    let b = a.name.trim_end().as_bytes();
+                    if b.len() == 4 && b.starts_with(prefix) && (b'0'..=b'6').contains(&b[3]) {
+                        let r = (b[3] - b'0') as usize;
+                        if !regions[r] && !(r == 2 && self.skirtless) {
+                            regions[r] = true;
+                            out.push(a);
+                        }
+                    }
+                }
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+        Vec::new()
+    }
+
+    /// Its type-0x07 schedulers, the set's first (actmotion.rs scheduler_names).
+    fn schedulers<'m>(&'m self, set: Option<&'m MotionSet>) -> impl Iterator<Item = &'m (String, Vec<u8>)> {
+        set.into_iter().flat_map(|s| s.schedulers.iter()).chain(self.ch.schedulers.iter())
+    }
+}
+
+/// Motion files on top of a model (actmotion.rs, the battle kind): a PC's weapon battle set
+/// (dat::motionfile::battle_files), asked for while it is engaged.
+struct MotionSet {
+    animations: Vec<Animation>,
+    schedulers: Vec<(String, Vec<u8>)>,
+}
+
+/// The battle set's files of a PC look (none for a monster or NPC model, which carry their own).
+fn battle_files(m: &Model) -> Vec<u32> {
+    m.ch.pc.as_ref().map(dat::motionfile::battle_files).unwrap_or_default()
+}
+
+enum SetSlot {
+    Loading,
+    Ready(Rc<MotionSet>),
+    Failed,
+}
+
+enum Slot {
+    Loading,
+    Ready(Rc<Model>),
+    Failed,
+}
+
+/// What the loader makes.
+enum Job {
+    Look(NpcLook),
+    /// A rider (status 5): the look with its riding motions (client/ride.rs motion_files, variant 0, or 3 in the
+    /// [S] zones) ahead of its own, and the riding names chi / wlk / run.
+    Ride(NpcLook, u32),
+    /// A self-contained model file: the rental chocobo (39275, 39276 in the [S] zones).
+    File(u32),
+    /// Motion files only (a MotionSet): a PC's battle set.
+    Motions(Vec<u32>),
+}
+
+/// client/ride.rs FILES / SKIRT: the riding motion files by race (+ the variant), and the skirt's.
+const RIDE_FILES: [u32; 9] = [38603, 38603, 38699, 38795, 38891, 38987, 38987, 39083, 39179];
+const RIDE_SKIRT: [u32; 18] = [
+    38635, 38667, 38635, 38667, 38731, 38763, 38827, 38859, 38923, 38955, 39019, 39051, 39019, 39051, 39115, 39147,
+    39211, 39243,
+];
+
+/// The [S] zones (client/ride.rs past).
+fn past(zone: u16) -> bool {
+    matches!(zone, 80..=99 | 136 | 137)
+}
+
+fn load_job(index: &DatIndex, job: &Job) -> Result<Character> {
+    match job {
+        Job::Motions(_) => anyhow::bail!("a motion set is not a character"),
+        Job::Look(look) => dat::npc::load_npc(index, look),
+        Job::File(id) => dat::npc::load_file_model(index, *id),
+        Job::Ride(look, v) => {
+            let mut ch = dat::npc::load_npc(index, look)?;
+            let pc = ch.pc.clone().context("a rider without a PC skeleton")?;
+            let race = (pc.race as usize).min(8);
+            let mut files = vec![RIDE_FILES[race] + v];
+            if pc.skirt > 0 {
+                files.push(RIDE_SKIRT[race * 2 + if pc.skirt == 1 { 0 } else { 1 }] + v);
+            }
+            // Ahead of the look's own: "run" is in both, and the first of a name wins (Model::find).
+            let mut riding = Vec::new();
+            for id in files {
+                let f = index.read(id).with_context(|| format!("riding motions, file {id}"))?;
+                riding.extend(dat::character::load_file(&f)?.animations);
+            }
+            ch.animations.splice(0..0, riding);
+            ch.motions = crate::motion::MotionNames { idle: "chi", battle: "chi", walk: "wlk", run: "run" };
+            Ok(ch)
+        }
+    }
+}
+
+/// The loader thread: looks in, characters (with their skinned vertices built) out.
+struct Loader {
+    tx: Sender<(String, Job)>,
+    rx: Receiver<(String, Result<Character>)>,
+    sets: Receiver<(String, Result<MotionSet>)>,
+}
+
+fn load_set(index: &DatIndex, ids: &[u32]) -> Result<MotionSet> {
+    let mut set = MotionSet { animations: Vec::new(), schedulers: Vec::new() };
+    for &id in ids {
+        let f = dat::motionfile::MotionFile::load(index, id).with_context(|| format!("motion file {id}"))?;
+        set.animations.extend(f.animations);
+        set.schedulers.extend(f.schedulers);
+    }
+    Ok(set)
+}
+
+/// A thread that drops what it is sent (cores 1-2): big frees off the main thread.
+fn spawn_trash() -> Sender<Box<dyn Send>> {
+    let (tx, rx) = channel::<Box<dyn Send>>();
+    let _ = std::thread::Builder::new().name("trash".into()).stack_size(64 << 10).spawn(move || {
+        super::sys::pin("trash", 0b110);
+        for thing in rx {
+            drop(thing);
+        }
+    });
+    tx
+}
+
+fn spawn_loader(index: Arc<DatIndex>) -> Loader {
+    let (tx, jobs) = channel::<(String, Job)>();
+    let (done, rx) = channel();
+    let (sets_done, sets) = channel();
+    std::thread::Builder::new()
+        .name("loader".into())
+        .stack_size(1 << 20)
+        .spawn(move || {
+            // Off the main thread's core (core 0): sys::pin.
+            super::sys::pin("loader", 0b110);
+            for (key, look) in jobs {
+                let t = Instant::now();
+                if let Job::Motions(ids) = &look {
+                    let r = load_set(&index, ids);
+                    if let Err(e) = &r {
+                        log::warn!("motions {key}: {e:#}");
+                    }
+                    if sets_done.send((key, r)).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                let r = load_job(&index, &look).map(|mut ch| {
+                    // A part file that failed is only noted in the character's log ("{part} {id}: {error}"), and the
+                    // look loads without it: a missing DAT drew a character as its wand alone (runs 001-004).
+                    let fine = |l: &str| {
+                        l.contains(" mesh copies, ")
+                            || l.ends_with(" animations")
+                            || l.starts_with("skeleton ")
+                            || l.starts_with("attach points")
+                    };
+                    for line in ch.log.iter().filter(|l| !fine(l)) {
+                        log::warn!("look {key}: {line}");
+                    }
+                    ch.skin = Some(Arc::new(SkinMesh::build(&ch)));
+                    ch
+                });
+                if let Err(e) = &r {
+                    log::warn!("look {key}: {e:#}");
+                } else if t.elapsed() > Duration::from_millis(500) {
+                    log::info!("look {key}: loaded in {:.2?}", t.elapsed());
+                }
+                if done.send((key, r)).is_err() {
+                    break;
+                }
+            }
+        })
+        .expect("spawning the loader thread");
+    Loader { tx, rx, sets }
+}
+
+/// The motion an actor plays: its movement ratio, the motion and how far into it.
+#[derive(Default)]
+struct Anim {
+    ratio: f32,
+    name: &'static str,
+    /// Frames played at speed 1 since the motion started.
+    phase: f32,
+    /// A motion played once over the status motion: a swing (combat.rs start_attack) or the fall (die).
+    once: Option<Once>,
+    /// The status last seen: a fall to 2 / 3 plays `ded` before the corpse loop.
+    status: Option<u8>,
+    /// The swing scheduler played last (combat.rs: not twice running when there is another).
+    last_swing: String,
+    /// One-shots waiting their turn after `once`: a dual wield draw / sheathe's second hand ("in 0" op 0x84).
+    queue: VecDeque<Once>,
+    /// The weapon is drawn (actmotion.rs `drawn`, from the draw's start to the sheathe's): a carry bone rides its
+    /// grip once no draw motion still carries it (actmotion::draw_pins).
+    drawn: bool,
+    /// Engaged, the draw waiting for the battle set to load.
+    draw_wait: bool,
+    /// A hit reaction (combat.rs react_op / guard_op: `dfi?` / `dbi?`, `gdi?`, `pyi?`, moving `?m`), over the rest.
+    react: Option<React>,
+    /// The motion shown last frame (name, phase, looping, the ticks its end blends out over).
+    shown: Option<(String, f32, bool, f32)>,
+    /// The motion being blended away from, held where it was (FUN_100c6380's switch): (name, phase, looping, ticks
+    /// left, ticks in all).
+    from: Option<(String, f32, bool, f32, f32)>,
+    /// The last pose computed and the model it was for (address): a far character reuses it between re-poses
+    /// (draw_actors, pose_every).
+    posed: Vec<crate::dat::character::BoneXf>,
+    posed_for: usize,
+}
+
+/// One hit of a melee round: its record's (kind, animation) for the hand, its battle lines, and its target with the
+/// record's outcome (0 hit, 1 miss, 2 guard, 3 parry, 4 block) for the target's reaction.
+struct Hit {
+    record: (u8, u16),
+    lines: Vec<(u16, u32, u32, [i32; 5])>,
+    target: u32,
+    miss: u8,
+    /// The record's scale: hit distortion (bits 0..1, the reaction's strength) and knockback level (bits 2..4).
+    scale: u8,
+}
+
+struct Once {
+    name: String,
+    phase: f32,
+    /// Frames a tick of 30 (op_rate: the motion stretched over its op's length).
+    rate: f32,
+    kind: OnceKind,
+    /// Ticks it blends in over and back out to what follows (op 0x05 u16 @0x18 / @0x1c; 0 = at once).
+    blend: f32,
+    out: f32,
+    /// Held until this many ticks have passed, looping (a knockback's single-frame `bf0?` for its constant phase; a
+    /// cast's pose until end_cast).
+    hold: Option<f32>,
+    ticks: f32,
+    /// An effect file's own motion chunks, looked in before the model's (a TP move's motions: World::fx_motions).
+    fx: Option<&'static [Animation]>,
+}
+
+impl Once {
+    fn new(name: &str, rate: f32, kind: OnceKind) -> Self {
+        let b = crate::motion::BLEND_TICKS;
+        Once { name: name.into(), phase: 0.0, rate, kind, blend: b, out: b, hold: None, ticks: 0.0, fx: None }
+    }
+
+    /// One of a scheduler's motions, with its op's rate and blends.
+    fn op(m: &Model, set: Option<&MotionSet>, x: &dat::sched::Motion, kind: OnceKind) -> Self {
+        Once { blend: x.blend as f32, out: x.out as f32, ..Once::new(&x.name, op_rate(m, set, x), kind) }
+    }
+}
+
+/// A reaction overlay (motionq's counted overlay as combat.rs react_op queues it): its pose blends in over
+/// REACT_IN ticks to `peak`, plays REACT_COUNT times, then fades over REACT_FADE. The values are op 0x21's in every
+/// `damg` scheduler checked (models 0x00c, 0x154, 0x1c0, 0x1e5, 0x1ee): amount 1, rate 1, count 2, blend-in 1, fade
+/// 24. The reaction motions are single-frame poses.
+struct React {
+    name: String,
+    peak: f32,
+    ticks: f32,
+}
+
+const REACT_IN: f32 = 1.0;
+const REACT_COUNT: f32 = 2.0;
+const REACT_FADE: f32 = 24.0;
+
+#[derive(Clone, Copy, PartialEq)]
+enum OnceKind {
+    Other,
+    Draw,
+    Sheathe,
+    /// A cast's pose (`ma0`...): looped and held until the cast finishes or is interrupted (Anim::end_cast).
+    Cast,
+}
+
+/// A cast pose's longest hold, when no finish comes (combat.rs's 1800-tick action safety).
+const CAST_SAFETY: f32 = 1800.0;
+
+/// motionq::Queues::layers' order for the poser: a chunk's region is its name's last digit; regions 4 down to 0 each
+/// open a group (a bone a higher region wrote is taken: a Damselfly's `idl1` keeps its wings from `idl0`), within one
+/// the first chunk sets a bone and the later ones blend over by their weights; then the overlay regions 5 and 6, their
+/// first chunk at full weight and the region blended over the body by its strongest weight (the `over` returned).
+fn region_layers<'m>(anims: &[(&'m Animation, f32, f32)]) -> (Vec<crate::dat::character::PoseLayer<'m>>, [f32; 2]) {
+    let region = |a: &Animation| {
+        a.name.trim_end().as_bytes().get(3).filter(|b| b.is_ascii_digit()).map_or(0, |b| (b - b'0').min(6) as usize)
+    };
+    let mut layers = Vec::new();
+    let mut over = [0.0f32; 2];
+    for r in [4, 3, 2, 1, 0, 5, 6] {
+        let group: Vec<_> = anims.iter().filter(|x| region(x.0) == r).collect();
+        let top = group.iter().map(|x| x.2).fold(0.0f32, f32::max);
+        if r > 4 {
+            over[r - 5] = top;
+        }
+        let mut start = true;
+        for (i, &&(anim, frame, weight)) in group.iter().enumerate() {
+            let weight = if r > 4 { if i == 0 { 1.0 } else { weight / top.max(1e-4) } } else { weight };
+            if weight < 1e-4 {
+                continue;
+            }
+            layers.push(crate::dat::character::PoseLayer {
+                anim,
+                frame,
+                weight,
+                start,
+                over: r.saturating_sub(4) as u8,
+            });
+            start = false;
+        }
+    }
+    (layers, over)
+}
+
+/// A one-shot's own chunks: its motion's (no fallback to the stand pose).
+fn own_chunks<'m>(m: &'m Model, set: Option<&'m MotionSet>, name: &str) -> Vec<&'m Animation> {
+    let p = &name[..name.len().min(3)];
+    m.chunks_with(set, name).into_iter().filter(|a| a.name.trim_end().starts_with(p)).collect()
+}
+
+/// An effect file's chunks for a motion name: the 3-character prefix and a region digit (as Model::chunks_with).
+fn fx_chunks(fx: &'static [Animation], name: &str) -> Vec<&'static Animation> {
+    let p = name.as_bytes().get(..3).unwrap_or(name.as_bytes());
+    fx.iter()
+        .filter(|a| {
+            let b = a.name.trim_end().as_bytes();
+            b.len() == 4 && b.starts_with(p) && (b'0'..=b'6').contains(&b[3])
+        })
+        .collect()
+}
+
+/// An effect file's part on the caster (World::fx_motions).
+struct FxPlan {
+    fx: &'static [Animation],
+    motions: Vec<dat::sched::Motion>,
+    /// Op 0x3c: the caster's own schedulers, at their ticks.
+    calls: Vec<(String, u32)>,
+}
+
+/// FUN_100a7380 (fx/tasks.rs effect_base, not built here): a finish's effect file by its category and animation.
+/// Weapon skills (3, 0xe, 0xf) get the generic file; retail swaps in per-race files for PCs (not done).
+fn effect_file(category: u8, anim: u32) -> Option<u32> {
+    let base = match category {
+        3 | 0xe | 0xf => 0xd48,
+        4 | 8 => 0xaf0,
+        5 | 9 if anim > 99 => 0xdca5,
+        5 | 9 => 0x1330,
+        6 | 10 => 0x113c,
+        7 | 11 => match anim {
+            0x800.. => 0x14b07,
+            0x600.. => 0xe739,
+            0x200.. => 0xc1ef,
+            _ => 0xf3c,
+        },
+        0xd => 0xc0ef,
+        _ => return None,
+    };
+    Some(base + anim)
+}
+
+/// A model's scheduler `name` as motions, following op 0x03 calls into its own schedulers (three deep), each motion
+/// at its tick from the start.
+fn sched_motions(m: &Model, set: Option<&MotionSet>, name: &str) -> Vec<dat::sched::Motion> {
+    let find = |n: &str| m.schedulers(set).find(|(s, _)| s == n).map(|(_, d)| d.clone());
+    let mut motions: Vec<dat::sched::Motion> = Vec::new();
+    let mut todo = vec![(name.to_string(), 0u32, 0)];
+    while let Some((n, at, depth)) = todo.pop() {
+        let Some(data) = find(&n) else { continue };
+        motions.extend(
+            dat::sched::plan(&data, &[]).motions.into_iter().map(|x| dat::sched::Motion { at: x.at + at, ..x }),
+        );
+        if depth < 3 {
+            let mut t = 0u32;
+            for op in dat::sched::ops(&data) {
+                if let (0x03, Some(call)) = (op.code, op.name()) {
+                    todo.push((call.to_string(), at + t, depth + 1));
+                }
+                t += op.wait as u32;
+            }
+        }
+    }
+    motions.sort_by_key(|x| x.at);
+    motions
+}
+
+/// The chunks of a one-shot at its phase, None once past their last frame.
+fn once_frames<'m>(m: &'m Model, set: Option<&'m MotionSet>, o: &Once) -> Option<Vec<(&'m Animation, f32)>> {
+    let own = match o.fx.map(|fx| fx_chunks(fx, &o.name)) {
+        Some(v) if !v.is_empty() => v,
+        _ => own_chunks(m, set, &o.name),
+    };
+    let left = match o.hold {
+        Some(h) => o.ticks < h && !own.is_empty(),
+        None => own.iter().any(|a| o.phase * a.speed.max(0.01) < a.frames.saturating_sub(1) as f32),
+    };
+    // A held motion loops (a cast's pose; a knockback's single frame stays put), else it stops on its last frame.
+    left.then(|| {
+        own.into_iter()
+            .map(|a| {
+                let f = o.phase * a.speed.max(0.01);
+                let last = a.frames.saturating_sub(1);
+                (a, if o.hold.is_some() { crate::motion::loop_frame(f, last) } else { f.min(last as f32) })
+            })
+            .collect()
+    })
+}
+
+/// Op 0x05's rate: the motion's frames stretched over its op's ticks.
+fn op_rate(m: &Model, set: Option<&MotionSet>, motion: &dat::sched::Motion) -> f32 {
+    match m.chunks_with(set, &motion.name).into_iter().next() {
+        Some(a) if motion.ticks > 0 && a.speed > 0.0 => 2.0 * a.frames as f32 / (a.speed * motion.ticks as f32),
+        _ => 1.0,
+    }
+}
+
+impl Anim {
+    /// This frame's chunks and frames (FUN_100c68f0 ratio, FUN_100c6b70 motion; frame += ticks x speed x 0.5 x rate).
+    /// `set`: motion files over the model's own (a PC's battle set while engaged).
+    fn step<'m>(
+        &mut self,
+        m: &'m Model,
+        set: Option<&'m MotionSet>,
+        motion: &MotionState,
+        moved: f32,
+        dt: f32,
+    ) -> Vec<(&'m Animation, f32, f32)> {
+        // combat.rs die: falling dead plays `ded` once, then the corpse loop (`cor`, motion::choose).
+        let dead = matches!(motion.status, 2 | 3);
+        if dead && self.status.is_some_and(|s| !matches!(s, 2 | 3)) {
+            self.once = Some(Once::new("ded", 1.0, OnceKind::Other));
+            self.queue.clear();
+            self.react = None;
+            self.drawn = false;
+            self.draw_wait = false;
+        } else if !dead && self.once.as_ref().is_some_and(|o| o.name == "ded") {
+            self.once = None;
+        }
+        self.weapon(m, set, motion.status);
+        self.status = Some(motion.status);
+        self.ratio = crate::motion::move_ratio(self.ratio, moved, dt, motion.speed, motion.speed_base, motion.status);
+        let mut cur = Vec::new();
+        // What shows now: (name, phase, looping, its blend in, its blend out).
+        let mut src = None;
+        while let Some(o) = &mut self.once {
+            o.phase += dt * 30.0 * o.rate;
+            o.ticks += dt * 60.0;
+            if let Some(f) = once_frames(m, set, o) {
+                cur = f;
+                src = Some((o.name.clone(), o.phase, false, o.blend, o.out));
+                break;
+            }
+            self.once = self.queue.pop_front();
+            self.name = "";
+        }
+        if src.is_none() {
+            let (name, rate) = crate::motion::choose(&m.ch.motions, motion.status, self.ratio);
+            if name != self.name {
+                self.name = name;
+                self.phase = 0.0;
+            }
+            self.phase += dt * 30.0 * rate;
+            cur = m
+                .chunks_with(set, name)
+                .into_iter()
+                .map(|a| (a, crate::motion::loop_frame(self.phase * a.speed.max(0.01), a.frames)))
+                .collect();
+            let b = crate::motion::BLEND_TICKS;
+            src = Some((name.to_string(), self.phase, true, b, b));
+        }
+        let (name, phase, looping, blend_in, blend_out) = src.unwrap();
+        // FUN_100c6380: a new motion (or the same one started over) blends in from where the last one was: a
+        // one-shot over its op's blend-in, back from one over its blend-out, else 16 ticks.
+        let tick = dt * 60.0;
+        if let Some((n, p, l, out)) = self.shown.take() {
+            if n != name || phase + 0.01 < p {
+                let len = if looping { out } else { blend_in };
+                self.from = (len >= 1.0).then_some((n, p, l, len, len));
+            }
+        }
+        self.shown = Some((name, phase, looping, blend_out));
+        let mut layers = Vec::new();
+        let mut w = 1.0;
+        if let Some((n, p, l, left, len)) = &mut self.from {
+            *left -= tick;
+            if *left <= 0.0 {
+                self.from = None;
+            } else {
+                w = 1.0 - *left / *len;
+                let chunks = if *l { m.chunks_with(set, n) } else { own_chunks(m, set, n) };
+                for a in chunks {
+                    let f = if *l {
+                        crate::motion::loop_frame(*p * a.speed.max(0.01), a.frames)
+                    } else {
+                        (*p * a.speed.max(0.01)).min(a.frames.saturating_sub(1) as f32)
+                    };
+                    layers.push((a, f, 1.0));
+                }
+            }
+        }
+        layers.extend(cur.into_iter().map(|(a, f)| (a, f, w)));
+        // The reaction last, blended over the rest by its weight.
+        if let Some(r) = &mut self.react {
+            r.ticks += tick;
+            let chunks = own_chunks(m, set, &r.name);
+            // A play of the motion in ticks (frames / (speed x 0.5)).
+            let len = chunks.iter().map(|a| a.frames.max(1) as f32 / (a.speed.max(0.01) * 0.5)).fold(1.0, f32::max);
+            let hold = REACT_COUNT * len;
+            let t = r.ticks;
+            let w = if t < REACT_IN {
+                t / REACT_IN
+            } else if t < REACT_IN + hold {
+                1.0
+            } else {
+                1.0 - (t - REACT_IN - hold) / REACT_FADE
+            };
+            if w <= 0.0 || chunks.is_empty() {
+                self.react = None;
+            } else {
+                let into = (t - REACT_IN).max(0.0);
+                for a in chunks {
+                    let f = (into * a.speed.max(0.01) * 0.5)
+                        .rem_euclid(a.frames.max(1) as f32)
+                        .min(a.frames.saturating_sub(1) as f32);
+                    layers.push((a, f, w * r.peak));
+                }
+            }
+        }
+        layers
+    }
+
+    /// actmotion.rs's battle machine for a PC look: becoming engaged plays the draw ("in N", a dual wield's hands one
+    /// after the other) once the battle set is in; leaving it (not for death) plays the sheathe ("out N"), the battle
+    /// set kept for it (`wants_set`). An actor first seen engaged is drawn already.
+    fn weapon(&mut self, m: &Model, set: Option<&MotionSet>, status: u8) {
+        let Some(pc) = &m.ch.pc else { return };
+        let was = self.status;
+        if status == 1 && was != Some(1) {
+            if was.is_none() {
+                self.drawn = true;
+            } else if !self.drawn {
+                self.draw_wait = true;
+            }
+        }
+        if self.draw_wait
+            && status == 1
+            && let Some(set) = set
+        {
+            self.draw_wait = false;
+            self.drawn = true;
+            let name = dat::motionfile::draw_scheduler(pc, false);
+            let n = self.play_scheduler(m, set, pc, &name, OnceKind::Draw);
+            log::info!("draw {name:?}: {n} motion(s)");
+        } else if status != 1 {
+            self.draw_wait = false;
+        }
+        if was == Some(1) && status != 1 && !matches!(status, 2 | 3) && self.drawn {
+            self.drawn = false;
+            if let Some(set) = set {
+                let name = dat::motionfile::draw_scheduler(pc, true);
+                let n = self.play_scheduler(m, set, pc, &name, OnceKind::Sheathe);
+                log::info!("sheathe {name:?}: {n} motion(s)");
+            }
+        }
+    }
+
+    /// A draw or sheathe scheduler's motions as one-shots in turn (its own, then op 0x84's hand schedulers').
+    fn play_scheduler(
+        &mut self,
+        m: &Model,
+        set: &MotionSet,
+        pc: &dat::motionfile::PcMotion,
+        name: &str,
+        kind: OnceKind,
+    ) -> usize {
+        let find = |n: &str| m.schedulers(Some(set)).find(|(s, _)| s == n).map(|(_, d)| d.clone());
+        let Some(data) = find(name) else { return 0 };
+        let mut motions: Vec<dat::sched::Motion> = dat::sched::plan(&data, &[]).motions;
+        for (t, out, sub) in dat::sched::hand_calls(&data) {
+            if let Some(hd) = find(&dat::motionfile::hand_scheduler(pc, out, sub)) {
+                motions.extend(
+                    dat::sched::plan(&hd, &[]).motions.into_iter().map(|x| dat::sched::Motion { at: x.at + t, ..x }),
+                );
+            }
+        }
+        motions.sort_by_key(|x| x.at);
+        self.queue.clear();
+        let mut steps = motions.iter().map(|x| Once::op(m, Some(set), x, kind)).collect::<VecDeque<_>>();
+        let n = steps.len();
+        self.once = steps.pop_front();
+        self.queue = steps;
+        self.name = "";
+        n
+    }
+
+    /// An action start's scheduler on the actor (fx on_action, categories 7..0xa / 0xc: the cmd_arg scheduler on the
+    /// caster itself), its op 0x03 calls into the actor's own schedulers followed (a monster's `cabk` calls `ner1`, a
+    /// particle effect we don't have, and `cast`, which loops `ma0`). A cast (`ca??`) holds its last motion, looped,
+    /// until end_cast; anything else plays its motions once each. Returns the motions found.
+    fn start_action(&mut self, m: &Model, set: Option<&MotionSet>, name: &str) -> usize {
+        let motions = sched_motions(m, set, name);
+        if motions.is_empty() {
+            return 0;
+        }
+        let cast = name.starts_with("ca");
+        let n = motions.len();
+        let mut steps: VecDeque<Once> = motions
+            .iter()
+            .map(|x| {
+                if cast {
+                    // The pose at its own rate (the op's count of plays runs on while the cast lasts).
+                    Once {
+                        blend: x.blend as f32,
+                        out: x.out as f32,
+                        hold: Some(CAST_SAFETY),
+                        ..Once::new(&x.name, 1.0, OnceKind::Cast)
+                    }
+                } else {
+                    Once::op(m, set, x, OnceKind::Other)
+                }
+            })
+            .collect();
+        if cast {
+            // Only the last pose is held (the others would wait behind it).
+            steps = steps.split_off(steps.len() - 1);
+        }
+        self.queue.clear();
+        self.once = steps.pop_front();
+        self.queue = steps;
+        self.name = "";
+        n
+    }
+
+    /// An effect file's motions on this actor, one after another (World::fx_motions): each stretched over its op's
+    /// ticks, from the file's own chunks when it has them, else the model's.
+    fn play_fx(
+        &mut self,
+        m: &Model,
+        set: Option<&MotionSet>,
+        fx: &'static [Animation],
+        motions: &[dat::sched::Motion],
+    ) {
+        let mut steps: VecDeque<Once> = motions
+            .iter()
+            .map(|x| {
+                let own = fx_chunks(fx, &x.name);
+                let rate = match own.first() {
+                    Some(a) if x.ticks > 0 && a.speed > 0.0 => 2.0 * a.frames as f32 / (a.speed * x.ticks as f32),
+                    Some(_) => 1.0,
+                    None => op_rate(m, set, x),
+                };
+                Once {
+                    blend: x.blend as f32,
+                    out: x.out as f32,
+                    fx: Some(fx),
+                    ..Once::new(&x.name, rate, OnceKind::Other)
+                }
+            })
+            .collect();
+        self.queue.clear();
+        self.once = steps.pop_front();
+        self.queue = steps;
+        self.name = "";
+    }
+
+    /// A cast ends (its finish, an interrupt, a new action): a held cast pose fades out over its op's out.
+    fn end_cast(&mut self) -> bool {
+        match self.once.as_mut() {
+            Some(o) if o.kind == OnceKind::Cast => {
+                o.hold = Some(o.ticks);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The battle set is still wanted: drawn, waiting to draw, or sheathing.
+    fn wants_set(&self) -> bool {
+        self.drawn || self.draw_wait || self.once.iter().chain(self.queue.iter()).any(|o| o.kind == OnceKind::Sheathe)
+    }
+
+    /// The drawn weapons' (carry, grip) bones this frame (actmotion::draw_pins, FUN_10029320): a carry the playing
+    /// draw / sheathe motion keys follows it; one a later step keys stays where that step starts it (in the hand
+    /// before a sheathe, at the carry before a draw); else it rides the grip while drawn.
+    fn grips(&self, m: &Model, set: Option<&MotionSet>) -> Vec<(u16, u16)> {
+        let keys = |o: &Once, c: u16| {
+            own_chunks(m, set, &o.name).iter().any(|a| a.tracks.iter().any(|t| t.bone == c as usize))
+        };
+        m.ch.grips
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|&(c, _)| {
+                if let Some(o) = self.once.as_ref().filter(|o| o.kind != OnceKind::Other)
+                    && keys(o, c)
+                {
+                    return false;
+                }
+                if let Some(o) = self.queue.iter().find(|o| keys(o, c)) {
+                    return o.kind == OnceKind::Sheathe;
+                }
+                self.drawn
+            })
+            .collect()
+    }
+
+    /// combat.rs react_op / guard_op: the reaction to a hit's outcome, `moving` or standing; none for a miss, while
+    /// dead or riding, or without the motion.
+    fn react(
+        &mut self,
+        m: &Model,
+        set: Option<&MotionSet>,
+        status: u8,
+        miss: u8,
+        front: bool,
+        moving: bool,
+        scale: u8,
+    ) {
+        if matches!(status, 2 | 3 | 5 | 0x55) {
+            return;
+        }
+        // combat.rs react_op: a hit's weight is its distortion's (scale & 3: none, light, medium, heavy); guard and
+        // parry (op 0x5a) play at full weight.
+        let peak = if miss == 0 { [0.0, 0.25, 0.5, 1.0][(scale & 3) as usize] } else { 1.0 };
+        if peak == 0.0 {
+            return;
+        }
+        let name = match (miss, moving, front) {
+            (0, true, true) => "dfm",
+            (0, true, false) => "dbm",
+            (0, false, true) => "dfi",
+            (0, false, false) => "dbi",
+            (2 | 4, false, _) => "gdi",
+            (2 | 4, true, _) => "gdm",
+            (3, false, _) => "pyi",
+            (3, true, _) => "pym",
+            _ => return,
+        };
+        if own_chunks(m, set, name).is_empty() {
+            return;
+        }
+        self.react = Some(React { name: name.into(), peak, ticks: 0.0 });
+    }
+
+    /// combat.rs start_attack: a swing scheduler from the patterns (FUN_100d46f0: the record's hand first; standing
+    /// `a?i?` before `a?f?`, moving the other way round), not the last one when there is another; its first motion
+    /// plays once, stretched over its op length. The ticks to its hit (op 0x03 `dada` / `dcnt`) and to its end come
+    /// back.
+    fn swing(
+        &mut self,
+        m: &Model,
+        set: Option<&MotionSet>,
+        moving: bool,
+        record: Option<(u8, u16)>,
+        seed: usize,
+    ) -> Option<(u32, u32)> {
+        let (first, other) = if moving { ("atf?", "ati?") } else { ("ati?", "atf?") };
+        let hand = match record {
+            Some((1, 1)) => Some('b'),
+            Some((1, 2)) => Some('c'),
+            Some((1, 3)) => Some('d'),
+            _ => None,
+        };
+        let with = |p: &str| hand.map(|h| format!("{h}{}", &p[1..]));
+        let names: Vec<&str> = m.schedulers(set).map(|(n, _)| n.as_str()).collect();
+        let mut pool = Vec::new();
+        for p in [with(first), Some(first.to_string()), with(other), Some(other.to_string())].into_iter().flatten() {
+            pool = dat::sched::matching(names.iter().copied(), &p);
+            if !pool.is_empty() {
+                break;
+            }
+        }
+        if pool.len() > 1 && !moving {
+            pool.retain(|n| *n != self.last_swing);
+        }
+        let name = if moving { *pool.first()? } else { *pool.get(seed % pool.len().max(1))? };
+        let data = m.schedulers(set).find(|(n, _)| n == name).map(|(_, d)| d.as_slice())?;
+        let plan = dat::sched::plan(data, &["dada", "dcnt"]);
+        let motion = plan.motions.first()?;
+        self.last_swing = name.to_string();
+        // A swing cuts a draw short: the weapon is in hand from here (drawn was set at the draw's start).
+        self.queue.clear();
+        self.once = Some(Once::op(m, set, motion, OnceKind::Other));
+        let len = if plan.length > 0 { plan.length } else { motion.ticks as u32 };
+        Some((plan.hit_at.unwrap_or(0), len))
+    }
+}
+
+struct Actor {
+    kind: EntityKind,
+    name: String,
+    /// Where the server says it is, and where it is drawn (slid toward it linearly: move_others).
+    target: Vec3,
+    drawn: Vec3,
+    placed: bool,
+    dir: u8,
+    /// Drawn facing, radians (forward = (cos, 0, -sin)).
+    face: f32,
+    motion: MotionState,
+    look: Option<String>,
+    anim: Anim,
+    /// No name plate: the server's hide bit (0x00E mask 4, @0x2B bit 0x20), an untargetable NPC, or an object (a
+    /// door, lift, ship or fixed model id: the 0x00E look handler's +0x128 bit 3). client/mod.rs's plate filter.
+    no_plate: bool,
+    untargetable: bool,
+    object: bool,
+    /// The ActIndex (the target the server is told of).
+    index: u16,
+    hpp: u8,
+    /// A monster, and who claimed it (0 nobody).
+    mob: bool,
+    claim: u32,
+    /// Never a target (TargetOffFlag).
+    target_off: bool,
+    /// For the message text: no article, plural verbs, her.
+    named: bool,
+    plural: bool,
+    female: bool,
+    /// The chocobo it rides (status 5).
+    ride_anim: Anim,
+    /// A door (0x00E SubKind 2): its id in the zone's collision boxes, 0 for anything else.
+    door: u32,
+    /// The door state last applied to the collision.
+    door_state: Option<u8>,
+    /// FUN_1008b680's slide: ticks left to reach `target` (the 0x00E counter's delta + 8), the last counter, and how
+    /// far it was drawn this frame (the movement ratio's input).
+    remain: f32,
+    counter: u16,
+    moved: f32,
+}
+
+/// Our own character: the physics position (30 Hz steps), the one before, the time into the next step.
+struct Me {
+    id: u32,
+    pos: Vec3,
+    prev: Vec3,
+    acc: f32,
+    drawn: Vec3,
+    dir: u8,
+    face: f32,
+    motion: MotionState,
+    look: Option<String>,
+    anim: Anim,
+    /// The chocobo we ride (status 5).
+    ride_anim: Anim,
+    index: u16,
+    moving: bool,
+    /// FUN_10096c00's tick count while moving (SelfState.move_time).
+    move_acc: f32,
+    /// A knockback pushing us (World::knock); others are pushed by the server's positions.
+    push: Option<Push>,
+}
+
+/// combat.rs KnockState for ourselves: velocity a tick, decay, constant-phase ticks left, part tick carried.
+struct Push {
+    vel: Vec3,
+    decay: f32,
+    left: f32,
+    carry: f32,
+}
+
+impl Push {
+    /// combat.rs knock_step: whole ticks move by the velocity, which decays each tick once the constant phase is
+    /// over. The pushed-to point, and whether the push is over (|v|^2 < 9e-6).
+    fn step(&mut self, pos: Vec3, ticks: f32) -> (Vec3, bool) {
+        self.left -= ticks;
+        self.carry += ticks;
+        let mut p = pos;
+        while self.carry >= 1.0 {
+            self.carry -= 1.0;
+            p += self.vel;
+            if self.left <= 1e-3 {
+                self.vel -= self.vel * self.decay;
+            }
+        }
+        (p, self.vel.length_squared() < 9e-6)
+    }
+}
+
+/// The lines sent before, newest first.
+fn history_path() -> std::path::PathBuf {
+    Path::new(super::ROOT).join("history.txt")
+}
+
+fn load_history() -> Vec<String> {
+    std::fs::read_to_string(history_path())
+        .map(|s| s.lines().filter(|l| !l.trim().is_empty()).take(menu::HISTORY).map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+fn save_history(h: &[String]) {
+    if let Err(e) = std::fs::write(history_path(), h.join("\n") + "\n") {
+        log::warn!("history.txt: {e}");
+    }
+}
+
+/// A list box on the left: its title and rows (each in its colour), the cursor's row lit; past 20 rows it scrolls.
+fn draw_list(hud: &mut Hud, title: &str, rows: &[(String, [u8; 4])], cursor: usize) {
+    let line_h = 18.0;
+    let shown = 20usize;
+    let first = cursor.saturating_sub(shown - 1);
+    let visible = &rows[first..rows.len().min(first + shown)];
+    let w = 340.0;
+    let h = (visible.len() + 1) as f32 * line_h + 20.0;
+    let (x, y0) = (24.0, 40.0);
+    hud.rect(x, y0, w, h, [10, 10, 30, 225]);
+    hud.rect(x, y0, w, 1.0, [200, 200, 220, 160]);
+    hud.text(&dat::font::encode_sjis(title), x + 12.0, y0 + 8.0, [200, 200, 255, 255]);
+    let mut y = y0 + 8.0 + line_h + 4.0;
+    for (i, (label, colour)) in visible.iter().enumerate() {
+        let sel = first + i == cursor;
+        if sel {
+            hud.rect(x + 6.0, y - 1.0, w - 12.0, line_h, [80, 90, 160, 160]);
+            hud.say(">", x + 12.0, y, [255, 240, 160, 255]);
+        }
+        hud.text(&dat::font::encode_sjis(label), x + 28.0, y, if sel { [255, 240, 160, 255] } else { *colour });
+        y += line_h;
+    }
+    if rows.len() > shown {
+        hud.say(&format!("{}/{}", cursor + 1, rows.len()), x + w - 60.0, y0 + 8.0, [160, 160, 200, 255]);
+    }
+}
+
+/// SendResRdy's wait (client/mod.rs res_rdy, FUN_10096640): in the Mog House 20 ticks (the server then sends the
+/// moogle); elsewhere until the zone-in's SendCount of KingFlag actors came, or 600 ticks.
+#[derive(Default)]
+struct ResRdy {
+    since: Option<Instant>,
+    send_count: u16,
+    kings: std::collections::HashSet<u32>,
+    sent: bool,
+}
+
+/// A door's box for its state: open (false), shut (true), or left as it is. A door first seen in a state not
+/// listed is shut, unless 0x2d.
+fn door_solid(s: u8, first: bool) -> Option<bool> {
+    match s {
+        8 | 0x1a | 0x1d => Some(false),
+        9 | 0x1b | 0x1e | 0x2e => Some(true),
+        _ if first && s != 0x2d => Some(true),
+        _ => None,
+    }
+}
+
+struct Zone {
+    id: u16,
+    /// The map number loaded (0x00A scene_of): the zone's, or in a Mog House the room's (MyroomMapNumber).
+    scene: u16,
+    /// In a Mog House: where its door stands (RID `_720`, client/myroom.rs DOOR_RECT).
+    mog_door: Option<Vec3>,
+    /// Its weather and time-of-day environments (dat/weather.rs), None if it has none (retail's default env).
+    weather: Option<dat::weather::ZoneWeather>,
+    gpu: ZoneGpu,
+    /// In use: the zone's, or with a sub-area in, the two merged.
+    ground: Ground,
+    lines: Vec<Region>,
+    /// The zone's sub-area triggers ('m' / 'M'): building interiors, each its own file (client/subarea.rs).
+    subs: Vec<Region>,
+    /// What a sub-area's collision and lights merge into; kept only when the zone has sub-areas.
+    collision: Option<Arc<Collision>>,
+    light_keys: Vec<u32>,
+    /// The light table keys of the ground in use (its floors' light slots index them): the zone's, or with an
+    /// interior in, the merged list.
+    ground_keys: Vec<u32>,
+    /// Its point lights (vita/lamps.rs).
+    lamps: Vec<Lamp>,
+    sub: Option<Sub>,
+    /// The sub-area loading off the main thread.
+    sub_loading: Option<(u32, Receiver<Result<SubLoaded>>)>,
+    /// The interior last refused for want of heap: not tried again until we step off its trigger.
+    sub_refused: Option<u32>,
+    /// The door groups' swing schedulers (the zone's file, and each interior's as it loads).
+    scripts: super::doors::Scripts,
+}
+
+/// A loaded sub-area: its scene on the GPU, drawn after the zone's, and the zone's own ground meanwhile.
+struct Sub {
+    id: u32,
+    gpu: ZoneGpu,
+    /// The interior's box (ZoneGpu::extent): the eye inside it keeps the zone's last camera list.
+    extent: Option<(Vec3, Vec3)>,
+    lamps: Vec<Lamp>,
+}
+
+/// A sub-area off its thread: the scene for the GPU (meshes and textures) and the merged ground; or, for id 0 (the
+/// interior unloading), the zone's own ground rebuilt from its collision copy. The zone's ground is not kept while
+/// an interior is in: in Western Adoulin it is 24 MiB (run 021 ran out of heap with it kept).
+struct SubLoaded {
+    scene: Option<dat::zone::ZoneScene>,
+    ground: Ground,
+    /// The interior's door groups' swing schedulers.
+    scripts: super::doors::Scripts,
+    /// The interior's point lights, and the light keys the ground's floors index.
+    lamps: Vec<Lamp>,
+    keys: Vec<u32>,
+}
+
+/// Heap a merge with a zone collision of `tris` triangles needs at its peak, MiB: the merged collision (about 46
+/// bytes a triangle since build 058's shared corners; 75 before, Western Adoulin's 243k: 17.3 MiB) and the ground
+/// built over it (up to 27 more: its cell lists).
+fn merge_mib(tris: usize) -> f64 {
+    (tris as f64 + 10_000.0) * 75.0 / 1048576.0
+}
+
+/// There is room in the heap for `need` MiB more, with 8 MiB spare (the arena is also fragmented).
+fn heap_room(need: f64) -> bool {
+    let (used, _) = sys::heap_mib();
+    used + need + 8.0 <= sys::_newlib_heap_size_user as f64 / 1048576.0
+}
+
+/// client/subarea.rs load without the desktop renderer: the file of sub-area `id`, its collision merged into the zone's
+/// (the zone's stand-ins for it dropped), its light keys after the zone's.
+fn load_sub(index: &DatIndex, keys: &Keys, id: u32, zone: &Collision, zone_keys: &[u32]) -> Result<SubLoaded> {
+    let file = index.read(dat::zone::file_id(id))?;
+    let mut scene = dat::zone::load_scene(keys, &file)?;
+    let scripts = super::doors::Scripts::parse(&file);
+    let lamps = lamps::scan(&file, &format!("sub-area {id}"));
+    drop(file);
+    let mut all = zone_keys.to_vec();
+    for &k in &scene.light_keys {
+        if k != 0 && !all.contains(&k) {
+            all.push(k);
+        }
+    }
+    let merged = match scene.collision.take() {
+        Some(c) => zone.merged(&c, id),
+        None => zone.merged(&Collision::empty(zone.grid), id),
+    };
+    let ground = Ground::from_collision_owned(merged, &all);
+    scene.regions = Vec::new();
+    Ok(SubLoaded { scene: Some(scene), ground, scripts, lamps, keys: all })
+}
+
+struct Cam {
+    yaw: f32,
+    pitch: f32,
+    dist: f32,
+}
+
+/// Frame figures, logged every 10 s.
+/// What one frame did before drawing (the budget pass's hitch hunt, console run 037: 88-199 ms frames in West
+/// Adoulin); logged with the frame's split when the frame takes HITCH or more.
+#[derive(Default)]
+struct Hitch {
+    /// The network's news: events and time.
+    net: (u32, Duration),
+    /// take_loaded: its time, motion sets taken in, and the look sent to the GPU (key, upload time, textures,
+    /// their pixels in thousands).
+    loaded: Duration,
+    sets: u32,
+    upload: Option<(String, Duration, usize, u32)>,
+    /// The upload's whole step (GPU upload, handing off the freed data, the model in).
+    upload_rest: Duration,
+    /// The slowest network event: its start (Debug, cut short) and time.
+    slowest: (String, Duration),
+    /// update_sub_area and move_others.
+    sub: Duration,
+    others: Duration,
+    /// Characters drawn this frame for the first time (a look's first pose).
+    first_drawn: u32,
+}
+
+/// `v`'s Debug text, at most `max` bytes: the writer refuses more, so a big value is not formatted whole.
+fn short_debug(v: &impl std::fmt::Debug, max: usize) -> String {
+    struct Cap(String, usize);
+    impl std::fmt::Write for Cap {
+        fn write_str(&mut self, s: &str) -> std::fmt::Result {
+            let room = self.1 - self.0.len();
+            if s.len() > room {
+                let mut end = room;
+                while !s.is_char_boundary(end) {
+                    end -= 1;
+                }
+                self.0.push_str(&s[..end]);
+                return Err(std::fmt::Error);
+            }
+            self.0.push_str(s);
+            Ok(())
+        }
+    }
+    let mut c = Cap(String::new(), max);
+    let _ = std::fmt::write(&mut c, format_args!("{v:?}"));
+    c.0
+}
+
+/// A frame this long or longer is logged as a hitch.
+const HITCH: Duration = Duration::from_millis(50);
+
+#[derive(Default)]
+struct Stats {
+    frames: u32,
+    worst: Duration,
+    cpu: Duration,
+    draws: u64,
+    chars: u64,
+    /// The frame's parts (the budget pass): network news, our and others' movement, the camera (update); typing,
+    /// buttons and the event (input); the zone and interior (zone); characters' motions, posing and drawing (actors);
+    /// the HUD, name plates and text (hud); end_frame, the GPU's finish and the swap (swap).
+    parts: [Duration; 6],
+    /// The zone's placements in the view, those the camera list left out, and the frames with a list in force.
+    placed: u64,
+    unlisted: u64,
+    lowered: u64,
+    beyond: u64,
+    lamplit: u64,
+    listed_frames: u32,
+}
+
+/// Stats::parts' names, in order.
+const PARTS: [&str; 6] = ["update", "input", "zone", "actors", "hud", "swap"];
+
+pub fn run(game: &Path, s: &Settings) -> Result<()> {
+    // The main thread gets core 0 to itself (sys::pin): the loader, sub-area and network threads take 1 and 2.
+    super::sys::pin("main", 0b001);
+    render::clear_frame(LOADING);
+    dat::use_ffxi_dir(game);
+    let index = Arc::new(DatIndex::open(game).with_context(|| format!("the game files at {}", game.display()))?);
+    let ffximain = std::fs::read(dat::ffximain(game))?;
+    let keys = Keys::from_ffximain(&ffximain)?;
+    // The status icons (dat/statusinfo.rs): 640 entries, about 4 MiB, kept for the icons as they are wanted.
+    let status_file = dat::msg::current_slot_file(&ffximain, 1, 0x3a).and_then(|f| index.read(f).ok());
+    if status_file.is_none() {
+        log::warn!("status icon file not found: no status icons");
+    }
+    // FUN_100aa8e0's knockback (speed a tick, decay, constant ticks) by level.
+    let knock_table = dat::tables::knockback(&ffximain).unwrap_or_else(|e| {
+        log::warn!("knockback table: {e:#}");
+        [[0.0; 3]; 8]
+    });
+    // The HUD's font (English); without it the game runs without the HUD.
+    let hud = match dat::font::Font::load(&index, &ffximain, 1, dat::font::Quality::Compressed).and_then(Hud::new) {
+        Ok(h) => Some(h),
+        Err(e) => {
+            log::warn!("no HUD: the font: {e:#}");
+            None
+        }
+    };
+    // The message tables: battle, system and emote lines and the log's colours.
+    let cfg = crate::gamecfg::Values::default();
+    let before = super::heap_line();
+    let t = Instant::now();
+    let battle = BattleText::load(&index, &ffximain).map_err(|e| log::warn!("message tables: {e:#}")).ok();
+    if let Some(bt) = &battle {
+        let (ids, modes) = bt.code_tables(&cfg);
+        dat::font::set_code_tables(ids, modes);
+    }
+    log::info!("message tables loaded in {:.2?}: {before} before, {} after", t.elapsed(), super::heap_line());
+    // The emotes by name ("wave"), from the text command table (client/textcmd.rs's, FUN_10080dc0).
+    let emotes: HashMap<String, u16> = dat::tables::text_commands(&ffximain)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, id, _)| crate::client::wire::is_emote(*id))
+        .map(|(n, id, _)| (n.trim_start_matches('/').to_ascii_lowercase(), id))
+        .collect();
+    log::info!("{} emotes", emotes.len());
+    drop(ffximain);
+    // Zone names: the place names ("La Theine Plateau", dat/names.rs PLACES, English), else the short ones of message
+    // group 4 ("LaTheine", the desktop's info panel).
+    let places = dat::names::DMsg::load(&index, dat::names::PLACES[dat::items::Lang::En as usize])
+        .map_err(|e| log::warn!("place names: {e:#}"))
+        .ok();
+    let areas = dat::msg::Messages::load(&index, 0xd8aa).map_err(|e| log::warn!("zone names: {e:#}")).ok();
+    // Item, key item, spell and other names for event, zone and battle text (items are read from their DATs on demand).
+    let t = Instant::now();
+    let names = dat::names::Names::load(&index, dat::items::Lang::En)
+        .map_err(|e| log::warn!("name tables: {e:#}"))
+        .ok()
+        .map(Arc::new);
+    log::info!("name tables loaded in {:.2?}: {}", t.elapsed(), super::heap_line());
+    // The spell and ability records (the action menu's lists, costs and targets).
+    let t = Instant::now();
+    let acts =
+        dat::actions::Actions::load(&index).map_err(|e| log::warn!("spell / ability tables: {e:#}")).ok().map(Arc::new);
+    log::info!("spell / ability tables loaded in {:.2?}: {}", t.elapsed(), super::heap_line());
+    let progs = Programs::new()?;
+    let chars = CharProgram::new()?;
+    let net = super::session::start(game, s)?;
+    let mut w = World {
+        net,
+        index: index.clone(),
+        keys: Arc::new(keys),
+        zone: None,
+        me: None,
+        actors: HashMap::new(),
+        models: HashMap::new(),
+        looks: HashMap::new(),
+        uploads: VecDeque::new(),
+        loader: spawn_loader(index),
+        trash: spawn_trash(),
+        cam: Cam { yaw: 0.0, pitch: 0.35, dist: 6.0 },
+        invert_y: s.invert_y,
+        zone_line_at: None,
+        emotes,
+        names,
+        res_rdy: ResRdy::default(),
+        myroom: None,
+        leave_at: None,
+        mh: (0, false),
+        sets: HashMap::new(),
+        battle_target: None,
+        held_lines: Vec::new(),
+        reacts: Vec::new(),
+        rounds: HashMap::new(),
+        acts,
+        spells_known: Vec::new(),
+        commands_known: Vec::new(),
+        spell_recast: HashMap::new(),
+        ability_recast: HashMap::new(),
+        recasts_seen: false,
+        cast_bar: None,
+        pet: false,
+        actmenu: None,
+        mogdoor: None,
+        swings: Default::default(),
+        started: Instant::now(),
+        waiting_since: Instant::now(),
+        hud,
+        npc_names: HashMap::new(),
+        trouble: None,
+        cam_list: 0,
+        actor_parts: Default::default(),
+        hitch: Hitch::default(),
+        drawn_looks: Default::default(),
+        pose_frame: 0,
+        pose_skipped: 0,
+        plate_sight: HashMap::new(),
+        plate_frame: 0,
+        places,
+        areas,
+        my_name: String::new(),
+        vitals: None,
+        jobs: None,
+        banner_at: None,
+        logout_at: None,
+        start_held: None,
+        start_used: false,
+        menu: None,
+        ime: None,
+        history: load_history(),
+        home_at: None,
+        me_drawn: 0,
+        battle,
+        knock_table,
+        fps: (0.0, 0, Instant::now()),
+        buffs: [0xffff; 32],
+        buff_timers: None,
+        frozen: false,
+        clock: None,
+        weather: 0,
+        weather_chain: Vec::new(),
+        forced_weather: None,
+        weather_badges: [None; 8],
+        atmos: Atmos::default(),
+        points: HashMap::new(),
+        atmos_bad: false,
+        time_offset: None,
+        light_ease: Default::default(),
+        light_acc: 0.0,
+        light_at: None,
+        status_file,
+        fx_anims: HashMap::new(),
+        cfg,
+        log: Log::default(),
+        target: None,
+        pad_was: 0,
+        my_race: 0,
+        event: None,
+        event_pending: None,
+        event_files: HashMap::new(),
+        event_prefetch: None,
+        event_mem: Default::default(),
+    };
+    let mut sky = crate::render::sky::Sky::new()?;
+    // The far plane: retail's at the draw distance D (render/cull.rs's seventh plane), the settings' `far` while
+    // there is none (D 0, or before the zone's env). Before 078 it was `far` (200) always, nearer than every D.
+    let proj = |far: f32| {
+        glam::camera::rh::proj::opengl::perspective(
+            s.fov.to_radians(),
+            render::W as f32 / render::H as f32,
+            render::NEAR,
+            far,
+        )
+    };
+    let mut last = Instant::now();
+    let mut stats = Stats::default();
+    let mut stats_at = Instant::now();
+    let mut shots = 0;
+    let mut select_was = false;
+    // An unattended run's script (vita/autotest.rs), if its file is there.
+    let mut script = super::autotest::Script::load(&Path::new(super::ROOT).join("autotest.txt"));
+    let mut script_out = Vec::new();
+    let mut rows = Vec::new();
+    loop {
+        let now = Instant::now();
+        let dt = (now - last).as_secs_f32().min(0.1);
+        last = now;
+        w.hitch = Hitch::default();
+        let t = Instant::now();
+        // The network's news.
+        loop {
+            match w.net.events.try_recv() {
+                Ok(e) => {
+                    w.hitch.net.0 += 1;
+                    let label = short_debug(&e, 48);
+                    let t = Instant::now();
+                    let quit = w.event(e)?;
+                    let took = t.elapsed();
+                    if took > w.hitch.slowest.1 {
+                        w.hitch.slowest = (label, took);
+                    }
+                    if quit {
+                        return Ok(());
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => bail!("the network thread ended"),
+            }
+        }
+        w.hitch.net.1 = t.elapsed();
+        let t = Instant::now();
+        w.take_loaded();
+        w.hitch.loaded = t.elapsed();
+        let pad = sys::pad_read();
+        if w.quit(&pad)? {
+            return Ok(());
+        }
+        if w.zone.is_none() || w.me.is_none() {
+            if w.zone.is_none() && w.waiting_since.elapsed() > ZONE_IN_WAIT && w.logout_at.is_none() {
+                bail!("no zone-in within {} s", ZONE_IN_WAIT.as_secs());
+            }
+            w.draw_waiting();
+            continue;
+        }
+        let mut shot_now = false;
+        let pad = match script.as_mut() {
+            Some(s) => {
+                let pad = s.frame(pad, &mut script_out);
+                for o in script_out.drain(..) {
+                    match o {
+                        super::autotest::Out::Type(l) => w.send_line(&l),
+                        super::autotest::Out::Shot => shot_now = true,
+                        super::autotest::Out::Target(n) => w.target_named(&n),
+                        super::autotest::Out::Weather(x) => w.force_weather(x),
+                        super::autotest::Out::Time(h) => w.set_time(h),
+                        // A real /logout, so the server lets the character go (closing at once left it logged
+                        // in for minutes); the app ends when the logout completes, as for the menu's.
+                        super::autotest::Out::Quit => w.send_line("/logout"),
+                    }
+                }
+                pad
+            }
+            None => pad,
+        };
+        w.move_me(&pad, dt);
+        let t = Instant::now();
+        w.update_sub_area();
+        w.hitch.sub = t.elapsed();
+        w.send_res_rdy();
+        w.print_held();
+        let t = Instant::now();
+        w.move_others(dt);
+        w.hitch.others = t.elapsed();
+        w.turn_camera(&pad, dt);
+
+        let cpu_start = Instant::now();
+        w.update_atmos();
+        let far = if w.atmos.reach > 0.0 { w.atmos.reach } else { s.far };
+        let (eye, target) = w.camera();
+        let view = glam::camera::rh::view::look_at_mat4(eye, target, Vec3::NEG_Y);
+        let vp = proj(far) * view;
+        w.update_points(&view);
+        w.keyboard();
+        w.buttons(&pad, &vp, eye);
+        w.run_event(dt);
+        let t_input = Instant::now();
+        render::begin_frame(w.atmos.clear);
+        if let Some(rings) = &w.atmos.sky {
+            sky.draw(&vp, eye, far * 0.9, rings);
+        }
+        let tick = w.ticks();
+        w.swings.update(tick);
+        let pose = |door: u32, part: usize| w.swings.pose(door, part, tick);
+        let zone = w.zone.as_ref().unwrap();
+        // The camera list under the eye (client/mod.rs: retail's potentially visible set). An interior's floor names
+        // none (its objects carry no list), so while the eye is inside the loaded interior's extent the last list
+        // from the zone holds: the doorway's, which has what shows through the doors (open doors,
+        // others' too). Ours: retail's own rule here is not traced. Anywhere else no list = all draws (the desktop's
+        // rule): an interior stays loaded after we walk out, and holding the list then left Lower Jeuno's streets
+        // undrawn where the floor under the camera names none (console run 036, build 063-064).
+        let under = zone.ground.camera_list(eye);
+        let inside =
+            zone.sub.as_ref().and_then(|s| s.extent).is_some_and(|(lo, hi)| eye.cmpge(lo).all() && eye.cmple(hi).all());
+        if under != 0 || !inside {
+            w.cam_list = under;
+        }
+        let mut drawn =
+            zone.gpu.draw(&progs, &vp, eye, zone.sub.as_ref().map(|s| s.id), w.cam_list, &pose, &w.atmos, &w.points);
+        if let Some(s) = &zone.sub {
+            let d = s.gpu.draw(&progs, &vp, eye, None, 0, &pose, &w.atmos, &w.points);
+            (drawn.draws, drawn.tris) = (drawn.draws + d.draws, drawn.tris + d.tris);
+            drawn.lamplit += d.lamplit;
+            drawn.lowered += d.lowered;
+            drawn.beyond += d.beyond;
+        }
+        let t_zone = Instant::now();
+        let (d, n) = w.draw_actors(&chars, &vp, eye, dt, &mut rows);
+        let t_actors = Instant::now();
+        w.draw_hud(&vp, eye);
+        let t_hud = Instant::now();
+        let cpu = cpu_start.elapsed();
+        let select = pad.held(button::SELECT);
+        if (select && !select_was) || shot_now {
+            shots += 1;
+            render::screenshot(&super::run_file(&format!("shot_{shots}.png")));
+        }
+        select_was = select;
+        let t_swap = Instant::now();
+        render::end_frame(w.ime.is_some());
+        let marks = [now, cpu_start, t_input, t_zone, t_actors, t_hud, t_swap, Instant::now()];
+        for (k, part) in stats.parts.iter_mut().enumerate() {
+            // The screenshot between the HUD and the swap counts in neither.
+            let (from, to) = if k == 5 { (marks[6], marks[7]) } else { (marks[k], marks[k + 1]) };
+            *part += to - from;
+        }
+
+        let took = now.elapsed();
+        if took >= HITCH {
+            let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+            let h = &w.hitch;
+            let up = h.upload.as_ref().map_or("none".to_string(), |(k, d, n, px)| {
+                format!("{k} {:.1} ms (whole step {:.1}), {n} textures {px}k px", ms(*d), ms(h.upload_rest))
+            });
+            let p: Vec<String> = (0..6)
+                .map(|k| {
+                    let (from, to) = if k == 5 { (marks[6], marks[7]) } else { (marks[k], marks[k + 1]) };
+                    format!("{} {:.1}", PARTS[k], ms(to - from))
+                })
+                .collect();
+            log::info!(
+                "hitch: {:.1} ms: {}; net {} events {:.1} ms (slowest {:.1} ms: {}), loaded {:.1} ms (sets {}, upload {up}), sub-area {:.1} ms, others {:.1} ms, {} looks drawn first time; {} actors",
+                ms(took),
+                p.join(", "),
+                h.net.0,
+                ms(h.net.1),
+                ms(h.slowest.1),
+                h.slowest.0,
+                ms(h.loaded),
+                h.sets,
+                ms(h.sub),
+                ms(h.others),
+                h.first_drawn,
+                w.actors.len()
+            );
+        }
+        stats.frames += 1;
+        stats.worst = stats.worst.max(took);
+        stats.cpu += cpu;
+        stats.draws += (drawn.draws + d) as u64;
+        stats.placed += drawn.placed as u64;
+        stats.unlisted += drawn.unlisted as u64;
+        stats.lowered += drawn.lowered as u64;
+        stats.beyond += drawn.beyond as u64;
+        stats.lamplit += drawn.lamplit as u64;
+        stats.listed_frames += (w.cam_list != 0) as u32;
+        stats.chars += n as u64;
+        if stats_at.elapsed() >= Duration::from_secs(10) {
+            w.report(&stats, stats_at.elapsed());
+            stats = Stats::default();
+            stats_at = Instant::now();
+        }
+    }
+}
+
+struct World {
+    net: NetHandle,
+    index: Arc<DatIndex>,
+    keys: Arc<Keys>,
+    zone: Option<Zone>,
+    me: Option<Me>,
+    actors: HashMap<u32, Actor>,
+    models: HashMap<String, Slot>,
+    /// What each look key was made from (the riding variants are made from the rider's).
+    looks: HashMap<String, NpcLook>,
+    uploads: VecDeque<(String, Character)>,
+    loader: Loader,
+    /// Things to free off the main thread (a "trash" thread drops what it is sent; spawn_trash).
+    trash: Sender<Box<dyn Send>>,
+    cam: Cam,
+    invert_y: bool,
+    zone_line_at: Option<Instant>,
+    names: Option<Arc<dat::names::Names>>,
+    /// The emote commands by name, without the slash: their command ids.
+    emotes: HashMap<String, u16>,
+    /// c2s 0x01A action 0x14 (SendResRdy) once per zone-in.
+    res_rdy: ResRdy,
+    /// In a Mog House (0x00A LoginState 1): its map, floor and exit bit.
+    myroom: Option<crate::client::net::MyRoom>,
+    /// Asked to leave the Mog House (0x05E 'zmrq'), once in 5 s.
+    leave_at: Option<Instant>,
+    /// s2c 0x067 @0x20 / @0x27 bit 0: the owner of the Mog House we visit (0: ours) and its 2F unlocked.
+    mh: (u32, bool),
+    /// The battle motion sets by key ("btl:" and the files).
+    sets: HashMap<String, SetSlot>,
+    /// What we attack: our engage or switch, our swings' target, the server's 0x058 while engaged.
+    battle_target: Option<u32>,
+    /// Battle lines held for their swing's hit (combat.rs Pending: the hit tick + 4).
+    held_lines: Vec<(Instant, Vec<(u16, u32, u32, [i32; 5])>)>,
+    /// Hit reactions due at their swing's hit: (when, attacker, target, outcome, scale).
+    reacts: Vec<(Instant, u32, u32, u8, u8)>,
+    /// A melee round's hits still to swing, by attacker: when the next starts (the last swing's end) and the hits
+    /// (combat.rs on_action: retail replays the swing per record, the off hand's with its `b...` schedulers).
+    rounds: HashMap<u32, (Instant, std::collections::VecDeque<Hit>)>,
+    /// The spell and ability tables (dat/actions.rs), loaded at start.
+    acts: Option<Arc<dat::actions::Actions>>,
+    /// s2c 0x0AA / 0x0AC: learned spells, known abilities (bits).
+    spells_known: Vec<u8>,
+    commands_known: Vec<u8>,
+    /// Recasts: spells by id (our 0x028 category 4), abilities by 0x119 timer id; 0x119 seen.
+    spell_recast: HashMap<u16, Instant>,
+    ability_recast: HashMap<u16, Instant>,
+    recasts_seen: bool,
+    /// Our cast (0x028 category 8 "ca"): its start, length in seconds and spell.
+    cast_bar: Option<(Instant, f32, u16)>,
+    /// We have a pet (s2c 0x068 type 4).
+    pet: bool,
+    /// The action menu (vita/actions.rs) while it is open.
+    actmenu: Option<super::actions::Menu>,
+    /// The Mog House door's exit menu.
+    mogdoor: Option<myroom::Menu>,
+    /// The doors' parts as they swing, on the clock from `started`.
+    swings: super::doors::Swings,
+    started: Instant,
+    /// Since logging in or the last zoning: the zone-in we wait for.
+    waiting_since: Instant,
+    hud: Option<Hud>,
+    /// The zone's NPC names by id (dat/npc.rs zone_names), for updates that carry none.
+    npc_names: HashMap<u32, String>,
+    /// What went wrong, shown while we log out because of it.
+    trouble: Option<String>,
+    /// The camera list the zone draws with (ZoneGpu::draw; 0 all), kept while the eye is inside an interior.
+    cam_list: u32,
+    /// The actors part's split since the last report: motions stepped, posing, GL (draw_actors).
+    actor_parts: [Duration; 3],
+    /// This frame's hitch record (the main loop logs it when the frame is long).
+    hitch: Hitch,
+    /// draw_actors' frame count (pose_every's spread) and the poses reused since the last report.
+    pose_frame: u32,
+    pose_skipped: u64,
+    /// Models drawn at least once, by address (Hitch.first_drawn).
+    drawn_looks: std::collections::HashSet<usize>,
+    /// Name plates: each actor's last line-of-sight answer (hidden behind the zone), and the HUD's frame count that
+    /// spreads the rechecks (draw_hud).
+    plate_sight: HashMap<u32, bool>,
+    plate_frame: u32,
+    places: Option<dat::names::DMsg>,
+    areas: Option<dat::msg::Messages>,
+    my_name: String,
+    /// 0x0DF: (hp, mp, tp, hp%, mp%).
+    vitals: Option<(u32, u32, u32, u8, u8)>,
+    /// 0x061: ((main job, level), (sub job, level)).
+    jobs: Option<((u8, u8), (u8, u8))>,
+    /// The last zone-in, for the zone name's banner.
+    banner_at: Option<Instant>,
+    logout_at: Option<Instant>,
+    /// While no zone is shown (logging in, zoning): START held this long logs out (in the world, the menu's /logout).
+    start_held: Option<Instant>,
+    /// This hold of START has done its action.
+    start_used: bool,
+    /// The START menu, the keyboard dialog, and the lines sent before (ux0:data/vana-client/history.txt).
+    menu: Option<Menu>,
+    ime: Option<Ime>,
+    history: Vec<String>,
+    /// When we asked to go to our home point (KO'd).
+    home_at: Option<Instant>,
+    /// Frames we were drawn in since the last report.
+    me_drawn: u32,
+    battle: Option<BattleText>,
+    /// Knockback rows by level (dat::tables::knockback).
+    knock_table: [[f32; 3]; 8],
+    /// The FPS counter's (shown value, frames counted, since): frames over each half second, drawn top right.
+    fps: (f32, u32, Instant),
+    /// Our status icons (0x037, 0xffff none) and the 0x063 sub 9 copy with their end times (client/buffs.rs).
+    buffs: [u16; 32],
+    buff_timers: Option<([u16; 32], [u32; 32])>,
+    /// The server's freeze flag (0x037 flags1 bit 13).
+    frozen: bool,
+    /// The game clock: 0x00A GameTime (Earth seconds since the Vana'diel epoch) and when it came.
+    clock: Option<(u32, Instant)>,
+    /// The zone's weather (0x00A, s2c 0x057) and this frame's fog, draw distance and clear colour (update_atmos).
+    weather: u16,
+    /// Weather changes blending in (client/mod.rs weather_chain): number, when, seconds (0: at once).
+    weather_chain: Vec<(u16, Instant, f32)>,
+    /// Forced from the menu (this client only) until the menu's "Server's" or the next zone-in.
+    forced_weather: Option<u16>,
+    /// The weather badges drawn into the HUD's icon atlas (usgaiji 0..8): their size in pixels.
+    weather_badges: [Option<Option<(u32, u32)>>; 8],
+    atmos: Atmos,
+    /// The zone's and interior's point lights lit this frame, by key (update_points).
+    points: HashMap<u32, PointLight>,
+    /// A non-finite env has been logged once (update_atmos keeps the last good one).
+    atmos_bad: bool,
+    /// Our clock set from the menu: minutes added to the server's (vana_minute), until "Server's".
+    time_offset: Option<f32>,
+    /// The eased light (dat::weather::LightEase) and its 2-tick step clock.
+    light_ease: dat::weather::LightEase,
+    light_acc: f32,
+    light_at: Option<Instant>,
+    /// The 32 x 32 status icon file (language slot 0x3a: English file 87), read at start.
+    status_file: Option<Vec<u8>>,
+    /// Effect files' own motion chunks by file, parsed once and kept for the run (most TP move files have none:
+    /// they play the monster's own motions).
+    fx_anims: HashMap<u32, &'static [Animation]>,
+    /// The game's settings, at their defaults (the log colours).
+    cfg: crate::gamecfg::Values,
+    log: Log,
+    /// The target's entity id.
+    target: Option<u32>,
+    /// The buttons held last frame (presses are the new ones).
+    pad_was: u32,
+    my_race: u8,
+    /// The running event, and one the server started that waits for the zone.
+    event: Option<Event>,
+    event_pending: Option<EventStart>,
+    /// Event scripts and dialogue by file zone (event::Files), the current zone's read at zone-in off the main
+    /// thread (event_prefetch), others on first use.
+    event_files: HashMap<u16, Arc<event::Files>>,
+    event_prefetch: Option<(u16, Receiver<event::Files>)>,
+    /// The event VM's memory, kept between events.
+    event_mem: crate::event_vm::Memory,
+}
+
+/// Where a point lands on the screen, None behind the camera or past `margin` (1.0 = the screen's edge, NDC).
+fn to_screen(vp: &Mat4, p: Vec3, margin: f32) -> Option<(f32, f32)> {
+    let (sw, sh) = (render::W as f32, render::H as f32);
+    let c = *vp * p.extend(1.0);
+    if c.w <= 0.1 {
+        return None;
+    }
+    let n = c.truncate() / c.w;
+    (n.x.abs() <= margin && n.y.abs() <= margin).then(|| ((n.x + 1.0) * 0.5 * sw, (1.0 - n.y) * 0.5 * sh))
+}
+
+/// The top of a character's head, a little above it (y is down).
+fn head_of(m: &Model, pos: Vec3, size: u8) -> Vec3 {
+    pos + Vec3::new(0.0, m.top * m.ch.scale(size) - 0.3, 0.0)
+}
+
+/// A player look table (0x00A, 0x00D, 0x051) as a look: range 0xFFFF makes slot 0 one model id (client/mod.rs
+/// look_source / look_from).
+fn look_of(tbl: [u16; 9]) -> NpcLook {
+    if tbl[8] == 0xFFFF {
+        return NpcLook::Model(tbl[0]);
+    }
+    let id = |i: usize| tbl[i] & 0x0FFF;
+    NpcLook::Equipped(Look {
+        race: (tbl[0] >> 8) as u8,
+        face: tbl[0] & 0xFF,
+        head: id(1),
+        body: id(2),
+        hands: id(3),
+        legs: id(4),
+        feet: id(5),
+        main: id(6),
+        sub: id(7),
+        range: id(8),
+    })
+}
+
+fn face_of(dir: u8) -> f32 {
+    dir as f32 / 256.0 * std::f32::consts::TAU
+}
+
+use crate::client::actmenu::cmd;
+
+/// Call for Help is not offered on the Vita yet (its row only swaps in from Disengage).
+fn cmd_call_help() -> u8 {
+    cmd::CALL_HELP
+}
+
+/// 60 Hz ticks as a duration.
+fn ticks(t: u32) -> Duration {
+    Duration::from_secs_f32(t as f32 / 60.0)
+}
+
+/// client/mod.rs dir_from_forward: 0 east, 64 south, 128 west, 192 north.
+fn dir_from_forward(f: Vec3) -> u8 {
+    let theta = (-f.z).atan2(f.x);
+    ((theta / std::f32::consts::TAU * 256.0).rem_euclid(256.0)) as u8
+}
+
+/// Eases an angle toward another the short way round, `k` of the gap.
+fn ease_angle(from: f32, to: f32, k: f32) -> f32 {
+    let tau = std::f32::consts::TAU;
+    let d = (to - from + std::f32::consts::PI).rem_euclid(tau) - std::f32::consts::PI;
+    from + d * k
+}
+
+/// Model space faces +x (client/mod.rs actor_matrix): placed at `pos` facing `face`, scaled.
+fn actor_matrix(pos: Vec3, face: f32, scale: f32) -> Mat4 {
+    let f = Vec3::new(face.cos(), 0.0, -face.sin());
+    Mat4::from_cols(f.extend(0.0), Vec3::Y.extend(0.0), f.cross(Vec3::Y).extend(0.0), pos.extend(1.0))
+        * Mat4::from_scale(Vec3::splat(scale))
+}
+
+impl World {
+    /// Handles one event; true when we are logged out.
+    fn event(&mut self, e: NetEvent) -> Result<bool> {
+        match e {
+            NetEvent::ZoneIn {
+                zone,
+                pos,
+                dir,
+                char_id,
+                index,
+                name,
+                look,
+                motion,
+                event,
+                scene,
+                myroom,
+                send_count,
+                game_time,
+                weather,
+                ..
+            } => {
+                self.clock = Some((game_time, Instant::now()));
+                self.weather = weather;
+                // A forced weather ends with the zone (console run 050: Sunshine forced in Port Jeuno hid Qufim's
+                // thunder and its badge; the next zone may not have that weather at all).
+                if let Some(f) = self.forced_weather.take() {
+                    log::info!("weather forced {f} ended by the zone change");
+                }
+                self.weather_chain = vec![(weather, Instant::now(), 0.0)];
+                self.res_rdy = ResRdy { send_count, ..ResRdy::default() };
+                log::info!(
+                    "zone-in: {name} in zone {zone} ({}) at ({:.1}, {:.1}, {:.1})",
+                    self.area(zone),
+                    pos[0],
+                    pos[1],
+                    pos[2]
+                );
+                if let Some(r) = &myroom {
+                    log::info!("Mog House: map {:#x}, floor {}, exit bit {}", r.map, r.floor + 1, r.exit_bit);
+                }
+                self.myroom = myroom;
+                self.my_name = name.clone();
+                self.my_race = (look[0] >> 8) as u8;
+                self.banner_at = Some(Instant::now());
+                // The log's "=== Area: ... ===" line (group 10 0x62 in the desktop's area_line).
+                let area = format!("=== Area: {} ===", self.area(zone));
+                self.print(&area, [0x80; 4]);
+                if self.zone.as_ref().is_none_or(|z| z.id != zone || z.scene != scene)
+                    && let Err(e) = self.load_zone(zone, scene)
+                {
+                    // Most likely its DAT is not on the card yet: say so and log out rather than quit while logged in.
+                    log::error!("zone {zone}: {e:#}");
+                    self.trouble = Some(format!("Can't load {} (zone {zone}): logging out", self.area(zone)));
+                    self.logout();
+                    return Ok(false);
+                }
+                let mut p = Vec3::from(pos);
+                if let Some(z) = &self.zone
+                    && let Some(y) = z.ground.snap(p.x, p.z, p.y)
+                {
+                    p.y = y;
+                }
+                let look = self.request(look_of(look));
+                self.me = Some(Me {
+                    id: char_id,
+                    pos: p,
+                    prev: p,
+                    acc: 0.0,
+                    drawn: p,
+                    dir,
+                    face: face_of(dir),
+                    motion,
+                    look: Some(look),
+                    anim: Anim::default(),
+                    ride_anim: Anim::default(),
+                    index,
+                    moving: false,
+                    move_acc: 0.0,
+                    push: None,
+                });
+                // The camera behind us.
+                let f = Vec3::new(face_of(dir).cos(), 0.0, -face_of(dir).sin());
+                self.cam.yaw = f.z.atan2(f.x);
+                if let Ok(mut me) = self.net.me.lock() {
+                    me.pos = p.to_array();
+                    me.dir = dir;
+                }
+                self.zone_line_at = None;
+                // A zone-in that carries an event (a cutscene on arrival) runs it now the zone is here.
+                if let Some(s) = event {
+                    self.event_pending = Some(s);
+                }
+                // Retail's zone-in asks for our stats (FUN_10093db0's c2s 0x061): the 0x061 answer has our jobs.
+                let _ = self.net.commands.send(NetCommand::StatusRequest(0));
+            }
+            NetEvent::Zoning => {
+                log::info!("zoning");
+                // A zone change ends a logout under way on the server (run 011: a GM warp out of a zone that failed
+                // to load cancelled it, and our 45 s timer then quit with the character still in the game).
+                if self.logout_at.take().is_some() {
+                    log::info!("zoning cancels the logout");
+                }
+                self.trouble = None;
+                if let Some(e) = self.event.take() {
+                    log::info!("zoning drops event {:#x}", e.start.event);
+                    self.event_mem = e.memory();
+                }
+                self.event_pending = None;
+                self.waiting_since = Instant::now();
+                self.zone = None;
+                self.me = None;
+                self.set_target(None);
+                self.actors.clear();
+                self.uploads.clear();
+                self.models.clear();
+                self.looks.clear();
+                log::info!("zone dropped; {}", super::heap_line());
+            }
+            NetEvent::Entity(u) => {
+                if u.king && u.kind == EntityKind::Npc {
+                    self.res_rdy.kings.insert(u.id);
+                }
+                let my_id = self.me.as_ref().map_or(0, |m| m.id);
+                if u.id == my_id {
+                    if let Some(tbl) = u.look {
+                        let key = self.request(look_of(tbl));
+                        if let Some(me) = &mut self.me {
+                            me.look = Some(key);
+                        }
+                    }
+                    return Ok(false);
+                }
+                if u.despawn {
+                    self.actors.remove(&u.id);
+                    if self.target == Some(u.id) {
+                        self.set_target(None);
+                    }
+                    return Ok(false);
+                }
+                let look = match (u.npc, u.look) {
+                    (Some(npc), _) => Some(self.request(npc)),
+                    (None, Some(tbl)) => Some(self.request(look_of(tbl))),
+                    _ => None,
+                };
+                let fresh = !self.actors.contains_key(&u.id);
+                let a = self.actors.entry(u.id).or_insert_with(|| Actor {
+                    kind: u.kind,
+                    name: String::new(),
+                    target: Vec3::ZERO,
+                    drawn: Vec3::ZERO,
+                    placed: false,
+                    dir: u.dir,
+                    face: face_of(u.dir),
+                    motion: u.motion,
+                    look: None,
+                    anim: Anim::default(),
+                    no_plate: false,
+                    untargetable: false,
+                    object: false,
+                    index: u.index,
+                    hpp: 100,
+                    mob: false,
+                    claim: 0,
+                    target_off: false,
+                    named: false,
+                    plural: false,
+                    female: false,
+                    ride_anim: Anim::default(),
+                    door: 0,
+                    door_state: None,
+                    remain: 0.0,
+                    counter: u.counter,
+                    moved: 0.0,
+                });
+                a.index = u.index;
+                if let Some(h) = u.hpp {
+                    a.hpp = h;
+                }
+                if let Some(m) = u.mob {
+                    a.mob = m;
+                }
+                if let Some(c) = u.claim {
+                    a.claim = c;
+                }
+                if let Some(t) = u.target_off {
+                    a.target_off = t;
+                }
+                if let Some((named, plural)) = u.name_flags {
+                    (a.named, a.plural) = (named, plural);
+                }
+                if let Some(male) = u.male {
+                    a.female = !male;
+                }
+                // Its own name, or for a listed NPC the zone list's (else "NPC").
+                if let Some(n) = u.name_for(&self.npc_names) {
+                    a.name = n.to_string();
+                }
+                if let Some((_, b3)) = u.hp_bits {
+                    a.no_plate = b3;
+                }
+                if let Some(t) = u.untargetable {
+                    a.untargetable = t;
+                }
+                if u.kind == EntityKind::Npc {
+                    let model_object = |m: u16| matches!(m, 0x32..=0x3b | 0x32e..=0x331 | 0x3c0..=0x3c9 | 0x737..=0x746 | 0x974..=0x97d | 0x9ba..=0x9c3);
+                    a.object |= matches!(u.look_kind, 2..=4)
+                        || (u.look_kind == 0 && matches!(u.npc, Some(NpcLook::Model(m)) if model_object(m)));
+                }
+                if look.is_some() {
+                    a.look = look;
+                }
+                // Fields outside this update's mask are zero, not news (client/mod.rs's entity update).
+                if !fresh {
+                    if u.pos.is_some() {
+                        (a.motion.speed, a.motion.speed_base) = (u.motion.speed, u.motion.speed_base);
+                    }
+                    if u.hpp.is_some() {
+                        a.motion.status = u.motion.status;
+                    }
+                    if u.mask & 0x04 != 0 {
+                        a.motion.graph_size = u.motion.graph_size;
+                    }
+                }
+                if let Some(d) = u.door {
+                    a.door = d;
+                }
+                if let Some(p) = u.pos {
+                    a.target = Vec3::from(p);
+                    a.dir = u.dir;
+                    // FUN_1008b610: slide over the counter's delta + 8 ticks (a smaller counter restarts it).
+                    let c = u.counter;
+                    a.remain = if c < a.counter { c } else { c - a.counter } as f32 + 8.0;
+                    a.counter = c;
+                    if !a.placed || (a.target - a.drawn).length() > SNAP {
+                        a.drawn = a.target;
+                        a.face = face_of(u.dir);
+                        a.placed = true;
+                        a.remain = 0.0;
+                    }
+                }
+                self.door_state(u.id);
+            }
+            // The zone's weather changing (s2c 0x057), as client/mod.rs: FUN_101874f0 makes a new weather object
+            // only for a new number; it blends from the current mix over the change's time (a Vana'diel minute is
+            // 2.4 s), at once with none (the chain goes).
+            NetEvent::Weather(w, minutes) => {
+                let secs = minutes as f32 * 2.4;
+                if self.forced_weather.is_none() && self.weather_chain.last().is_none_or(|c| c.0 != w) {
+                    log::info!("weather {} -> {w} ({}) over {secs:.1} s", self.weather, dat::weather::weather_tag(w));
+                    if secs <= 0.0 {
+                        self.weather_chain.clear();
+                    }
+                    self.weather_chain.push((w, Instant::now(), secs));
+                }
+                self.weather = w;
+            }
+            NetEvent::SelfLook(tbl) => {
+                let key = self.request(look_of(tbl));
+                if let Some(me) = &mut self.me {
+                    me.look = Some(key);
+                }
+            }
+            NetEvent::SelfStatus { speed, status, icons, plate, .. } => {
+                self.frozen = plate.frozen;
+                if icons != self.buffs {
+                    let has = |l: &[u16; 32], id: u16| l.contains(&id);
+                    let gained: Vec<u16> =
+                        icons.iter().copied().filter(|&i| i != 0xffff && !has(&self.buffs, i)).collect();
+                    let lost: Vec<u16> =
+                        self.buffs.iter().copied().filter(|&i| i != 0xffff && !has(&icons, i)).collect();
+                    log::info!("status icons: +{gained:?} -{lost:?}");
+                    self.buffs = icons;
+                }
+                let mut was = None;
+                if let Some(me) = &mut self.me {
+                    (me.motion.speed, me.motion.speed_base) = speed;
+                    if me.motion.status != status {
+                        was = Some(me.motion.status);
+                    }
+                    me.motion.status = status;
+                }
+                if status != 1 {
+                    self.battle_target = None;
+                }
+                if let Some(was) = was {
+                    log::info!("our status: {was} -> {status}");
+                    // Healing (33) ended during a logout: the server cancelled it.
+                    if was == 33 && self.logout_at.is_some() {
+                        log::info!("the logout was cancelled");
+                        self.logout_at = None;
+                        self.print("The logout was cancelled.", [0x80, 0x80, 0x40, 0x80]);
+                    }
+                    if !matches!(status, 2 | 3) {
+                        self.home_at = None;
+                    }
+                    // Up again after a KO: the stats request at the zone-in went unanswered while we were dead (run
+                    // 014: no jobs in the panel), so ask again.
+                    if matches!(was, 2 | 3) && !matches!(status, 2 | 3) {
+                        let _ = self.net.commands.send(NetCommand::StatusRequest(0));
+                    }
+                }
+            }
+            NetEvent::Vitals { hp, mp, tp, hpp, mpp } => self.vitals = Some((hp, mp, tp, hpp, mpp)),
+            NetEvent::CharStats(s) => self.jobs = Some((s.main, s.sub)),
+            NetEvent::Chat { kind, attr, data, from, text } => self.on_chat(kind, attr, data, &from, &text),
+            // s2c 0x067 kind 2 on us: whose Mog House we are in and whether its 2F is unlocked (client/mod.rs).
+            NetEvent::CharSync { id, owner, floors, .. } if id == self.my_id() => {
+                if self.mh != (owner, floors) {
+                    log::info!("char sync: Mog House owner {owner:#x}, 2F {floors}");
+                    self.mh = (owner, floors);
+                }
+            }
+            NetEvent::MagicKnown(bits) => self.spells_known = bits,
+            NetEvent::CommandsKnown(bits) => self.commands_known = bits,
+            NetEvent::PetSync(p) => self.pet = p.is_some(),
+            // s2c 0x119: the ability timers (client/mod.rs: (timer id, seconds, ..)).
+            NetEvent::AbilityRecasts(timers) => {
+                self.recasts_seen = true;
+                let now = Instant::now();
+                self.ability_recast =
+                    timers.iter().filter(|t| t.1 > 0).map(|t| (t.0, now + Duration::from_secs(t.1 as u64))).collect();
+            }
+            // s2c 0x058: the server's pick of our next target while engaged (target.rs on_assist, simplified: it becomes
+            // the target and the battle target).
+            NetEvent::Assist { player, target } if player == self.my_id() && self.engaged() => {
+                log::info!("0x058 assist: {target:#x}");
+                if self.actors.contains_key(&target) {
+                    self.set_target(Some(target));
+                    self.battle_target = Some(target);
+                }
+            }
+            // s2c 0x0F9 type 1: a raise is offered; the menu asks (client/mod.rs answer_raise).
+            NetEvent::ResOffer { kind } => {
+                log::info!("0x0F9: offer type {kind}");
+                if kind == 1 {
+                    self.menu = Some(Menu::new(Page::Raise));
+                }
+            }
+            NetEvent::SystemMessage { id, para, para2 } => {
+                // s2c 0x053: a system line about us (combat.rs on_system_message).
+                let me = self.my_id();
+                let ctx = Ctx {
+                    actor: self.who(me),
+                    target: self.who(me),
+                    work: [para as i32, para2 as i32, 0, 0, 0],
+                    ..self.ctx()
+                };
+                self.print_system(id, &ctx);
+            }
+            NetEvent::MessageStd { id, cas, para, strings } => {
+                // s2c 0x009 (combat.rs on_message_std): the actor from CasUniqueNo, no target.
+                let ctx = Ctx {
+                    actor: if cas != 0 { self.who(cas) } else { None },
+                    work: [para[0], para[1], para[2], para[3], 0],
+                    strings,
+                    ..self.ctx()
+                };
+                self.print_system(id, &ctx);
+            }
+            NetEvent::Battle(m) => self.on_battle(&m),
+            NetEvent::Action(a) => self.on_action(&a),
+            NetEvent::Emote { caster, target, emote, mode, .. } => self.on_emote(caster, target, emote, mode),
+            NetEvent::Logout { state } => {
+                log::info!("logged out (state {state})");
+                return Ok(true);
+            }
+            NetEvent::Event(s) => {
+                log::info!(
+                    "event start: zone {} event {:#x} target {:#x} index {} mode {:#x} params {:?}",
+                    s.zone,
+                    s.event,
+                    s.target,
+                    s.index,
+                    s.mode,
+                    s.params
+                );
+                if let Some(e) = &self.event {
+                    log::warn!("event {:#x} ignored: event {:#x} is running", s.event, e.start.event);
+                } else {
+                    self.event_pending = Some(s);
+                }
+            }
+            NetEvent::EventParams(num) => {
+                if let Some(e) = &mut self.event {
+                    e.params(num);
+                }
+            }
+            NetEvent::EventStrings(v) => {
+                if let Some(e) = &mut self.event {
+                    e.strings(v);
+                }
+            }
+            NetEvent::EventRelease { mode, event } => {
+                log::info!("event release: mode {mode} event {event:#x}");
+                match &mut self.event {
+                    Some(e) => e.release(mode, event),
+                    // A release for a pending event: it is over before it began.
+                    None => self.event_pending = None,
+                }
+            }
+            NetEvent::ZoneText(t) => self.zone_text(&t),
+            NetEvent::Wpos { id, pos, dir, mode } => {
+                // Modes 1 and 2, for anyone, answer a running event's position update (client/event.rs).
+                if matches!(mode, 1 | 2)
+                    && let Some(ev) = &mut self.event
+                {
+                    ev.position_ack();
+                }
+                // The server places us (POSMODE 0 normal, 1 event, 3 pop, 5 reset, 6, 7; 0x0a only turns us).
+                if id == self.my_id() && matches!(mode, 0 | 1 | 3 | 5 | 6 | 7 | 0x0a) {
+                    log::info!("server places us: mode {mode} at ({:.1}, {:.1}, {:.1})", pos[0], pos[1], pos[2]);
+                    if let Some(me) = &mut self.me {
+                        if mode != 0x0a {
+                            let p = Vec3::from(pos);
+                            (me.pos, me.prev, me.drawn, me.acc) = (p, p, p, 0.0);
+                        }
+                        me.dir = dir;
+                        me.face = face_of(dir);
+                    }
+                    if let Ok(mut me) = self.net.me.lock() {
+                        if mode != 0x0a {
+                            me.pos = pos;
+                        }
+                        me.dir = dir;
+                    }
+                } else if let Some(a) = self.actors.get_mut(&id) {
+                    a.target = Vec3::from(pos);
+                    a.dir = dir;
+                }
+            }
+            NetEvent::StatusTimers { ids, ends } => self.buff_timers = Some((ids, ends)),
+            NetEvent::Error(msg) => bail!("network: {msg}"),
+            _ => {}
+        }
+        Ok(false)
+    }
+
+    /// A look's key, its load asked for unless it is loaded or on the way.
+    fn request(&mut self, look: NpcLook) -> String {
+        let key = format!("{look:?}");
+        self.looks.entry(key.clone()).or_insert_with(|| look.clone());
+        self.request_job(key, Job::Look(look))
+    }
+
+    fn request_job(&mut self, key: String, job: Job) -> String {
+        if !self.models.contains_key(&key) {
+            self.models.insert(key.clone(), Slot::Loading);
+            let _ = self.loader.tx.send((key.clone(), job));
+        }
+        key
+    }
+
+    /// A rider's (status 5) look with its riding motions, and the chocobo's, their loads asked for; None for anyone
+    /// else (mounts, 0x55, are not drawn yet) or a look that is not a PC's.
+    fn ride_keys(&mut self, look: &Option<String>, status: u8) -> Option<(String, String)> {
+        if status != 5 {
+            return None;
+        }
+        let l = self.looks.get(look.as_ref()?)?.clone();
+        if !matches!(l, NpcLook::Equipped(_)) {
+            return None;
+        }
+        let old = self.zone.as_ref().is_some_and(|z| past(z.id));
+        let v = if old { 3 } else { 0 };
+        let file = if old { 39_276 } else { 39_275 };
+        let rider = self.request_job(format!("ride{v}:{l:?}"), Job::Ride(l, v));
+        let bird = self.request_job(format!("file:{file}"), Job::File(file));
+        Some((rider, bird))
+    }
+
+    /// Zone `zone`'s scene `scene` (its own map number, or a Mog House's).
+    fn load_zone(&mut self, zone: u16, scene_no: u16) -> Result<()> {
+        render::clear_frame(LOADING);
+        // Where the heap stands first: running out of it aborts without a word (run 012, Quicksand Caves).
+        log::info!("loading zone {zone} (scene {scene_no}); {}", super::heap_line());
+        let t = Instant::now();
+        let id = dat::zone::file_id(scene_no as u32);
+        let file = self.index.read(id).with_context(|| format!("zone {zone}'s scene {scene_no}, file id {id}"))?;
+        let mut scene = dat::zone::load_scene(&self.keys, &file)?;
+        // The loader's soft failures (a collision too big for the heap is one).
+        for w in &scene.warnings {
+            log::warn!("zone {zone}: {w}");
+        }
+        let scripts = super::doors::Scripts::parse(&file);
+        // Its weather folders: each weather's environments by time of day (fog, draw distance; the lighting step).
+        let weather =
+            dat::weather::ZoneWeather::parse(&file).map_err(|e| log::warn!("zone {zone} weather: {e:#}")).ok();
+        let lamps = lamps::scan(&file, &format!("zone {zone}"));
+        drop(file);
+        self.swings.clear();
+        let parsed = t.elapsed();
+        let gpu = ZoneGpu::upload(&scene);
+        // The meshes and textures are on the GPU; free them before the collision grid is built, and hand it the
+        // scene's collision rather than a copy: an outdoor zone's grid is 30-57 MiB (run 006, West Ronfaure: the heap
+        // peaked at 110 of 128 MiB with both).
+        scene.meshes = Vec::new();
+        scene.textures = Vec::new();
+        scene.placements = Vec::new();
+        let subs: Vec<Region> = scene.regions.iter().filter(|r| r.is_sub_area()).cloned().collect();
+        // A sub-area's collision merges into the zone's: keep a copy only where there are any (towns, small).
+        // Copied fallibly: no block for it in a fragmented heap leaves the zone without sub-area merges, not aborted.
+        let collision = scene.collision.as_ref().filter(|_| !subs.is_empty()).and_then(|c| match c.try_clone() {
+            Ok(c) => Some(Arc::new(c)),
+            Err(e) => {
+                log::warn!("zone {zone}: {e:#}: its interiors won't load");
+                None
+            }
+        });
+        let ground = match scene.collision.take() {
+            Some(c) => Ground::from_collision_owned(c, &scene.light_keys),
+            None => Ground::build(&scene),
+        };
+        let lines: Vec<Region> =
+            scene.regions.iter().filter(|r| r.name.starts_with(['z', 'Z']) && r.name.len() == 8).cloned().collect();
+        let light_keys = std::mem::take(&mut scene.light_keys);
+        let mog_door = scene
+            .regions
+            .iter()
+            .find(|r| r.name == crate::client::myroom::DOOR_RECT)
+            .filter(|_| self.myroom.is_some())
+            .map(|r| Vec3::from(r.pos));
+        drop(scene);
+        let (tex, models, placed) = gpu.sizes();
+        log::info!(
+            "zone {zone}: parsed in {parsed:.2?}, on the GPU in {:.2?}: {models} models, {placed} placements, {:.1} MiB \
+             of textures, {} zone lines, {} sub-area triggers, {} door schedulers, collision {}; {}",
+            t.elapsed() - parsed,
+            tex as f64 / 1048576.0,
+            lines.len(),
+            subs.len(),
+            scripts.len(),
+            if ground.is_empty() { "none" } else { "yes" },
+            super::heap_line()
+        );
+        self.npc_names = dat::npc::zone_names(&self.index, zone);
+        // The zone's event scripts and dialogue, read off the main thread for the first talk (event::Files).
+        self.event_files.clear();
+        let (tx, rx) = channel();
+        let index = self.index.clone();
+        let spawned = std::thread::Builder::new().name("event-files".into()).stack_size(256 << 10).spawn(move || {
+            super::sys::pin("event-files", 0b110);
+            let _ = tx.send(event::Files::load(&index, zone));
+        });
+        self.event_prefetch = spawned.is_ok().then_some((zone, rx));
+        self.cam_list = 0;
+        self.zone = Some(Zone {
+            id: zone,
+            scene: scene_no,
+            mog_door,
+            weather,
+            gpu,
+            ground,
+            lines,
+            subs,
+            collision,
+            ground_keys: light_keys.clone(),
+            light_keys,
+            lamps,
+            sub: None,
+            sub_loading: None,
+            sub_refused: None,
+            scripts,
+        });
+        Ok(())
+    }
+
+    /// The loader's finished looks; one goes up to the GPU a frame, so a crowd arriving does not stall a frame.
+    fn take_loaded(&mut self) {
+        while let Ok((key, r)) = self.loader.sets.try_recv() {
+            let slot = match r {
+                Ok(set) => {
+                    log::info!(
+                        "motions {key} in: {} motions, {} schedulers; {}",
+                        set.animations.len(),
+                        set.schedulers.len(),
+                        super::heap_line()
+                    );
+                    SetSlot::Ready(Rc::new(set))
+                }
+                Err(_) => SetSlot::Failed,
+            };
+            self.hitch.sets += 1;
+            self.sets.insert(key, slot);
+        }
+        while let Ok((key, r)) = self.loader.rx.try_recv() {
+            // A look asked for before a zone change: no longer wanted.
+            if !matches!(self.models.get(&key), Some(Slot::Loading)) {
+                continue;
+            }
+            match r {
+                Ok(ch) => self.uploads.push_back((key, ch)),
+                Err(_) => {
+                    self.models.insert(key, Slot::Failed);
+                }
+            }
+        }
+        if let Some((key, mut ch)) = self.uploads.pop_front() {
+            let Some(mesh) = ch.skin.take() else { return };
+            let t = Instant::now();
+            let gpu = ActorGpu::upload(&ch.textures, &mesh);
+            let px = ch.textures.iter().map(|t| t.width * t.height).sum::<u32>() / 1000;
+            self.hitch.upload = Some((key.clone(), t.elapsed(), ch.textures.len(), px));
+            if mesh.clamped {
+                log::warn!(
+                    "look {key}: its mesh uses {} bones, drawn with the first {}",
+                    mesh.palette.len(),
+                    render::MAX_BONES
+                );
+            }
+            // Posing keeps the skeleton and motions; the meshes and textures are on the GPU now. Freed on the trash
+            // thread: freeing them here was most of a 42-44 ms frame around a 2 ms upload (console run 043).
+            let (top, bones_used) = (mesh.top, mesh.palette.len());
+            let freed = (std::mem::take(&mut ch.parts), std::mem::take(&mut ch.textures), mesh);
+            let _ = self.trash.send(Box::new(freed));
+            let skirtless = ch.pc.as_ref().is_some_and(|pc| pc.skirt == 0);
+            let model = Model { ch, gpu, shown: top < -0.1, top, skirtless, chunks: Default::default() };
+            if !model.shown {
+                log::info!("look {key}: hidden, a stub model (top {top:.3})");
+            }
+            if key.starts_with("ride") || key.starts_with("file:") {
+                log::info!("riding look is up: {key}; {} motions, top {top:.2}", model.ch.animations.len());
+            }
+            if self.me.as_ref().is_some_and(|m| m.look.as_deref() == Some(key.as_str())) {
+                let size = self.me.as_ref().map_or(0, |m| m.motion.graph_size);
+                log::info!(
+                    "our look is up: {key}; size {size} scale {:.2}, top {:.2}, {}shown, {} motions, {} of {} bones used",
+                    model.ch.scale(size),
+                    top,
+                    if model.shown { "" } else { "not " },
+                    model.ch.animations.len(),
+                    bones_used,
+                    model.ch.skeleton.bones.len()
+                );
+            }
+            self.models.insert(key, Slot::Ready(Rc::new(model)));
+            self.hitch.upload_rest = t.elapsed();
+        }
+    }
+
+    fn model(&self, key: &Option<String>) -> Option<Rc<Model>> {
+        match self.models.get(key.as_ref()?)? {
+            Slot::Ready(m) => Some(m.clone()),
+            _ => None,
+        }
+    }
+
+    /// An engaged PC's battle set (status 1), its load asked for; None until it is in, or for a model with its own.
+    fn battle_set(&mut self, look: &Option<String>) -> Option<Rc<MotionSet>> {
+        let m = self.model(look)?;
+        let files = battle_files(&m);
+        if files.is_empty() {
+            return None;
+        }
+        let key = format!("btl:{files:?}");
+        match self.sets.get(&key) {
+            Some(SetSlot::Ready(s)) => Some(s.clone()),
+            Some(_) => None,
+            None => {
+                self.sets.insert(key.clone(), SetSlot::Loading);
+                let _ = self.loader.tx.send((key, Job::Motions(files)));
+                None
+            }
+        }
+    }
+
+    /// A 0x028 melee round's attacker swings (combat.rs start_attack); the ticks to its hit, None when it has no
+    /// swing to play.
+    fn start_swing(&mut self, id: u32, record: Option<(u8, u16)>) -> Option<(u32, u32)> {
+        let mine = id == self.my_id();
+        let look = if mine { self.me.as_ref()?.look.clone() } else { self.actors.get(&id)?.look.clone() };
+        let m = self.model(&look)?;
+        let set = self.battle_set(&look);
+        let seed = self.started.elapsed().subsec_nanos() as usize;
+        let (anim, moving) = if mine {
+            let me = self.me.as_mut()?;
+            (&mut me.anim, me.moving)
+        } else {
+            let a = self.actors.get_mut(&id)?;
+            let moving = a.moved > 1e-3;
+            (&mut a.anim, moving)
+        };
+        anim.swing(&m, set.as_deref(), moving, record, seed)
+    }
+
+    /// The held battle lines whose hit has come.
+    fn print_held(&mut self) {
+        self.next_hits();
+        let now = Instant::now();
+        let (due, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.reacts).into_iter().partition(|r| r.0 <= now);
+        self.reacts = rest;
+        for (_, attacker, target, miss, scale) in due {
+            self.react(attacker, target, miss, scale);
+        }
+        let (due, rest): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.held_lines).into_iter().partition(|(t, _)| *t <= now);
+        self.held_lines = rest;
+        for (_, lines) in due {
+            for (id, actor, target, work) in lines {
+                self.print_battle(id, actor, target, work);
+            }
+        }
+    }
+
+    /// A monster we may attack: alive and not a pet's or a trust's (the server checks the rest).
+    fn attackable(&self, id: u32) -> bool {
+        self.actors.get(&id).is_some_and(|a| a.mob && !matches!(a.motion.status, 2 | 3))
+    }
+
+    fn engaged(&self) -> bool {
+        self.me.as_ref().is_some_and(|m| m.motion.status == 1)
+    }
+
+    /// The action menu's Attack (c2s 0x01A action 2), engaged a switch (0x0F, textcmd.rs /attack <target>).
+    fn attack(&mut self, id: u32) {
+        let Some(a) = self.actors.get(&id) else { return };
+        if self.me.as_ref().is_some_and(|m| matches!(m.motion.status, 5 | 0x55)) {
+            self.print("You cannot do that while mounted. (SQUARE dismounts.)", [0x80, 0x80, 0x40, 0x80]);
+            return;
+        }
+        let engaged = self.engaged();
+        if engaged && self.battle_target == Some(id) {
+            return;
+        }
+        let action = if engaged { 0x0f } else { 2 };
+        log::info!("{} {} ({id:#x}, index {:#x})", if engaged { "switch to" } else { "attack" }, a.name, a.index);
+        let _ = self.net.commands.send(NetCommand::Act { target: id, index: a.index, action });
+        self.battle_target = Some(id);
+    }
+
+    /// Disengage (c2s 0x01A action 4, combat.rs cmd::DISENGAGE): on the target, else ourselves.
+    fn disengage(&mut self) {
+        let (target, index) =
+            match self.battle_target.or(self.target).and_then(|t| self.actors.get(&t).map(|a| (t, a.index))) {
+                Some(t) => t,
+                None => (self.my_id(), 0),
+            };
+        log::info!("disengage");
+        let _ = self.net.commands.send(NetCommand::Act { target, index, action: 4 });
+    }
+
+    /// /logout, once; the app ends when the server says we are out.
+    fn logout(&mut self) {
+        if self.logout_at.is_none() {
+            let _ = self.net.commands.send(NetCommand::Logout { mode: 1, kind: 1 });
+            self.logout_at = Some(Instant::now());
+        }
+    }
+
+    /// Logging in or zoning (no world shown): START held two seconds logs out, a way out of a zoning that never ends.
+    /// In the world, the START menu has /logout (or, KO'd, the home point: the game refuses /logout then, as retail's
+    /// client blocks it; run 013). The app ends when the server says we are out (45 s at most).
+    fn quit(&mut self, pad: &Pad) -> Result<bool> {
+        let waiting = self.zone.is_none() || self.me.is_none();
+        if waiting && pad.held(button::START) {
+            let since = *self.start_held.get_or_insert_with(Instant::now);
+            if since.elapsed() > Duration::from_secs(2) && !self.start_used && self.logout_at.is_none() {
+                self.start_used = true;
+                log::info!("START held while no world is shown: /logout");
+                self.logout();
+            }
+        } else {
+            self.start_held = None;
+            self.start_used = false;
+        }
+        if self.logout_at.is_some_and(|t| t.elapsed() > Duration::from_secs(45)) {
+            // In a zone we can carry on: say so rather than quit with the character still in the game.
+            if self.zone.is_some() && self.trouble.is_none() {
+                log::warn!("no logout within 45 s: carrying on");
+                self.logout_at = None;
+                self.print("The logout did not complete. START: menu, /logout to try again.", [0x80, 0x80, 0x40, 0x80]);
+            } else {
+                log::warn!("no logout within 45 s: quitting");
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The menu's context: our state, the history, the zone names.
+    fn menu_rows(&self) -> Vec<(String, Item)> {
+        let Some(m) = &self.menu else { return Vec::new() };
+        let area = |z: u16| self.area(z);
+        // The weathers the zone has environments for (its `weat` folders): forcing another one gives odd results
+        // in retail (user), so the menu offers only these.
+        let weathers: Vec<u16> = self
+            .zone
+            .as_ref()
+            .and_then(|z| z.weather.as_ref())
+            .map(|zw| (0..20).filter(|&n| zw.keys.contains_key(dat::weather::weather_tag(n))).collect())
+            .unwrap_or_default();
+        m.items(&menu::Ctx {
+            ko: self.ko(),
+            me: &self.my_name,
+            history: &self.history,
+            area: &area,
+            engaged: self.engaged(),
+            target: self.target.is_some(),
+            weather: (self.weather, self.forced_weather),
+            weathers: &weathers,
+            time_set: self.time_offset.is_some(),
+        })
+    }
+
+    /// The menu's buttons: D-pad moves, CROSS picks, CIRCLE goes back (and closes it from the first page; a raise
+    /// offer closed so is declined).
+    fn menu_buttons(&mut self, tap: &dyn Fn(u32) -> bool) {
+        let rows = self.menu_rows();
+        let Some(m) = &mut self.menu else { return };
+        if tap(button::UP) {
+            m.move_cursor(-1, rows.len());
+        }
+        if tap(button::DOWN) {
+            m.move_cursor(1, rows.len());
+        }
+        if tap(button::LEFT) {
+            m.move_cursor(-5, rows.len());
+        }
+        if tap(button::RIGHT) {
+            m.move_cursor(5, rows.len());
+        }
+        if tap(button::CIRCLE) && !m.back() {
+            if m.page == Page::Raise {
+                self.answer_raise(false);
+            }
+            self.menu = None;
+            return;
+        }
+        if !tap(button::CROSS) {
+            return;
+        }
+        let Some((_, item)) = rows.get(m.cursor).cloned() else { return };
+        match item {
+            Item::Page(p) => m.open(p),
+            Item::Type => {
+                self.menu = None;
+                self.ime = Ime::open("Say, /command or !GM command", "");
+                if self.ime.is_none() {
+                    self.print("The keyboard could not open (see the log).", [0x80, 0x80, 0x40, 0x80]);
+                }
+            }
+            Item::Send(line) => {
+                self.menu = None;
+                self.send_line(&line);
+            }
+            Item::HomePoint => {
+                self.menu = None;
+                if self.ko() && self.home_at.is_none_or(|t| t.elapsed() > Duration::from_secs(10)) {
+                    log::info!("menu: home point");
+                    let _ = self.net.commands.send(NetCommand::HomePoint(0));
+                    self.home_at = Some(Instant::now());
+                    self.print("Returning to your home point...", [0x80; 4]);
+                }
+            }
+            Item::Logout => {
+                self.menu = None;
+                log::info!("menu: /logout");
+                self.logout();
+            }
+            Item::Raise(yes) => {
+                self.menu = None;
+                self.answer_raise(yes);
+            }
+            Item::LeaveRoom => {
+                self.menu = None;
+                self.leave_room(0);
+            }
+            Item::Disengage => {
+                self.menu = None;
+                self.disengage();
+            }
+            Item::Check => {
+                self.menu = None;
+                self.check();
+            }
+            Item::Close => self.menu = None,
+            Item::Weather(w) => {
+                self.menu = None;
+                self.force_weather(w);
+            }
+            Item::Time(h) => {
+                self.menu = None;
+                self.set_time(h);
+            }
+        }
+    }
+
+    /// Our weather forced (menu, user request: testing the looks), or the server's again: blended in over
+    /// FORCED_BLEND as a server change would be (LSB: 4..28 Vana'diel minutes, zone.cpp).
+    fn force_weather(&mut self, w: Option<u16>) {
+        const FORCED_BLEND: f32 = 10.0 * 2.4;
+        let was = self.shown_weather();
+        self.forced_weather = w;
+        let now = self.shown_weather();
+        log::info!("weather forced: {w:?} ({} -> {now})", was);
+        if now != was {
+            self.weather_chain.push((now, Instant::now(), FORCED_BLEND));
+        }
+    }
+
+    /// Our clock set to `hour` and running on from it (menu, user request: testing the light), or the server's
+    /// again. Only the light, sky and clock follow it (status timers keep the server's).
+    fn set_time(&mut self, hour: Option<u16>) {
+        self.time_offset = None;
+        let server = self.vana_minute();
+        self.time_offset = hour.map(|h| (h as f32 * 60.0 - server).rem_euclid(1440.0));
+        log::info!("time set: {hour:?} (server's {:02}:{:02})", server as u32 / 60, server as u32 % 60);
+    }
+
+    /// The Vana'diel minute of the day we show: the server's clock (dat::weather::vana_minute in integer
+    /// milliseconds: its f64 rem_euclid came out NaN on some frames on the Vita, emulator run 076), plus our set
+    /// offset; noon before the clock is known.
+    /// The point lights lit this frame (vita/lamps.rs): the zone's and the interior's, at the shown time of day.
+    fn update_points(&mut self, view: &Mat4) {
+        let day = self.vana_minute() / 1440.0;
+        self.points.clear();
+        let Some(z) = &self.zone else { return };
+        for l in z.lamps.iter().chain(z.sub.iter().flat_map(|s| s.lamps.iter())) {
+            if let Some(p) = l.light(day, view) {
+                self.points.insert(l.key, p);
+            }
+        }
+    }
+
+    fn vana_minute(&self) -> f32 {
+        let server = self.clock.map_or(720.0, |(t, at)| {
+            let ms = t as u64 * 1000 + at.elapsed().as_millis() as u64;
+            let (whole, part) = (ms / 2400, ms % 2400);
+            (whole % 1440) as f32 + part as f32 / 2400.0
+        });
+        (server + self.time_offset.unwrap_or(0.0)) % 1440.0
+    }
+
+    /// The weather we show: forced, else the server's.
+    fn shown_weather(&self) -> u16 {
+        self.forced_weather.unwrap_or(self.weather)
+    }
+
+    /// c2s 0x01A on ourselves, action 0x0D, StatusId 0 accept / 1 decline (client/mod.rs send_menu_answer).
+    fn answer_raise(&mut self, yes: bool) {
+        let Some(me) = &self.me else { return };
+        log::info!("raise {}", if yes { "accepted" } else { "declined" });
+        let mut body = crate::client::net::action_body(me.id, me.index, 0x0D);
+        body[8..12].copy_from_slice(&(!yes as u32).to_le_bytes());
+        let _ = self.net.commands.send(NetCommand::Packet { id: 0x01A, body });
+    }
+
+    /// The keyboard's line, once it is closed.
+    fn keyboard(&mut self) {
+        let Some(ime) = &mut self.ime else { return };
+        let Some(r) = ime.poll() else { return };
+        self.ime = None;
+        // The keyboard's buttons are still down this frame: they must not act again in the world.
+        self.pad_was = u32::MAX;
+        if let Some(line) = r {
+            self.send_line(&line);
+        }
+    }
+
+    /// A typed (or remembered) line: `!...` goes to the server's GM commands, `/...` is one of ours, else a say.
+    fn send_line(&mut self, line: &str) {
+        let line = line.trim();
+        if line.is_empty() {
+            return;
+        }
+        log::info!("typed: {line}");
+        menu::remember(&mut self.history, line);
+        save_history(&self.history);
+        let grey = [0x80, 0x80, 0x80, 0x80];
+        if line.starts_with('!') {
+            self.print(&format!("> {line}"), grey);
+            let _ = self.net.commands.send(NetCommand::Chat { kind: 0, text: line.to_string() });
+            return;
+        }
+        let Some(cmd) = line.strip_prefix('/') else {
+            self.say(0, line);
+            return;
+        };
+        let (verb, rest) = cmd.split_once(' ').map_or((cmd, ""), |(v, r)| (v, r.trim()));
+        match verb.to_ascii_lowercase().as_str() {
+            "logout" | "logoff" | "quit" => self.logout(),
+            "s" | "say" => self.say(0, rest),
+            "sh" | "shout" => self.say(1, rest),
+            "p" | "party" => self.say(4, rest),
+            "l" | "linkshell" => self.say(5, rest),
+            "y" | "yell" => self.say(0x1a, rest),
+            "t" | "tell" => match rest.split_once(' ') {
+                Some((to, text)) if !text.trim().is_empty() => {
+                    self.print(&format!(">>{to} : {}", text.trim()), [0x80, 0x60, 0x80, 0x80]);
+                    let _ = self.net.commands.send(NetCommand::Tell { name: to.to_string(), text: text.trim().into() });
+                }
+                _ => self.print("/tell <name> <message>", grey),
+            },
+            "heal" => {
+                let _ = self.net.commands.send(NetCommand::Heal(0));
+            }
+            // FUN_1007a7a0: /attack toggles (on the target), "on" / "off".
+            "attack" | "a" => {
+                let off = rest.trim() == "off" || (rest.trim() != "on" && self.engaged());
+                match self.target {
+                    _ if off => self.disengage(),
+                    Some(t) if self.attackable(t) => self.attack(t),
+                    _ => self.print("/attack: target a monster first.", grey),
+                }
+            }
+            "check" | "c" => self.check(),
+            "ma" | "magic" | "nin" | "ninjutsu" | "so" | "song" | "ja" | "jobability" | "ws" | "weaponskill"
+            | "pet" => self.typed_action(&verb.to_ascii_lowercase(), rest),
+            "dismount" => {
+                if let Some(me) = &self.me {
+                    let _ = self.net.commands.send(NetCommand::Act { target: me.id, index: me.index, action: 0x12 });
+                }
+            }
+            v if self.emotes.contains_key(v) => self.emote(self.emotes[v], rest),
+            _ => self.print(
+                &format!(
+                    "/{verb}: not known here (/say /shout /party /linkshell /yell /tell /heal /attack /check /ma /ja /ws /pet /dismount /logout, emotes)"
+                ),
+                grey,
+            ),
+        }
+    }
+
+    /// An emote (client/textcmd.rs emote, FUN_1007fcc0): "text" / "motion" first picks the mode, the target is the
+    /// current one (not ourselves). The server's 0x05A prints it (on_emote). /bell and /jobemote are not here.
+    fn emote(&mut self, cid: u16, rest: &str) {
+        let number = ((cid + 0x5e) & 0xff) as u8;
+        let param: u16 = match number {
+            43 => 1,
+            65..=68 => (number - 63) as u16,
+            96 => 0x35,
+            73 | 74 => {
+                self.print("/bell and /jobemote are not supported yet.", [0x80, 0x80, 0x80, 0x80]);
+                return;
+            }
+            _ => 0,
+        };
+        let mode = match rest.split_whitespace().next() {
+            Some(w) if w.starts_with("text") => 1,
+            Some(w) if w.starts_with("motion") => 2,
+            _ => 0,
+        };
+        let my_id = self.my_id();
+        let (target, index) = self
+            .target
+            .filter(|&t| t != my_id)
+            .and_then(|t| self.actors.get(&t).map(|a| (t, a.index)))
+            .unwrap_or((0, 0));
+        log::info!("emote {number} (mode {mode}, param {param}) at {target:#x}");
+        let body = crate::client::wire::emote_body(target, index, number, mode, param);
+        let _ = self.net.commands.send(NetCommand::Packet { id: 0x05D, body });
+    }
+
+    /// c2s 0x0B5 of `kind`, echoed to our log as the server does not send our own lines back.
+    fn say(&mut self, kind: u8, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let me = self.my_name.clone();
+        let (line, colour) = match kind {
+            1 => (format!("{me} : {text}"), [0x80, 0x60, 0x40, 0x80]),
+            4 => (format!("({me}) {text}"), [0x80, 0x80, 0x40, 0x80]),
+            5 => (format!("<{me}> {text}"), [0x40, 0x80, 0x40, 0x80]),
+            _ => (format!("{me} : {text}"), [0x80; 4]),
+        };
+        self.print(&line, colour);
+        let _ = self.net.commands.send(NetCommand::Chat { kind, text: text.to_string() });
+    }
+
+    /// The menu, or the Mog House door's: a list box on the left.
+    fn draw_menu(&self, hud: &mut Hud) {
+        if let Some(m) = &self.mogdoor {
+            let (title, rows) = self.mogdoor_rows();
+            draw_list(hud, &title, &rows, m.sel);
+        }
+        if let Some(m) = &self.actmenu {
+            let (title, rows) = self.actmenu_rows();
+            let rows: Vec<(String, [u8; 4])> =
+                rows.into_iter().map(|(t, ok)| (t, if ok { WHITE } else { [128, 128, 128, 255] })).collect();
+            draw_list(hud, &title, &rows, m.top().1);
+        }
+        let Some(m) = &self.menu else { return };
+        let rows: Vec<(String, [u8; 4])> = self.menu_rows().into_iter().map(|(l, _)| (l, WHITE)).collect();
+        draw_list(hud, m.title(), &rows, m.cursor);
+    }
+
+    /// Our cast's bar (magic.rs draw_cast_bar: the fraction done), centred above the log; it goes at the finish
+    /// (category 4) or an interrupt, else a second past its time.
+    fn draw_cast_bar(&mut self, hud: &mut Hud) {
+        let Some((start, secs, spell)) = self.cast_bar else { return };
+        let f = start.elapsed().as_secs_f32() / secs;
+        if f > 1.0 + 1.0 / secs {
+            self.cast_bar = None;
+            return;
+        }
+        let name =
+            self.names.as_ref().and_then(|n| dat::names::NameSource::spell(&**n, spell as u32)).unwrap_or_default();
+        let (w, h) = (200.0, 8.0);
+        let x = ((render::W as f32 - w) / 2.0).round();
+        let y = render::H as f32 - 250.0;
+        hud.rect(x - 2.0, y - 20.0, w + 4.0, h + 24.0, [10, 10, 30, 190]);
+        hud.say(&format!("{name}  {}%", (f.min(1.0) * 100.0) as u32), x, y - 18.0, WHITE);
+        hud.rect(x, y, w, h, [60, 60, 80, 255]);
+        hud.rect(x, y, w * f.min(1.0), h, [120, 200, 255, 255]);
+    }
+
+    /// The event's dialogue window (bottom middle, over the log) and its choice box above it.
+    fn draw_event(&self, hud: &mut Hud) {
+        let Some(e) = &self.event else { return };
+        let (sw, sh) = (render::W as f32, render::H as f32);
+        let (bw, line_h) = (sw - 160.0, 18.0);
+        let bx = ((sw - bw) / 2.0).round();
+        let mut bottom = sh - 110.0;
+        if let Some(m) = e.msg() {
+            let lines: Vec<String> =
+                m.lines.iter().flat_map(|l| super::chat::wrap(hud, l, bw - 24.0)).filter(|l| !l.is_empty()).collect();
+            let shown = &lines[lines.len().saturating_sub(8)..];
+            let h = shown.len().max(1) as f32 * line_h + 16.0;
+            let top = bottom - h;
+            hud.rect(bx, top, bw, h, [10, 10, 30, 210]);
+            hud.rect(bx, top, bw, 1.0, [200, 200, 220, 160]);
+            for (i, l) in shown.iter().enumerate() {
+                hud.text(&dat::font::encode_sjis(l), bx + 12.0, top + 8.0 + i as f32 * line_h, WHITE);
+            }
+            if m.prompt {
+                // The "more" arrow, bobbing.
+                let t = self.banner_at.map_or(0.0, |t| t.elapsed().as_secs_f32());
+                let (ax, ay) = (bx + bw - 20.0, top + h - 12.0 + (t * 6.0).sin() * 1.5);
+                for (i, half) in [5.0f32, 4.0, 3.0, 2.0, 1.0].into_iter().enumerate() {
+                    hud.rect(ax - half, ay + i as f32, half * 2.0, 1.0, WHITE);
+                }
+            }
+            bottom = top - 6.0;
+        }
+        if let Some(c) = e.choice() {
+            let q: Vec<String> =
+                super::chat::wrap(hud, &c.question, bw - 24.0).into_iter().filter(|l| !l.is_empty()).collect();
+            let rows = q.len() + c.options.len();
+            let h = rows as f32 * line_h + 16.0;
+            let top = bottom - h;
+            hud.rect(bx, top, bw, h, [10, 10, 30, 220]);
+            hud.rect(bx, top, bw, 1.0, [200, 200, 220, 160]);
+            let mut y = top + 8.0;
+            for l in &q {
+                hud.text(&dat::font::encode_sjis(l), bx + 12.0, y, WHITE);
+                y += line_h;
+            }
+            for (i, (_, o)) in c.options.iter().enumerate() {
+                let sel = i == c.cursor;
+                if sel {
+                    hud.rect(bx + 6.0, y - 1.0, bw - 12.0, line_h, [80, 90, 160, 160]);
+                    hud.say(">", bx + 12.0, y, [255, 240, 160, 255]);
+                }
+                hud.text(&dat::font::encode_sjis(o), bx + 28.0, y, if sel { [255, 240, 160, 255] } else { WHITE });
+                y += line_h;
+            }
+        }
+    }
+
+    /// KO'd: our status is dead (2 / 3).
+    fn ko(&self) -> bool {
+        self.me.as_ref().is_some_and(|m| matches!(m.motion.status, 2 | 3))
+    }
+
+    /// The left stick against the camera's heading: |v| > 0.9 runs, 0.05..0.9 walks at a third (FUN_100a5f60), in the
+    /// game's 30 Hz steps on the zone's collision; then the shared SelfState the network thread sends from.
+    /// client/mod.rs effect_held (FUN_100964f0): sleep (2), petrification (7), stun (10), charm (14), terror (28) or
+    /// 633 among our effects, or the server's freeze flag: the move input is not read. Sleep's other ids (19,
+    /// lullaby 193) are left to the server, as retail does.
+    fn effect_held(&self) -> bool {
+        self.frozen || self.buffs.iter().any(|&b| matches!(b, 2 | 7 | 10 | 14 | 28 | 633))
+    }
+
+    /// Our status icons (client/buffs.rs icons): the 0x037 ids in order, 0xffff and 0 (KO) skipped, each with its
+    /// 0x063 end time when the timer copy has the same id at that index; and the seconds left (None: no timer).
+    fn status_icons(&self) -> Vec<(u16, Option<i32>)> {
+        let now = self.clock.map_or(0, |(t, at)| t.wrapping_add(at.elapsed().as_secs() as u32)).wrapping_mul(60);
+        (0..32)
+            .filter_map(|i| {
+                let id = self.buffs[i];
+                if id == 0xffff || id == 0 {
+                    return None;
+                }
+                let end = self.buff_timers.as_ref().filter(|t| t.0[i] == id).map_or(0x7fff_ffff, |t| t.1[i]);
+                let left = (end != 0x7fff_ffff && self.clock.is_some())
+                    .then(|| (end.wrapping_sub(now).wrapping_add(59) as i32) / 60);
+                Some((id, left))
+            })
+            .collect()
+    }
+
+    fn move_me(&mut self, pad: &Pad, dt: f32) {
+        // KO'd, we lie where we fell.
+        let ko = self.ko();
+        // Engaged, we turn to what we attack while we stand (target.rs: engaged, the lock-on keeps us facing it; the
+        // server's melee wants us facing).
+        let face_at = if self.engaged() {
+            self.battle_target.or(self.target).and_then(|t| self.actors.get(&t)).map(|a| a.drawn)
+        } else {
+            None
+        };
+        let held = self.effect_held();
+        let (Some(me), Some(zone)) = (self.me.as_mut(), self.zone.as_ref()) else { return };
+        let [x, y] = pad.left;
+        let mag = x.hypot(y);
+        // A push holds the stick (combat.rs: a running knockback holds the actor).
+        let tier = if self.logout_at.is_some() || ko || self.event.is_some() || held || me.push.is_some() {
+            0.0
+        } else if mag > 0.9 {
+            1.0
+        } else if mag >= 0.05 {
+            1.0 / 3.0
+        } else {
+            0.0
+        };
+        let f = Vec3::new(self.cam.yaw.cos(), 0.0, self.cam.yaw.sin());
+        let right = f.cross(Vec3::NEG_Y);
+        let step = (f * -y + right * x).normalize_or_zero();
+        let moving = tier > 0.0 && step != Vec3::ZERO;
+        let speed = {
+            let s = me.motion.speed as f32 * 0.1;
+            (if matches!(me.motion.status, 5 | 0x55) { s * 2.0 } else { s }).min(30.0)
+        };
+        let ticks = ground::STEP_TICKS;
+        me.acc += dt * 60.0;
+        while me.acc >= ticks {
+            me.acc -= ticks;
+            me.prev = me.pos;
+            let mut to = if moving { me.pos + step * speed * tier * ticks / 60.0 } else { me.pos };
+            if let Some(push) = me.push.as_mut() {
+                let (p, done) = push.step(me.pos, ticks);
+                to = p;
+                if done {
+                    me.push = None;
+                }
+            }
+            me.pos = if zone.ground.is_empty() { to } else { zone.ground.walk_player(me.pos, to, ticks, None) };
+            // A zone line crossed: ask the server to move us, once in 5 s.
+            if self.zone_line_at.is_none_or(|t| t.elapsed() > Duration::from_secs(5))
+                && let Some(line) = zone.lines.iter().find(|r| r.touches(me.prev.to_array(), me.pos.to_array()))
+            {
+                log::info!("zone line {}", line.name);
+                let _ = self.net.commands.send(NetCommand::ZoneLine { tag: line.tag(), pos: me.pos.to_array() });
+                self.zone_line_at = Some(Instant::now());
+            }
+        }
+        me.drawn = me.prev.lerp(me.pos, me.acc / ticks);
+        if moving {
+            me.dir = dir_from_forward(step);
+        } else if let Some(p) = face_at {
+            let d = Vec3::new(p.x - me.pos.x, 0.0, p.z - me.pos.z);
+            if d.length() > 0.1 {
+                me.dir = dir_from_forward(d.normalize());
+            }
+        }
+        me.face = ease_angle(me.face, face_of(me.dir), 1.0 - 0.875f32.powf(dt * 60.0));
+        me.moving = moving;
+        // FUN_10096c00: moving, the ticks add up; the frame after a stop sends the total, then it starts over.
+        let flame = if moving {
+            me.move_acc += dt * 60.0;
+            me.move_acc
+        } else {
+            let v = dt * 60.0 + me.move_acc;
+            me.move_acc = 0.0;
+            v
+        };
+        if me.move_acc >= 8192.0 {
+            me.move_acc -= 8192.0;
+        }
+        if let Ok(mut s) = self.net.me.lock() {
+            s.pos = me.pos.to_array();
+            s.dir = me.dir;
+            s.moving = moving;
+            s.move_time = (flame.round() as u32 & 0xffff) as u16;
+        }
+    }
+
+    /// Others are drawn easing toward where the server last put them, turning toward their facing.
+    /// client/mod.rs slide_frame (FUN_1008b680): each actor moves linearly to its goal over the ticks left (a goal
+    /// over 12 away taken at once); the facing eases 0.125 a tick.
+    fn move_others(&mut self, dt: f32) {
+        let ticks = dt * 60.0;
+        let k = 1.0 - 0.875f32.powf(ticks);
+        for a in self.actors.values_mut() {
+            let was = a.drawn;
+            if a.remain > ticks && (a.target - a.drawn).length_squared() <= 144.0 {
+                a.drawn += (a.target - a.drawn) / a.remain * ticks;
+                a.remain -= ticks;
+            } else {
+                a.drawn = a.target;
+                a.remain = 0.0;
+            }
+            a.moved = Vec3::new(a.drawn.x - was.x, 0.0, a.drawn.z - was.z).length();
+            a.face = ease_angle(a.face, face_of(a.dir), k);
+        }
+    }
+
+    /// Right stick: x turns, y raises / lowers; D-pad up / down zoom.
+    fn turn_camera(&mut self, pad: &Pad, dt: f32) {
+        self.cam.yaw -= pad.right[0] * 2.5 * dt;
+        let y = if self.invert_y { -pad.right[1] } else { pad.right[1] };
+        self.cam.pitch = (self.cam.pitch + y * 1.5 * dt).clamp(-0.5, 1.3);
+        // The D-pad moves a choice's or a menu's cursor instead.
+        if self.event.as_ref().is_some_and(|e| e.choice().is_some())
+            || self.menu.is_some()
+            || self.actmenu.is_some()
+            || self.mogdoor.is_some()
+        {
+            return;
+        }
+        if pad.held(button::UP) {
+            self.cam.dist = (self.cam.dist - 8.0 * dt).max(2.0);
+        }
+        if pad.held(button::DOWN) {
+            self.cam.dist = (self.cam.dist + 8.0 * dt).min(25.0);
+        }
+    }
+
+    /// (eye, target): behind and above us, pulled in where the zone's camera collision is hit.
+    fn camera(&self) -> (Vec3, Vec3) {
+        let me = self.me.as_ref().unwrap();
+        let target = me.drawn + Vec3::new(0.0, -1.5, 0.0);
+        let (p, y) = (self.cam.pitch, self.cam.yaw);
+        let dir = Vec3::new(p.cos() * y.cos(), p.sin(), p.cos() * y.sin());
+        let mut eye = target - dir * self.cam.dist;
+        if let Some(z) = &self.zone
+            && let Some(hit) = z.ground.cam_ray(target, eye)
+        {
+            eye = target.lerp(hit, 0.9);
+        }
+        (eye, target)
+    }
+
+    /// Every actor with a loaded look, in range and in view, posed and drawn; us last. (draws, characters).
+    fn draw_actors(
+        &mut self,
+        prog: &CharProgram,
+        vp: &Mat4,
+        eye: Vec3,
+        dt: f32,
+        rows: &mut Vec<[f32; 4]>,
+    ) -> (u32, u32) {
+        // Riders first ask for their riding looks (drawn as they are until those are in).
+        let mut rides: HashMap<u32, (Option<Rc<Model>>, Option<Rc<Model>>)> = HashMap::new();
+        let riders: Vec<(u32, Option<String>, u8)> = self
+            .actors
+            .iter()
+            .filter(|(_, a)| a.motion.status == 5)
+            .map(|(id, a)| (*id, a.look.clone(), 5))
+            .chain(self.me.as_ref().filter(|m| m.motion.status == 5).map(|m| (m.id, m.look.clone(), 5)))
+            .collect();
+        for (id, look, status) in riders {
+            if let Some((r, b)) = self.ride_keys(&look, status) {
+                rides.insert(id, (self.model(&Some(r)), self.model(&Some(b))));
+            }
+        }
+        // Engaged PCs (status 1) play from their weapon's battle set, kept through the sheathe.
+        let engaged: Vec<(u32, Option<String>)> = self
+            .actors
+            .iter()
+            .filter(|(_, a)| a.motion.status == 1 || a.anim.wants_set())
+            .map(|(id, a)| (*id, a.look.clone()))
+            .chain(
+                self.me.as_ref().filter(|m| m.motion.status == 1 || m.anim.wants_set()).map(|m| (m.id, m.look.clone())),
+            )
+            .collect();
+        let mut sets: HashMap<u32, Rc<MotionSet>> = HashMap::new();
+        for (id, look) in engaged {
+            if let Some(s) = self.battle_set(&look) {
+                sets.insert(id, s);
+            }
+        }
+        let planes = render::frustum(vp);
+        let (mut draws, mut n) = (0, 0);
+        // The budget pass's split of this part: motions stepped (all), posing and GL (those drawn).
+        let mut t = [Duration::ZERO; 3];
+        let mut seen = std::mem::take(&mut self.drawn_looks);
+        let mut first = 0;
+        prog.begin(&self.atmos);
+        // Characters past the draw distance are not drawn either (actors take the scenery's D: dat/weather.rs).
+        let char_far = if self.atmos.reach > 0.0 { self.atmos.reach.min(CHAR_FAR) } else { CHAR_FAR };
+        self.pose_frame = self.pose_frame.wrapping_add(1);
+        let frame = self.pose_frame;
+        let mut skipped = 0u32;
+        let targets = [self.target, self.battle_target];
+        // The floor's point lights (client/mod.rs g.lights: ground info +0x20..+0x23) at the character's middle.
+        let (ground, ground_keys, points) = match &self.zone {
+            Some(z) => (Some(&z.ground), z.ground_keys.as_slice(), &self.points),
+            None => (None, &[][..], &self.points),
+        };
+        let lamp_at = |feet: Vec3, mid: Vec3| {
+            let slots = ground.map_or([0; 4], |g| g.lights(feet));
+            lamps::gather(
+                mid,
+                slots
+                    .iter()
+                    .filter_map(|&s| ground_keys.get((s as usize).checked_sub(1)?))
+                    .filter_map(|k| points.get(k)),
+            )
+        };
+        let mut draw = |m: &Model,
+                        set: Option<&MotionSet>,
+                        anim: &mut Anim,
+                        motion: &MotionState,
+                        pos: Vec3,
+                        face: f32,
+                        moved: f32,
+                        salt: u32| {
+            // The motion runs whether or not it is drawn, so it is where it should be when it comes into view.
+            let t0 = Instant::now();
+            let anims = anim.step(m, set, motion, moved, dt);
+            t[0] += t0.elapsed();
+            let scale = m.ch.scale(motion.graph_size);
+            if !m.shown
+                || (pos - eye).length() > char_far
+                || !render::visible(&planes, pos + Vec3::new(0.0, -scale, 0.0), 3.0 * scale)
+            {
+                return false;
+            }
+            let t1 = Instant::now();
+            let model_at = m as *const Model as usize;
+            let fighting = motion.status == 1 || targets.contains(&Some(salt));
+            let every = if fighting { 1 } else { pose_every((pos - eye).length()) };
+            if anim.posed.is_empty() || anim.posed_for != model_at || frame.wrapping_add(salt) % every == 0 {
+                let grips = anim.grips(m, set);
+                let (layers, over) = region_layers(&anims);
+                anim.posed = crate::dat::character::pose_layers(&m.ch.skeleton, &layers, over, &grips);
+                anim.posed_for = model_at;
+            } else {
+                skipped += 1;
+            }
+            let t2 = Instant::now();
+            let lamp = if points.is_empty() { None } else { lamp_at(pos, pos - Vec3::Y * scale) };
+            let (d, _) = prog.draw(&m.gpu, vp, &actor_matrix(pos, face, scale), &anim.posed, rows, lamp);
+            first += seen.insert(m as *const Model as usize) as u32;
+            t[1] += t2 - t1;
+            t[2] += t2.elapsed();
+            draws += d;
+            n += 1;
+            true
+        };
+        let ids: Vec<u32> = self.actors.keys().copied().collect();
+        for id in ids {
+            let a = &self.actors[&id];
+            let (rider, bird) = rides.remove(&id).unwrap_or_default();
+            let Some(m) = rider.or_else(|| self.model(&a.look)) else { continue };
+            let a = self.actors.get_mut(&id).unwrap();
+            let moved = a.moved;
+            if let Some(b) = bird {
+                let _ = draw(&b, None, &mut a.ride_anim, &a.motion, a.drawn, a.face, moved, id);
+            }
+            let _ = draw(&m, sets.get(&id).map(|s| &**s), &mut a.anim, &a.motion, a.drawn, a.face, moved, id);
+        }
+        let my_id = self.my_id();
+        let (rider, bird) = rides.remove(&my_id).unwrap_or_default();
+        if let Some(m) = rider.or_else(|| self.me.as_ref().and_then(|me| self.model(&me.look))) {
+            let me = self.me.as_mut().unwrap();
+            let moved =
+                if me.moving { Vec3::new(me.pos.x - me.prev.x, 0.0, me.pos.z - me.prev.z).length() / 2.0 } else { 0.0 };
+            if let Some(b) = bird {
+                let _ = draw(&b, None, &mut me.ride_anim, &me.motion, me.drawn, me.face, moved, my_id);
+            }
+            if draw(&m, sets.get(&my_id).map(|s| &**s), &mut me.anim, &me.motion, me.drawn, me.face, moved, my_id) {
+                self.me_drawn += 1;
+            }
+        }
+        prog.end();
+        for (k, d) in t.into_iter().enumerate() {
+            self.actor_parts[k] += d;
+        }
+        self.hitch.first_drawn += first;
+        self.pose_skipped += skipped as u64;
+        self.drawn_looks = seen;
+        (draws, n)
+    }
+
+    /// This frame's button presses: targeting, /check, the chat log.
+    fn buttons(&mut self, pad: &Pad, vp: &Mat4, eye: Vec3) {
+        let pressed = pad.buttons & !self.pad_was;
+        self.pad_was = pad.buttons;
+        let tap = |b: u32| pressed & b != 0;
+        // The target goes when it is gone too far.
+        if let Some(id) = self.target {
+            let me = self.me.as_ref().map_or(Vec3::ZERO, |m| m.drawn);
+            if self.actors.get(&id).is_none_or(|a| (a.drawn - me).length() > TARGET_DROP) {
+                self.set_target(None);
+            }
+        }
+        if self.logout_at.is_some() || self.ime.is_some() {
+            return;
+        }
+        // START opens and closes the menu; while it is up it has the D-pad, CROSS and CIRCLE.
+        if tap(button::START) {
+            self.menu = match self.menu.take() {
+                Some(_) => None,
+                None => Some(Menu::new(Page::Main)),
+            };
+        }
+        if self.menu.is_some() {
+            self.menu_buttons(&tap);
+            return;
+        }
+        if self.mogdoor.is_some() {
+            self.mogdoor_buttons(&tap);
+            return;
+        }
+        if self.actmenu.is_some() {
+            self.actmenu_buttons(&tap);
+            return;
+        }
+        if tap(button::TRIANGLE) {
+            self.log.big = !self.log.big;
+            self.log.scroll = 0;
+        }
+        // D-pad left / right scroll the large log, else pick the previous / next target (below).
+        if self.log.big {
+            if tap(button::LEFT) {
+                self.log.scroll_by(3);
+            }
+            if tap(button::RIGHT) {
+                self.log.scroll_by(-3);
+            }
+        }
+        // In an event: CROSS / CIRCLE go on with the dialogue; on a choice the D-pad moves, CROSS picks, CIRCLE
+        // cancels.
+        if let Some(e) = &mut self.event {
+            if e.choice().is_some() {
+                if tap(button::UP) {
+                    e.move_cursor(-1);
+                }
+                if tap(button::DOWN) {
+                    e.move_cursor(1);
+                }
+                if tap(button::CROSS) {
+                    e.choose(true);
+                } else if tap(button::CIRCLE) {
+                    e.choose(false);
+                }
+            } else if e.msg().is_some_and(|m| m.prompt) && tap(button::CROSS | button::CIRCLE) {
+                e.advance();
+            }
+            return;
+        }
+        if !self.log.big && tap(button::RIGHT) {
+            self.cycle_target(vp, eye, 1);
+        }
+        if !self.log.big && tap(button::LEFT) {
+            self.cycle_target(vp, eye, -1);
+        }
+        if tap(button::CIRCLE) && self.target.is_some() {
+            self.set_target(None);
+        }
+        // SQUARE while riding: /dismount (textcmd.rs: category 0x12 on ourselves).
+        if tap(button::SQUARE)
+            && let Some(me) = &self.me
+            && matches!(me.motion.status, 5 | 0x55)
+        {
+            log::info!("SQUARE: /dismount");
+            let _ = self.net.commands.send(NetCommand::Act { target: me.id, index: me.index, action: 0x12 });
+        } else if tap(button::SQUARE) && self.engaged() {
+            self.disengage();
+        }
+        // CROSS by the Mog House door: its exit menu (client/myroom.rs, LAB_101d6040).
+        if tap(button::CROSS) && self.near_mog_door() {
+            self.open_mogdoor();
+            return;
+        }
+        // CROSS: talk to an NPC or a door, check a player or a monster.
+        if tap(button::CROSS)
+            && let Some(t) = self.target
+        {
+            if self.talks_to(t) {
+                self.talk(t);
+            } else {
+                self.open_actmenu();
+            }
+        } else if tap(button::CROSS) && self.event.is_none() {
+            self.open_actmenu();
+        }
+    }
+
+    /// What the action menu knows of the target.
+    fn target_info(&self) -> super::actions::TargetInfo {
+        let id = self.target;
+        let a = id.and_then(|t| self.actors.get(&t));
+        super::actions::TargetInfo {
+            id,
+            me: id.is_some() && id == Some(self.my_id()),
+            hostile: a.is_some_and(|a| a.mob),
+            npc: a.is_some_and(|a| a.kind == EntityKind::Npc && !a.mob),
+        }
+    }
+
+    /// The lists' view of us; None before the tables are in.
+    fn known(&self) -> Option<super::actions::Known<'_>> {
+        let ((main, sub), status) = (self.jobs?, self.me.as_ref()?.motion.status);
+        let (mp, tp) = self.vitals.map_or((0, 0), |v| (v.1, v.2));
+        Some(super::actions::Known {
+            acts: self.acts.as_deref()?,
+            names: self.names.as_deref().map(|n| n as &dyn dat::names::NameSource),
+            spells: &self.spells_known,
+            commands: &self.commands_known,
+            main,
+            sub,
+            mp,
+            tp,
+            status,
+            pet: self.pet,
+            spell_recast: &self.spell_recast,
+            ability_recast: &self.ability_recast,
+            recasts_seen: self.recasts_seen,
+        })
+    }
+
+    /// CROSS on a target that is not an NPC, or on nothing: the action menu (FUN_10127790).
+    fn open_actmenu(&mut self) {
+        let status = self.me.as_ref().map_or(0, |m| m.motion.status);
+        let items: Vec<u8> = super::actions::commands(&self.target_info(), status)
+            .into_iter()
+            .filter(|&c| c != 0x15 && c != cmd_call_help())
+            .collect();
+        log::info!("action menu: {:?}", items);
+        self.actmenu = Some(super::actions::Menu::new(items));
+    }
+
+    /// The action menu's rows now: (text, usable) per row of the shown screen, and its title.
+    fn actmenu_rows(&self) -> (String, Vec<(String, bool)>) {
+        use super::actions::{self as act, Screen};
+        let Some(m) = &self.actmenu else { return (String::new(), Vec::new()) };
+        let k = self.known();
+        match &m.top().0 {
+            Screen::Commands(items) => {
+                let title = match self.target.and_then(|t| self.actors.get(&t)) {
+                    Some(a) => self.shown_name(a).to_string(),
+                    None if self.target.is_some() => self.my_name.clone(),
+                    None => "Commands".into(),
+                };
+                let ready = |c: u8| match c {
+                    cmd::MAGIC => k.as_ref().is_some_and(|k| !k.magic_cats().is_empty()),
+                    7 => k.as_ref().is_some_and(|k| !k.ability_cats().is_empty()),
+                    0x19 => k.as_ref().is_some_and(|k| !k.spell_rows(8).is_empty()),
+                    _ => act::command_done(c),
+                };
+                (title, items.iter().map(|&c| (act::command_name(c).to_string(), ready(c))).collect())
+            }
+            Screen::Cats(magic, cats) => {
+                let name = |t: u16| if *magic { act::magic_type_name(t) } else { act::ability_type_name(t) };
+                let title = if *magic { "Magic" } else { "Abilities" };
+                (title.into(), cats.iter().map(|&t| (name(t).to_string(), true)).collect())
+            }
+            Screen::Target(spell, id, to) => {
+                let title = match &k {
+                    Some(k) if *spell => k.spell_name(*id),
+                    Some(k) => k.ability_name(*id),
+                    None => String::new(),
+                };
+                let me = self.my_id();
+                let rows = to
+                    .iter()
+                    .map(|&t| {
+                        let name = match self.actors.get(&t) {
+                            _ if t == me => format!("{} (you)", self.my_name),
+                            Some(a) => self.shown_name(a).to_string(),
+                            None => format!("{t:#x}"),
+                        };
+                        (name, true)
+                    })
+                    .collect();
+                (format!("{title}: on whom?"), rows)
+            }
+            Screen::List(spells, ty, rows) => {
+                let title = if *spells { act::magic_type_name(*ty) } else { act::ability_type_name(*ty) };
+                let rows = match &k {
+                    Some(k) => rows.iter().map(|&id| k.row(*spells, id)).collect(),
+                    None => Vec::new(),
+                };
+                (title.into(), rows)
+            }
+        }
+    }
+
+    /// The action menu's buttons: D-pad moves (left / right by 5), CROSS picks, CIRCLE goes back and closes it from
+    /// the commands.
+    fn actmenu_buttons(&mut self, tap: &dyn Fn(u32) -> bool) {
+        use super::actions::Screen;
+        let n = self.actmenu_rows().1.len();
+        let Some(m) = &mut self.actmenu else { return };
+        let c = m.cursor();
+        let step = |c: &mut usize, by: isize| *c = (*c as isize + by).rem_euclid(n.max(1) as isize) as usize;
+        if tap(button::UP) {
+            step(c, -1);
+        }
+        if tap(button::DOWN) {
+            step(c, 1);
+        }
+        if tap(button::LEFT) {
+            step(c, -5);
+        }
+        if tap(button::RIGHT) {
+            step(c, 5);
+        }
+        if tap(button::CIRCLE) {
+            m.stack.pop();
+            if m.stack.is_empty() {
+                self.actmenu = None;
+            }
+            return;
+        }
+        if !tap(button::CROSS) {
+            return;
+        }
+        let (screen, at) = m.top().clone();
+        match screen {
+            Screen::Commands(items) => {
+                let Some(&c) = items.get(at) else { return };
+                self.command(c);
+            }
+            Screen::Cats(magic, cats) => {
+                let Some(&ty) = cats.get(at) else { return };
+                let Some(k) = self.known() else { return };
+                let rows = if magic { k.spell_rows(ty) } else { k.ability_rows(ty) };
+                if let Some(m) = &mut self.actmenu {
+                    m.stack.push((Screen::List(magic, ty, rows), 0));
+                }
+            }
+            Screen::List(true, _, rows) => {
+                if let Some(&s) = rows.get(at) {
+                    self.use_action(true, s, false);
+                }
+            }
+            Screen::Target(spell, id, to) => {
+                if let Some(&t) = to.get(at) {
+                    self.send_action(spell, id, t);
+                }
+            }
+            Screen::List(false, _, rows) => {
+                let Some(&i) = rows.get(at) else { return };
+                let sub = self.acts.as_ref().and_then(|a| a.abilities.get(i as usize)).map_or(0, |a| a.sub);
+                // A row opening a sub-list (Phantom Roll, Rune Enchantment, Blood Pact: Rage...).
+                if sub != 0 {
+                    let rows = self.known().map(|k| k.sub_rows(sub)).unwrap_or_default();
+                    if let Some(m) = &mut self.actmenu {
+                        m.stack.push((Screen::List(false, sub as u16, rows), 0));
+                    }
+                } else {
+                    self.use_action(false, i, false);
+                }
+            }
+        }
+    }
+
+    /// A command row (combat.rs choose).
+    fn command(&mut self, c: u8) {
+        use super::actions::Screen;
+        let Some(k) = self.known() else { return };
+        let push = |w: &mut Self, s: Screen| {
+            if let Some(m) = &mut w.actmenu {
+                m.stack.push((s, 0));
+            }
+        };
+        match c {
+            cmd::MAGIC => {
+                let cats = k.magic_cats();
+                if cats.is_empty() {
+                    self.refuse(0x57);
+                } else {
+                    push(self, Screen::Cats(true, cats));
+                }
+            }
+            7 => {
+                let cats = k.ability_cats();
+                push(self, Screen::Cats(false, cats));
+            }
+            0x19 => {
+                let rows = k.spell_rows(8);
+                push(self, Screen::List(true, 8, rows));
+            }
+            cmd::ATTACK | cmd::SWITCH_TARGET => {
+                self.actmenu = None;
+                match self.target {
+                    Some(t) if self.attackable(t) => self.attack(t),
+                    _ => self.print("Target a monster first.", [0x80, 0x80, 0x80, 0x80]),
+                }
+            }
+            cmd::DISENGAGE => {
+                self.actmenu = None;
+                self.disengage();
+            }
+            0xa | cmd::CHECK => {
+                self.actmenu = None;
+                self.check();
+            }
+            0xf => {
+                self.actmenu = None;
+                if let Some(me) = &self.me {
+                    let _ = self.net.commands.send(NetCommand::Act { target: me.id, index: me.index, action: 0x12 });
+                }
+            }
+            _ => self
+                .print(&format!("{}: not on the Vita yet.", super::actions::command_name(c)), [0x80, 0x80, 0x80, 0x80]),
+        }
+    }
+
+    /// A group 7 refusal line (textcmd.rs refuse).
+    fn refuse(&mut self, id: usize) {
+        let line = self.battle.as_ref().and_then(|b| b.group7(id));
+        log::info!("refused: group 7 {id:#x} {line:?}");
+        if let Some(l) = line {
+            self.print(&l, [0xff, 0x90, 0x90, 0xff]);
+        }
+    }
+
+    /// A spell or ability chosen: refused by its check, else sent to its one possible target, or a choice between
+    /// the target and us (`direct`: a typed line, which takes the first).
+    fn use_action(&mut self, spell: bool, id: u16, direct: bool) {
+        let Some(k) = self.known() else { return };
+        let check = if spell { k.spell_check(id) } else { k.ability_check(id) };
+        if let Some(m) = check {
+            self.refuse(m);
+            return;
+        }
+        let bits = if spell {
+            k.acts.spell(id).map_or(0, |r| r.targets)
+        } else {
+            k.acts.abilities.get(id as usize).map_or(0, |a| a.targets)
+        };
+        let to = super::actions::candidates(bits, &self.target_info(), self.my_id());
+        match to.len() {
+            0 => self.print("Choose a target for that first.", [0x80, 0x80, 0x80, 0x80]),
+            1 => self.send_action(spell, id, to[0]),
+            _ if direct => self.send_action(spell, id, to[0]),
+            _ => {
+                if let Some(m) = &mut self.actmenu {
+                    m.stack.push((super::actions::Screen::Target(spell, id, to), 0));
+                }
+            }
+        }
+    }
+
+    /// Magic: c2s 0x01A category 3 with the spell id (textcmd.rs magic); weapon skills (table 0..0x1ff) category 7
+    /// with the id, job abilities and pet commands category 9 with id - 0x200 (weapon_skill / ability).
+    fn send_action(&mut self, spell: bool, id: u16, t: u32) {
+        let index =
+            if t == self.my_id() { self.me.as_ref().map(|m| m.index) } else { self.actors.get(&t).map(|a| a.index) };
+        let Some(index) = index else { return };
+        let Some(k) = self.known() else { return };
+        let (category, param, name) = if spell {
+            (3, id as u32, k.spell_name(id))
+        } else {
+            let Some(a) = k.acts.abilities.get(id as usize) else { return };
+            let (c, p) = if a.id < 0x200 { (7, a.id as u32) } else { (9, (a.id - 0x200) as u32) };
+            (c, p, k.ability_name(id))
+        };
+        log::info!(
+            "{name} ({}, category {category}, param {param}) on {t:#x}",
+            if spell { "spell" } else { "ability" }
+        );
+        self.actmenu = None;
+        let body = super::actions::act_body(t, index, category, param);
+        let _ = self.net.commands.send(NetCommand::Packet { id: 0x01A, body });
+    }
+
+    /// /ma, /ja, /ws, /pet "Name" [<t> | <me>]: the named spell or ability among those known (textcmd.rs magic /
+    /// ability / weapon_skill; the target as the menu picks it unless <me>).
+    fn typed_action(&mut self, verb: &str, rest: &str) {
+        let rest = rest.trim();
+        let (name, me) = match rest.rfind('<') {
+            Some(i) => (rest[..i].trim(), rest[i..].eq_ignore_ascii_case("<me>")),
+            None => (rest, false),
+        };
+        let name = name.trim_matches('"').trim();
+        if me {
+            self.set_target(Some(self.my_id()));
+        }
+        let Some(k) = self.known() else { return };
+        let found = if matches!(verb, "ma" | "magic" | "nin" | "ninjutsu" | "so" | "song") {
+            k.spell_rows(0)
+                .into_iter()
+                .chain(k.spell_rows(8))
+                .find(|&s| k.spell_name(s).eq_ignore_ascii_case(name))
+                .map(|s| (true, s))
+        } else {
+            [1u16, 3, 2]
+                .into_iter()
+                .flat_map(|t| k.ability_rows(t))
+                .chain((6u8..0x18).flat_map(|t| k.sub_rows(t)))
+                .find(|&i| k.ability_name(i).eq_ignore_ascii_case(name))
+                .map(|i| (false, i))
+        };
+        match found {
+            Some((true, s)) => self.use_action(true, s, true),
+            Some((false, i)) => self.use_action(false, i, true),
+            None => self.print(&format!("/{verb}: \"{name}\" is not one you know."), [0x80, 0x80, 0x80, 0x80]),
+        }
+    }
+
+    /// We stand within talk range of the Mog House's door.
+    fn near_mog_door(&self) -> bool {
+        let (Some(me), Some(door)) = (&self.me, self.zone.as_ref().and_then(|z| z.mog_door)) else { return false };
+        self.myroom.is_some() && (me.drawn - door).length() <= event::TALK_RANGE
+    }
+
+    /// c2s 0x05E 'zmrq' mode 0 (FUN_1008aec0, client/mod.rs leave_room): LSB re-zones us to the area we entered from.
+    fn leave_room(&mut self, mode: u8) {
+        let Some(r) = self.myroom else { return };
+        if self.event.is_some() || self.leave_at.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) {
+            return;
+        }
+        let bit = myroom::exit_bit(&r);
+        log::info!("leaving the Mog House (exit bit {bit}, mode {mode:#x})");
+        self.print("Leaving the Mog House...", [0x80, 0x80, 0x80, 0x80]);
+        self.leave_at = Some(Instant::now());
+        let _ = self.net.commands.send(NetCommand::MyRoomExit { bit, mode });
+    }
+
+    /// LAB_101d6040 (client/mod.rs open_mogdoor): the exit menu when the house has an exit bit, else straight out.
+    /// "Change floors" only when 2F is unlocked (s2c 0x067); the Garden is always offered: its key item is the
+    /// server's to check (LSB refuses an exit it does not allow, and turns a disabled Garden
+    /// into the area entered from).
+    fn open_mogdoor(&mut self) {
+        let Some(r) = self.myroom else { return };
+        let bit = myroom::exit_bit(&r);
+        let zone = self.zone.as_ref().map(|z| z.id);
+        if bit == 0 {
+            // LSB sends no exit bit until the nation's exit quest sets it (0x00A GetMogHouseLeavingFlag, mhflag).
+            self.menu = Some(Menu::new(Page::LeaveRoom { city: myroom::in_city(zone) }));
+            return;
+        }
+        // +0x1a (client/mod.rs open_mogdoor): our own house, in a city with floors, 2F unlocked (LSB: mhflag 0x20).
+        let floors = myroom::in_city(zone) && self.mh.0 == 0 && myroom::has_floors(&r) && self.mh.1;
+        self.mogdoor = Some(myroom::Menu { bit, sel: 0, list: false, floors, garden: true, floor: r.floor });
+    }
+
+    /// The door menu's title (group 9 0x45) and rows (client/mod.rs mogdoor_rows): the four choices, or the areas.
+    fn mogdoor_rows(&self) -> (String, Vec<(String, [u8; 4])>) {
+        let g9 = |id: usize| self.battle.as_ref().and_then(|b| b.group9(id)).unwrap_or_default();
+        let Some(m) = &self.mogdoor else { return (String::new(), Vec::new()) };
+        let rows = if m.list {
+            myroom::areas(m.bit).iter().map(|&z| (self.area(z), WHITE)).collect()
+        } else {
+            myroom::ROWS
+                .iter()
+                .enumerate()
+                .map(|(k, &(_, id))| (g9(id), if k == 2 && !m.floors { [128, 128, 128, 255] } else { WHITE }))
+                .collect()
+        };
+        (g9(0x45), rows)
+    }
+
+    /// The door menu's buttons: D-pad moves, CROSS picks (FUN_101d6540), CIRCLE goes back or closes.
+    fn mogdoor_buttons(&mut self, tap: &dyn Fn(u32) -> bool) {
+        let Some(m) = &mut self.mogdoor else { return };
+        let n = m.rows().max(1);
+        if tap(button::UP) {
+            m.sel = (m.sel + n - 1) % n;
+        }
+        if tap(button::DOWN) {
+            m.sel = (m.sel + 1) % n;
+        }
+        if tap(button::CIRCLE) && m.back() {
+            self.mogdoor = None;
+            return;
+        }
+        if !tap(button::CROSS) {
+            return;
+        }
+        match m.pick() {
+            myroom::Pick::Close => self.mogdoor = None,
+            myroom::Pick::Exit(mode) => {
+                self.mogdoor = None;
+                self.leave_room(mode);
+            }
+            myroom::Pick::Refused(id) => {
+                if let Some(line) = id.and_then(|id| self.battle.as_ref().and_then(|b| b.group9(id))) {
+                    self.print(&line, [0x80, 0x80, 0x80, 0x80]);
+                }
+            }
+            myroom::Pick::None => {}
+        }
+    }
+
+    /// An NPC (id high byte 1, not the Mog House door 0x1000000), not a monster (target.rs talks_to).
+    fn talks_to(&self, id: u32) -> bool {
+        id >> 24 == 1 && id != 0x0100_0000 && self.actors.get(&id).is_some_and(|a| a.kind == EntityKind::Npc && !a.mob)
+    }
+
+    /// c2s 0x01A action 0 (Talk) on the target; the server answers with an event or a zone line (client/event.rs
+    /// talk_with).
+    fn talk(&mut self, id: u32) {
+        let Some(a) = self.actors.get(&id) else { return };
+        let me = self.me.as_ref().map_or(Vec3::ZERO, |m| m.drawn);
+        if a.index == 0 || matches!(a.motion.status, 2 | 3) || self.event.is_some() || self.event_pending.is_some() {
+            return;
+        }
+        // Not while mounted (talk_with: FUN_101cbe50's refusal; run 015's door talks on a chocobo went unanswered).
+        if self.me.as_ref().is_some_and(|m| matches!(m.motion.status, 5 | 0x55)) {
+            self.print("You cannot do that while mounted. (SQUARE dismounts.)", [0x80, 0x80, 0x40, 0x80]);
+            return;
+        }
+        if (a.drawn - me).length() > event::TALK_RANGE {
+            self.print("Target out of range.", [0x80, 0x80, 0x80, 0x80]);
+            return;
+        }
+        log::info!(
+            "talk: {} ({id:#x}, index {:#x}){}",
+            self.shown_name(a),
+            a.index,
+            if a.door != 0 { ", a door" } else { "" }
+        );
+        let _ = self.net.commands.send(NetCommand::Act { target: id, index: a.index, action: 0 });
+    }
+
+    /// The name shown for an actor: doors and other hidden names (a leading '_') as "Door" or nothing.
+    fn shown_name<'a>(&self, a: &'a Actor) -> &'a str {
+        if a.name.starts_with('_') || a.name.is_empty() { if a.door != 0 { "Door" } else { "" } } else { &a.name }
+    }
+
+    /// A door's state into the collision (client/doors.rs): 8 / 0x1a / 0x1d open and let us through, 9 / 0x1b /
+    /// 0x1e / 0x2e close; 0x2d opens but stays solid. A door first seen in another state is closed.
+    fn door_state(&mut self, id: u32) {
+        let Some(a) = self.actors.get_mut(&id) else { return };
+        let s = a.motion.status;
+        if a.door == 0 || a.door_state == Some(s) {
+            return;
+        }
+        let first = a.door_state.is_none();
+        let solid = door_solid(s, first);
+        a.door_state = Some(s);
+        let door = a.door;
+        let Some(z) = &self.zone else { return };
+        if let Some(solid) = solid {
+            z.ground.set_door(door, solid);
+            log::info!("door {door:#x} ({}): state {s:#x}, {}", a.name, if solid { "closed" } else { "open" });
+        }
+        // The swing (client/doors.rs update): at first sight the instant pose, then open / clos on each change.
+        let opens = matches!(s, 8 | 0x1a | 0x1d | 0x2d);
+        let shuts = matches!(s, 9 | 0x1b | 0x1e | 0x2e);
+        let name = match (first, opens) {
+            (true, true) => "into",
+            (true, false) => "intc",
+            (false, true) => "open",
+            (false, false) if shuts => "clos",
+            _ => return,
+        };
+        let now = self.ticks();
+        let played = self.swings.play(&z.scripts, door, name, now)
+            || (first && opens && self.swings.play(&z.scripts, door, "open", now));
+        if !first && !played && (z.gpu.has_door(door) || z.sub.as_ref().is_some_and(|s| s.gpu.has_door(door))) {
+            log::info!("door {door:#x}: no {name} scheduler");
+        }
+    }
+
+    /// The world's clock in 60 Hz ticks (door swings).
+    fn ticks(&self) -> f32 {
+        self.started.elapsed().as_secs_f32() * 60.0
+    }
+
+    /// c2s 0x01A action 0x14 once the zone and we are in (client/mod.rs res_rdy).
+    fn send_res_rdy(&mut self) {
+        let Some(me) = &self.me else { return };
+        if self.res_rdy.sent || self.zone.is_none() {
+            return;
+        }
+        let since = *self.res_rdy.since.get_or_insert_with(Instant::now);
+        let ticks = since.elapsed().as_secs_f32() * 60.0;
+        let r = &self.res_rdy;
+        let go = if self.myroom.is_some() {
+            ticks >= 20.0
+        } else {
+            r.kings.len() >= r.send_count as usize || ticks >= 600.0
+        };
+        if go {
+            log::info!(
+                "0x01A SendResRdy sent after {:.0} ticks ({} of {} king actors)",
+                ticks,
+                r.kings.len(),
+                r.send_count
+            );
+            let body = crate::client::net::action_body(me.id, me.index, 0x14);
+            let _ = self.net.commands.send(NetCommand::Packet { id: 0x01A, body });
+            self.res_rdy.sent = true;
+        }
+    }
+
+    /// Every door's box as its last state has it, on a ground just swapped in (client/doors.rs reapply).
+    fn reapply_doors(&self) {
+        let Some(z) = &self.zone else { return };
+        for a in self.actors.values().filter(|a| a.door != 0) {
+            if let Some(solid) = a.door_state.and_then(|s| door_solid(s, false)) {
+                z.ground.set_door(a.door, solid);
+            }
+        }
+    }
+
+    /// FUN_10178a20 / FUN_101787c0 each frame (client/mod.rs update_sub_area): the sub-area trigger under us loads
+    /// its interior (building's walls and collision) off this thread, or one for id 0 unloads it.
+    fn update_sub_area(&mut self) {
+        let Some(feet) = self.me.as_ref().map(|m| m.pos) else { return };
+        let Some(z) = self.zone.as_mut() else { return };
+        if z.subs.is_empty() {
+            return;
+        }
+        if let Some((id, rx)) = &z.sub_loading {
+            let id = *id;
+            let r = match rx.try_recv() {
+                Ok(r) => r,
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!("its thread ended")),
+            };
+            z.sub_loading = None;
+            match r {
+                Ok(l) => {
+                    // The budget pass: each step's time (sub-area timing line below).
+                    let t = Instant::now();
+                    l.ground.keep_body(&z.ground);
+                    let t_keep = t.elapsed();
+                    // The ground in use goes before the interior's meshes come: the two at once is the peak.
+                    drop(std::mem::replace(&mut z.ground, l.ground));
+                    let t_drop = t.elapsed();
+                    z.scripts.extend(l.scripts);
+                    z.ground_keys = l.keys;
+                    let (mut t_up, mut t_scene) = (t_drop, t_drop);
+                    let t_old;
+                    match l.scene {
+                        Some(scene) => {
+                            let gpu = ZoneGpu::upload_with(&scene, Some(z.gpu.textures()));
+                            t_up = t.elapsed();
+                            drop(scene);
+                            t_scene = t.elapsed();
+                            let (tex, models, placed) = gpu.sizes();
+                            let extent = gpu.extent();
+                            // The interior before it (if any) goes here: its GL objects deleted.
+                            z.sub = Some(Sub { id, gpu, extent, lamps: l.lamps });
+                            t_old = t.elapsed();
+                            log::info!(
+                                "sub-area {id} in (zone {}): on the GPU in {:.2?}: {models} models, {placed} placements, {:.1} MiB of textures; {}",
+                                z.id,
+                                t.elapsed(),
+                                tex as f64 / 1048576.0,
+                                super::heap_line()
+                            );
+                        }
+                        None => {
+                            let was = z.sub.take().map(|s| s.id);
+                            t_old = t.elapsed();
+                            log::info!("sub-area {was:?} out: the zone's ground is back; {}", super::heap_line());
+                        }
+                    }
+                    let _ = self.net.commands.send(NetCommand::SubMap { state: 1, id: id as u16 });
+                    let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+                    let t_log = t.elapsed();
+                    self.reapply_doors();
+                    log::info!(
+                        "sub-area {id} timing, swap (ms, cumulative): keep_body {:.1}, old ground freed {:.1}, upload {:.1}, scene freed {:.1}, old interior freed {:.1}, logged {:.1}, doors {:.1}",
+                        ms(t_keep),
+                        ms(t_drop),
+                        ms(t_up),
+                        ms(t_scene),
+                        ms(t_old),
+                        ms(t_log),
+                        ms(t.elapsed())
+                    );
+                    return;
+                }
+                Err(e) => log::warn!("sub-area {id}: {e:#}"),
+            }
+            self.reapply_doors();
+            return;
+        }
+        let Some(want) = dat::zone::sub_area_at(&z.subs, feet.to_array()) else {
+            z.sub_refused = None;
+            return;
+        };
+        let current = z.sub.as_ref().map(|s| s.id);
+        let unload = want == 0 && current.is_some();
+        if !unload && (want == 0 || current == Some(want) || !dat::zone::declares_sub_area(&z.subs, want)) {
+            return;
+        }
+        if z.sub_refused == Some(want) {
+            return;
+        }
+        let t = Instant::now();
+        let Some(collision) = z.collision.clone() else { return };
+        // The PS2's way (EmergencyCreateMcb): no load without room for it. Here: say so, and stay as we are.
+        let need = merge_mib(collision.idx.len());
+        let room = heap_room(need);
+        let t_room = t.elapsed();
+        if !room {
+            log::warn!("sub-area {want}: needs {need:.1} MiB more heap, not loaded; {}", super::heap_line());
+            z.sub_refused = Some(want);
+            self.print("Not enough memory to load this area.", [0x80, 0x80, 0x40, 0x80]);
+            return;
+        }
+        log::info!(
+            "sub-area {want} {} (zone {}); {}",
+            if unload { "unloading" } else { "loading" },
+            z.id,
+            super::heap_line()
+        );
+        let t_logged = t.elapsed();
+        // FUN_10176dd0(0): every door box solid while a trigger's load runs.
+        z.ground.close_all_doors();
+        let t_doors = t.elapsed();
+        let (tx, rx) = channel();
+        let (index, keys, zone_keys) = (self.index.clone(), self.keys.clone(), z.light_keys.clone());
+        let spawned = std::thread::Builder::new().name("sub-area".into()).stack_size(1 << 20).spawn(move || {
+            super::sys::pin("sub-area", 0b110);
+            let r = if want == 0 {
+                Ok(SubLoaded {
+                    scene: None,
+                    ground: Ground::from_collision(&collision, &zone_keys),
+                    scripts: Default::default(),
+                    lamps: Vec::new(),
+                    keys: zone_keys,
+                })
+            } else {
+                load_sub(&index, &keys, want, &collision, &zone_keys)
+            };
+            let _ = tx.send(r);
+        });
+        let t_spawn = t.elapsed();
+        let ms = |d: Duration| d.as_secs_f64() * 1000.0;
+        log::info!(
+            "sub-area {want} timing, start (ms, cumulative): heap check {:.1}, logged {:.1}, doors closed {:.1}, thread spawned {:.1}",
+            ms(t_room),
+            ms(t_logged),
+            ms(t_doors),
+            ms(t_spawn)
+        );
+        match spawned {
+            Ok(_) => z.sub_loading = Some((want, rx)),
+            Err(e) => {
+                log::warn!("sub-area {want}: no thread: {e}");
+                self.reapply_doors();
+            }
+        }
+    }
+
+    /// The server's zone lines (s2c 0x036 talk, 0x02A, 0x027, 0x043, 0x03B): the zone's dialogue text into the log
+    /// (client/event.rs zone_text, without its event window for 0x03B).
+    fn zone_text(&mut self, t: &ZoneText) {
+        let Some(zone) = self.zone.as_ref().map(|z| z.id) else { return };
+        // The zone's dialogue read at zone-in (event::Files; a read here on the first line cost 191 ms, run 043).
+        let files = self.files_for(zone);
+        let id = (t.mes & 0x7fff) as u32;
+        let Some(raw) = files.dialog.as_ref().and_then(|d| d.raw(id)) else {
+            log::info!("zone text {id} is not in zone {zone}'s dialogue");
+            return;
+        };
+        let named = t.mes & 0x8000 == 0;
+        let entity = self.actors.get(&t.actor).filter(|a| a.index == t.index);
+        let entity_name = entity.map(|a| self.shown_name(a).to_string());
+        let by_name = !t.name.is_empty() && (t.actor == 0 || !named);
+        let speaker =
+            if by_name || entity_name.is_none() { t.name.clone() } else { entity_name.clone().unwrap_or_default() };
+        let speaker_female = if t.actor == self.my_id() {
+            matches!(self.my_race, 2 | 4 | 6 | 7)
+        } else {
+            entity.is_some_and(|a| a.female)
+        };
+        let prefix = match t.packet {
+            0x027 if named && !t.name2.is_empty() => t.name2.clone(),
+            0x027 if named => t.strings.first().cloned().unwrap_or_default(),
+            _ if named || by_name => speaker.clone(),
+            _ => String::new(),
+        };
+        let ctx = crate::dat::dialog::Ctx {
+            player: self.my_name.clone(),
+            speaker,
+            num: t.num,
+            g: self.event_mem.g.map(|v| v as i32),
+            strings: t.strings.clone(),
+            female: matches!(self.my_race, 2 | 4 | 6 | 7),
+            actors: (t.packet != 0x027).then_some([speaker_female; 2]),
+            msg_name: if t.packet == 0x027 { String::new() } else { entity_name.unwrap_or_else(|| t.name.clone()) },
+            slots: self.event_mem.names,
+            me: self.my_id(),
+            names: self.names.clone().map(|n| n as Arc<dyn dat::names::NameSource>),
+            ..Default::default()
+        };
+        let e = crate::dat::dialog::expand(&raw, &ctx);
+        // The log mode: Type below 8 by table 0x1035b944, else 0; a 1f code in the text overrides it.
+        const MODES: [u8; 8] = [0x8e, 0xa1, 0x90, 0x91, 0x92, 0xa1, 0x94, 0x95];
+        let mode = e.mode.unwrap_or(MODES.get(t.kind as usize).copied().unwrap_or(0));
+        let colour = self.battle.as_ref().map_or([0x80; 4], |bt| bt.colour_in(mode, &self.cfg));
+        for (k, l) in e.lines.iter().enumerate() {
+            let text = dat::font::decode_sjis(l);
+            let text = if k == 0 && !prefix.is_empty() { format!("{prefix} : {text}") } else { text };
+            self.print(&text, colour);
+        }
+    }
+
+    /// Where an entity (or we) stands, by the server, and its direction byte (the event host's place).
+    fn place_of(&self, id: u32) -> Option<([f32; 3], u8)> {
+        if id == self.my_id() {
+            return self.me.as_ref().map(|m| (m.pos.to_array(), m.dir));
+        }
+        self.actors.get(&id).map(|a| (a.target.to_array(), a.dir))
+    }
+
+    /// Starts an event the server asked for once the zone is here (ending at once one the zone's file has no script
+    /// for), then runs the one going: its packets out, its lines into the log.
+    fn run_event(&mut self, dt: f32) {
+        if self.event.is_none()
+            && self.zone.is_some()
+            && let Some(s) = self.event_pending.take()
+        {
+            let zone = self.zone.as_ref().map_or(s.zone, |z| z.id);
+            let files = self.files_for(event::file_zone(&s, zone));
+            // Speakers not spawned near us (a house's owner behind its door): the zone's NPC list, as client/event.rs.
+            let names = |id: u32| {
+                self.actors
+                    .get(&id)
+                    .map(|a| self.shown_name(a).to_string())
+                    .filter(|n| !n.is_empty())
+                    .or_else(|| self.npc_names.get(&id).cloned())
+            };
+            let place = |id: u32| self.place_of(id);
+            let who = event::Who {
+                me: self.my_id(),
+                my_name: &self.my_name,
+                female: matches!(self.my_race, 2 | 4 | 6 | 7),
+                name: &names,
+                place: &place,
+            };
+            let names = self.names.clone().map(|n| n as Arc<dyn dat::names::NameSource>);
+            let t = Instant::now();
+            let started = Event::start(&files, s.clone(), zone, self.event_mem.clone(), names, &who);
+            log::info!("event {:#x}: started in {:.1} ms", s.event, t.elapsed().as_secs_f64() * 1000.0);
+            match started {
+                Some(e) => {
+                    log::info!("event {:#x} running", s.event);
+                    self.event = Some(e);
+                }
+                None => {
+                    let _ = self.net.commands.send(NetCommand::EventEnd {
+                        target: s.target,
+                        index: s.index,
+                        option: 0,
+                        zone: s.zone,
+                        event: s.event,
+                        mode: 0,
+                    });
+                }
+            }
+        }
+        let Some(mut e) = self.event.take() else { return };
+        let (sends, lines, done) = {
+            // Speakers not spawned near us (a house's owner behind its door): the zone's NPC list, as client/event.rs.
+            let names = |id: u32| {
+                self.actors
+                    .get(&id)
+                    .map(|a| self.shown_name(a).to_string())
+                    .filter(|n| !n.is_empty())
+                    .or_else(|| self.npc_names.get(&id).cloned())
+            };
+            let place = |id: u32| self.place_of(id);
+            let who = event::Who {
+                me: self.my_id(),
+                my_name: &self.my_name,
+                female: matches!(self.my_race, 2 | 4 | 6 | 7),
+                name: &names,
+                place: &place,
+            };
+            e.tick(dt, &who)
+        };
+        for c in sends {
+            let _ = self.net.commands.send(c);
+        }
+        let colour = self.battle.as_ref().map_or([0x80; 4], |bt| bt.colour_in(0x96, &self.cfg));
+        for l in lines {
+            self.print(&l, colour);
+        }
+        if done {
+            log::info!("event {:#x} done", e.start.event);
+            self.event_mem = e.memory();
+        } else {
+            self.event = Some(e);
+        }
+    }
+
+    /// What can be targeted now, nearest first: a character with a name plate (not an object, not
+    /// untargetable), within TARGET_FAR of us, on the screen and not behind the zone's walls.
+    fn candidates(&self, vp: &Mat4, eye: Vec3) -> Vec<u32> {
+        let Some(me) = &self.me else { return Vec::new() };
+        let zone = self.zone.as_ref();
+        let mut v: Vec<(f32, u32)> = self
+            .actors
+            .iter()
+            .filter_map(|(&id, a)| {
+                // Doors have no model (and a hidden name), but are targets: the desktop's candidate test has no name
+                // test, only the plate does.
+                let door = a.door != 0;
+                let m = self.model(&a.look);
+                if a.untargetable || a.target_off {
+                    return None;
+                }
+                if !door {
+                    let m = m.as_ref()?;
+                    if a.name.is_empty() || a.name.starts_with('_') || a.no_plate || a.object || !m.shown {
+                        return None;
+                    }
+                }
+                let d = (a.drawn - me.drawn).length();
+                let mid = match &m {
+                    Some(m) if !door => a.drawn.lerp(head_of(m, a.drawn, a.motion.graph_size), 0.5),
+                    _ => a.drawn + Vec3::new(0.0, -1.0, 0.0),
+                };
+                // A door's own box is in the way of its middle: allow for it.
+                let slack = if door { 2.0 } else { 0.5 };
+                if d > TARGET_FAR
+                    || to_screen(vp, mid, 1.0).is_none()
+                    || zone.and_then(|z| z.ground.cam_ray(eye, mid)).is_some_and(|hit| (hit - mid).length() > slack)
+                {
+                    return None;
+                }
+                Some((d, id))
+            })
+            .collect();
+        v.sort_by(|a, b| a.0.total_cmp(&b.0));
+        v.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// The next (`step` 1) or previous (-1) target from the current one; the nearest when there is none.
+    fn cycle_target(&mut self, vp: &Mat4, eye: Vec3, step: isize) {
+        let c = self.candidates(vp, eye);
+        if c.is_empty() {
+            return;
+        }
+        let next = match self.target.and_then(|t| c.iter().position(|&x| x == t)) {
+            Some(i) => c[(i as isize + step).rem_euclid(c.len() as isize) as usize],
+            None => c[0],
+        };
+        self.set_target(Some(next));
+    }
+
+    /// A scripted run's `target <name>`: the nearest actor of that name, whatever the view; "none" clears.
+    fn target_named(&mut self, name: &str) {
+        let me = self.me.as_ref().map_or(Vec3::ZERO, |m| m.drawn);
+        let id = self
+            .actors
+            .iter()
+            .filter(|(_, a)| a.name.eq_ignore_ascii_case(name))
+            .min_by(|a, b| (a.1.drawn - me).length().total_cmp(&(b.1.drawn - me).length()))
+            .map(|(&id, _)| id);
+        if id.is_none() && !name.eq_ignore_ascii_case("none") {
+            log::warn!("autotest: no actor named {name:?}");
+        }
+        self.set_target(id);
+    }
+
+    /// The target, and the server's cursor target (c2s 0x015's ActIndex).
+    fn set_target(&mut self, id: Option<u32>) {
+        if self.target == id {
+            return;
+        }
+        self.target = id;
+        let index = id.and_then(|id| self.actors.get(&id)).map_or(0, |a| a.index);
+        if let Some(a) = id.and_then(|id| self.actors.get(&id)) {
+            log::info!(
+                "target: {} ({:#x}, index {:#x}, hp {}%{})",
+                a.name,
+                id.unwrap_or(0),
+                a.index,
+                a.hpp,
+                if a.door != 0 { format!(", door {:#x}", a.door) } else { String::new() }
+            );
+        } else {
+            log::info!("target: none");
+        }
+        if let Ok(mut me) = self.net.me.lock() {
+            me.target = index;
+        }
+    }
+
+    /// /check on the target: a monster or a player (combat.rs check); the answer is a battle message.
+    fn check(&mut self) {
+        let Some(id) = self.target else { return };
+        let Some(a) = self.actors.get(&id) else { return };
+        if a.kind == EntityKind::Player || a.mob {
+            log::info!("check: {}", a.name);
+            let _ = self.net.commands.send(NetCommand::Check { target: id, index: a.index, kind: 0 });
+        }
+    }
+
+    /// A name's colour: players white, NPCs green, monsters yellow unclaimed, red claimed by us, purple by others.
+    fn name_colour(&self, a: &Actor) -> [u8; 4] {
+        match a.kind {
+            EntityKind::Player => WHITE,
+            EntityKind::Npc if a.mob => match a.claim {
+                0 => [255, 255, 140, 255],
+                c if c == self.my_id() => [255, 110, 110, 255],
+                _ => [210, 140, 255, 255],
+            },
+            EntityKind::Npc => NPC_GREEN,
+        }
+    }
+
+    fn my_id(&self) -> u32 {
+        self.me.as_ref().map_or(0, |m| m.id)
+    }
+
+    /// An actor as the message text sees it (combat.rs who).
+    /// Zone `fz`'s event files: the zone-in's read (waited for if it is still running), else read now.
+    fn files_for(&mut self, fz: u16) -> Arc<event::Files> {
+        if let Some(f) = self.event_files.get(&fz) {
+            return f.clone();
+        }
+        let t = Instant::now();
+        let (files, how) = match self.event_prefetch.take() {
+            Some((z, rx)) if z == fz => match rx.recv() {
+                Ok(f) => (f, "read at zone-in"),
+                Err(_) => (event::Files::load(&self.index, fz), "read now (the zone-in's read failed)"),
+            },
+            other => {
+                self.event_prefetch = other;
+                (event::Files::load(&self.index, fz), "read now")
+            }
+        };
+        log::info!("event files of zone {fz}: {how}, {:.1} ms waited", t.elapsed().as_secs_f64() * 1000.0);
+        let files = Arc::new(files);
+        self.event_files.insert(fz, files.clone());
+        files
+    }
+
+    fn who(&self, id: u32) -> Option<Who> {
+        if id != 0 && id == self.my_id() {
+            return Some(Who {
+                name: self.my_name.clone(),
+                pc: true,
+                female: matches!(self.my_race, 2 | 4 | 6 | 7),
+                ..Default::default()
+            });
+        }
+        self.actors.get(&id).map(|a| Who {
+            name: a.name.clone(),
+            pc: id < 0x0100_0000,
+            named: a.named,
+            plural: a.plural,
+            female: a.female,
+            ..Default::default()
+        })
+    }
+
+    fn ctx(&self) -> Ctx {
+        Ctx { me: self.my_name.clone(), names: self.names.clone().map(battle::Tables), ..Default::default() }
+    }
+
+    /// combat.rs relation without a party: us, else others; an actor not here counts as others.
+    fn relation(&self, actor: u32, target: u32) -> Relation {
+        let me = self.my_id();
+        let present = |id: u32| id == me || self.actors.contains_key(&id);
+        if !present(actor) || !present(target) {
+            Relation::Other
+        } else if target == me {
+            Relation::TargetIsMe
+        } else if actor == me {
+            Relation::CasterIsMe
+        } else {
+            Relation::Other
+        }
+    }
+
+    /// combat.rs filter_relation without a party or pet: [1] target us, [0] caster us, [6] / [7] a monster we
+    /// claimed, [8] / [9] a player, [10] otherwise or an actor not here.
+    fn filter_relation(&self, actor: u32, target: u32) -> usize {
+        let me = self.my_id();
+        let present = |id: u32| id == me || self.actors.contains_key(&id);
+        let ours = |id: u32| self.actors.get(&id).is_some_and(|a| a.mob && a.claim != 0 && a.claim == me);
+        let pc = |id: u32| id < 0x0100_0000;
+        if !present(actor) || !present(target) {
+            10
+        } else if target == me {
+            1
+        } else if actor == me {
+            0
+        } else if ours(actor) {
+            6
+        } else if ours(target) {
+            7
+        } else if pc(actor) {
+            8
+        } else if pc(target) {
+            9
+        } else {
+            10
+        }
+    }
+
+    /// A line into the chat log (and the run's log), its colour BGRA on the font's scale.
+    fn print(&mut self, text: &str, bgra: [u8; 4]) {
+        log::info!("chat: {}", dat::font::strip_codes(text));
+        let width = render::W as f32 - 230.0 - 8.0 - 16.0 - 12.0;
+        self.log.push(self.hud.as_ref(), text, bgra, width);
+    }
+
+    /// File 7031's message `id`, coloured by its own mode code (s2c 0x053 / 0x009).
+    fn print_system(&mut self, id: u16, ctx: &Ctx) {
+        let Some(bt) = &self.battle else { return };
+        log::info!("system message {id}");
+        let Some(line) = bt.system(id, ctx) else {
+            log::info!("system message {id} has no text");
+            return;
+        };
+        let colour = bt.colour_in(line.mode.unwrap_or(0), &self.cfg);
+        for l in line.lines.into_iter().filter(|l| !l.is_empty()) {
+            self.print(&l, colour);
+        }
+    }
+
+    /// s2c 0x017 (client/mod.rs's chat handler, less the block list, filters and GM prompt window).
+    fn on_chat(&mut self, kind: u8, attr: u8, data: u16, from: &str, text: &str) {
+        if kind == 0x0c {
+            return;
+        }
+        let zone = if kind == 0x1a { self.area(data) } else { String::new() };
+        let Some((line, mode)) = crate::client::chatline::chat_line(kind, attr, data, from, text, &zone, false) else {
+            return;
+        };
+        let (line, colour) = match &self.battle {
+            Some(bt) => (
+                bt.phrases.as_ref().map_or_else(|| line.clone(), |d| d.expand(&line, None)),
+                bt.colour_in(mode, &self.cfg),
+            ),
+            None => (line, [0x80; 4]),
+        };
+        self.print(&line, colour);
+    }
+
+    /// 0x029 / 0x02D, printed at once (combat.rs print / render, without the queue, filters and effects).
+    fn on_battle(&mut self, m: &BattleMessage) {
+        self.print_battle(m.message, m.actor, m.target, [m.data[0], m.data[1], 0, 0, 0]);
+    }
+
+    /// 0x028, an action's results (combat.rs one_action / record_messages): each record's message, then its added
+    /// effect's and reaction's, printed at once. The desktop holds a melee line until the swing lands and lets the
+    /// effect files print the rest; the Vita runs no effects yet.
+    fn on_action(&mut self, a: &crate::net::action::Action) {
+        let records = a.records();
+        log::info!("action: category {} from {:#x}, {} records", a.category, a.actor, records.len());
+        self.track_cast(a);
+        self.action_motion(a);
+        let mut hits = std::collections::VecDeque::new();
+        for &(target, r) in &records {
+            if r.scale >> 2 != 0 {
+                self.knock(a.actor, target, r.scale >> 2);
+            }
+            let mut lines = Vec::new();
+            // FUN_1009e090: a record's line needs its caster and target here still.
+            if self.who(a.actor).is_none() || self.who(target).is_none() {
+                hits.push_back(Hit { record: (r.kind, r.animation), lines, target, miss: r.miss, scale: r.scale });
+                continue;
+            }
+            let work = [
+                a.arg as i32,
+                r.value as i32,
+                r.proc.as_ref().map_or(0, |p| p.value as i32),
+                r.react.as_ref().map_or(0, |p| p.value as i32),
+                r.bit as i32,
+            ];
+            let ids = [Some(r.message), r.proc.as_ref().map(|p| p.message), r.react.as_ref().map(|p| p.message)];
+            for id in ids.into_iter().flatten().filter(|&id| id != 0) {
+                lines.push((id, a.actor, target, work));
+            }
+            hits.push_back(Hit { record: (r.kind, r.animation), lines, target, miss: r.miss, scale: r.scale });
+        }
+        if a.category != crate::net::action::category::BASIC_ATTACK {
+            for (id, actor, target, work) in hits.into_iter().flat_map(|h| h.lines) {
+                self.print_battle(id, actor, target, work);
+            }
+            return;
+        }
+        if a.actor == self.my_id() {
+            self.battle_target = records.first().map(|r| r.0);
+        }
+        // A new round prints what is left of the last one at once (combat.rs on_action).
+        if let Some((_, rest)) = self.rounds.remove(&a.actor) {
+            for (id, actor, target, work) in rest.into_iter().flat_map(|h| h.lines) {
+                self.print_battle(id, actor, target, work);
+            }
+        }
+        // A melee round: a swing per hit, each after the last ends, its lines at its hit (combat.rs one_action).
+        if let Some(first) = hits.pop_front() {
+            let len = self.play_hit(a.actor, first);
+            if !hits.is_empty() {
+                self.rounds.insert(a.actor, (Instant::now() + ticks(len), hits));
+            }
+        }
+    }
+
+    /// combat.rs one_action / magic.rs: our cast starts (category 8 "ca": the cast bar for the spell in the result's
+    /// value; anything else there interrupts), finishes (category 4: the spell's recast, the header's info seconds or
+    /// the record's x 15 ticks).
+    fn track_cast(&mut self, a: &crate::net::action::Action) {
+        if a.actor != self.my_id() {
+            return;
+        }
+        let value = a.targets.first().and_then(|t| t.results.first()).map_or(0, |r| r.value as u16);
+        match a.category {
+            8 if a.arg & 0xffff == 0x6163 => {
+                let secs = self.acts.as_ref().and_then(|x| x.spell(value)).map_or(0.0, |r| r.cast as f32 / 3.0);
+                if secs > 0.0 {
+                    self.cast_bar = Some((Instant::now(), secs, value));
+                }
+            }
+            8 => self.cast_bar = None,
+            4 => {
+                self.cast_bar = None;
+                let spell = a.arg as u16;
+                if let Some(r) = self.acts.as_ref().and_then(|x| x.spell(spell)) {
+                    let secs = if a.info == 0 { r.recast as f32 * 15.0 / 60.0 } else { a.info as f32 };
+                    self.spell_recast.insert(spell, Instant::now() + Duration::from_secs_f32(secs));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// One hit of a round: its swing, its lines held to the hit (printed now without a swing); the swing's ticks.
+    fn play_hit(&mut self, actor: u32, hit: Hit) -> u32 {
+        match self.start_swing(actor, Some(hit.record)) {
+            Some((at, len)) => {
+                self.held_lines.push((Instant::now() + ticks(at + 4), hit.lines));
+                self.reacts.push((Instant::now() + ticks(at), actor, hit.target, hit.miss, hit.scale));
+                len
+            }
+            None => {
+                for (id, actor, target, work) in hit.lines {
+                    self.print_battle(id, actor, target, work);
+                }
+                self.react(actor, hit.target, hit.miss, hit.scale);
+                0
+            }
+        }
+    }
+
+    /// The actor's own motions for an action (fx on_action without the effects): a start (categories 7..0xa, 0xc)
+    /// runs its cmd_arg scheduler (`ca??` a cast: its pose held until the finish); a finish (3..6, 0xb, 0xd..0xf)
+    /// or any other start ends a held cast pose. The finishes' effect files play no motions on the caster (magic
+    /// files checked: particles and op 0x03 `mdam`, the targets' reactions).
+    fn action_motion(&mut self, a: &crate::net::action::Action) {
+        let start = matches!(a.category, 7..=0xa | 0xc);
+        let finish = matches!(a.category, 3..=6 | 0xb | 0xd..=0xf);
+        if !start && !finish {
+            return;
+        }
+        let look = if a.actor == self.my_id() {
+            self.me.as_ref().and_then(|m| m.look.clone())
+        } else {
+            self.actors.get(&a.actor).and_then(|x| x.look.clone())
+        };
+        let Some(m) = self.model(&look) else { return };
+        let set = self.battle_set(&look);
+        let anim = if a.actor == self.my_id() {
+            let Some(me) = self.me.as_mut() else { return };
+            &mut me.anim
+        } else {
+            let Some(x) = self.actors.get_mut(&a.actor) else { return };
+            &mut x.anim
+        };
+        if anim.end_cast() {
+            log::info!("cast pose on {:#x} ends (category {})", a.actor, a.category);
+        }
+        // A finish (a spell's release, a TP move): its effect file's motions on the caster (fx on_action: file
+        // base + animation, "main"), with the caster's own schedulers it calls (op 0x3c); the cast pose ended above.
+        if finish {
+            let anim = a.targets.first().and_then(|t| t.results.first()).map_or(0, |r| r.animation as u32);
+            let Some(file) = effect_file(a.category, anim) else { return };
+            let Some(plan) = self.fx_motions(file) else { return };
+            let mut motions = plan.motions;
+            for (call, at) in &plan.calls {
+                motions.extend(
+                    sched_motions(&m, set.as_deref(), call)
+                        .into_iter()
+                        .map(|x| dat::sched::Motion { at: x.at + at, ..x }),
+                );
+            }
+            motions.sort_by_key(|x| x.at);
+            let names: Vec<&str> = motions.iter().map(|x| x.name.as_str()).collect();
+            let calls: Vec<&str> = plan.calls.iter().map(|(c, _)| c.as_str()).collect();
+            log::info!(
+                "finish (category {}) file {file} on {:#x}: calls {calls:?}, motions {names:?} ({} own chunks)",
+                a.category,
+                a.actor,
+                plan.fx.len()
+            );
+            if motions.is_empty() {
+                return;
+            }
+            let anim = if a.actor == self.my_id() {
+                self.me.as_mut().map(|me| &mut me.anim)
+            } else {
+                self.actors.get_mut(&a.actor).map(|x| &mut x.anim)
+            };
+            if let Some(anim) = anim {
+                anim.play_fx(&m, set.as_deref(), plan.fx, &motions);
+            }
+            return;
+        }
+        let anim = if a.actor == self.my_id() {
+            let Some(me) = self.me.as_mut() else { return };
+            &mut me.anim
+        } else {
+            let Some(x) = self.actors.get_mut(&a.actor) else { return };
+            &mut x.anim
+        };
+        if start {
+            let raw = a.arg.to_le_bytes();
+            if !raw.iter().all(|b| b.is_ascii_alphanumeric()) {
+                return;
+            }
+            let name = String::from_utf8_lossy(&raw).to_string();
+            let n = anim.start_action(&m, set.as_deref(), &name);
+            log::info!("action start {name:?} on {:#x}: {n} motion(s)", a.actor);
+        }
+    }
+
+    /// An effect file's motions on the caster: its `main` scheduler's op 0x05 motions, op 0x03 calls into the file's
+    /// own schedulers followed (they keep the actors: fx tasks op 0x03); calls the file doesn't have (`stnm`, `mdam`,
+    /// `proc`: the hit and its lines) and ops on actor 2 (0x09) are left out. Its own motion chunks come too, and
+    /// the op 0x3c calls (fx tasks: the caster's own scheduler, call-and-wait; a spell's `shwh` / `shbk`, whose
+    /// `sswh`... play the release `mw1?` and the recovery `mw2?`) with their ticks.
+    fn fx_motions(&mut self, file: u32) -> Option<FxPlan> {
+        let data = self.index.read(file).ok()?;
+        let chunks = dat::chunks(&data).ok()?;
+        let fx: &'static [Animation] = self.fx_anims.entry(file).or_insert_with(|| {
+            let v: Vec<Animation> = chunks
+                .iter()
+                .filter(|c| c.kind == dat::generator::kind::MOTION)
+                .filter_map(|c| dat::character::parse_animation(c.name(), c.data).ok())
+                .collect();
+            Box::leak(v.into_boxed_slice())
+        });
+        let find = |n: &str| {
+            chunks.iter().find(|c| c.kind == dat::generator::kind::SCHEDULER && c.name() == n).map(|c| c.data)
+        };
+        let mut motions: Vec<dat::sched::Motion> = Vec::new();
+        let mut calls: Vec<(String, u32)> = Vec::new();
+        let mut todo = vec![("main".to_string(), 0u32, 0)];
+        while let Some((n, at, depth)) = todo.pop() {
+            let Some(d) = find(&n) else { continue };
+            let mut t = 0u32;
+            for op in dat::sched::ops(d) {
+                if let (0x3c, Some(call)) = (op.code, op.name()) {
+                    calls.push((call.to_string(), at + t));
+                }
+                t += op.wait as u32;
+            }
+            motions.extend(
+                dat::sched::plan(d, &[]).motions.into_iter().map(|x| dat::sched::Motion { at: x.at + at, ..x }),
+            );
+            if depth < 3 {
+                let mut t = 0u32;
+                for op in dat::sched::ops(d) {
+                    if let (0x03, Some(call)) = (op.code, op.name()) {
+                        todo.push((call.to_string(), at + t, depth + 1));
+                    }
+                    t += op.wait as u32;
+                }
+            }
+        }
+        motions.sort_by_key(|x| x.at);
+        (!motions.is_empty() || !calls.is_empty()).then_some(FxPlan { fx, motions, calls })
+    }
+
+    /// The target's reaction to a hit at its time (combat.rs react_op: facing the attacker or not decides front /
+    /// back; guard and parry have one each).
+    fn react(&mut self, attacker: u32, target: u32, miss: u8, scale: u8) {
+        let pos = |w: &Self, id: u32| -> Option<(Vec3, f32)> {
+            if id == w.my_id() {
+                w.me.as_ref().map(|m| (m.drawn, m.face))
+            } else {
+                w.actors.get(&id).map(|a| (a.drawn, a.face))
+            }
+        };
+        let (Some((tp, face)), Some((ap, _))) = (pos(self, target), pos(self, attacker)) else { return };
+        let front = Vec3::new(face.cos(), 0.0, -face.sin()).dot(ap - tp) >= 0.0;
+        let look = if target == self.my_id() {
+            self.me.as_ref().and_then(|m| m.look.clone())
+        } else {
+            self.actors.get(&target).and_then(|a| a.look.clone())
+        };
+        let Some(m) = self.model(&look) else { return };
+        let set = self.battle_set(&look);
+        let (anim, status, moving) = if target == self.my_id() {
+            let Some(me) = self.me.as_mut() else { return };
+            (&mut me.anim, me.motion.status, me.moving)
+        } else {
+            let Some(a) = self.actors.get_mut(&target) else { return };
+            let moving = a.moved > 1e-3;
+            (&mut a.anim, a.motion.status, moving)
+        };
+        anim.react(&m, set.as_deref(), status, miss, front, moving, scale);
+    }
+
+    /// combat.rs knock (op 0x5e by the record's level, scale >> 2): `bf0?` (the attacker in front of the target's
+    /// facing) or `bb0?` held for the level's constant ticks, then `bf1?` / `bb1?` once (blend 12, out 24). Ours
+    /// leaves the push itself to the server's position (the slide); not while dead or riding.
+    fn knock(&mut self, attacker: u32, target: u32, level: u8) {
+        let row = self.knock_table[level.min(7) as usize];
+        let pos = |w: &Self, id: u32| -> Option<(Vec3, f32)> {
+            if id == w.my_id() {
+                w.me.as_ref().map(|m| (m.drawn, m.face))
+            } else {
+                w.actors.get(&id).map(|a| (a.drawn, a.face))
+            }
+        };
+        let (Some((tp, face)), Some((ap, _))) = (pos(self, target), pos(self, attacker)) else { return };
+        let front = Vec3::new(face.cos(), 0.0, -face.sin()).dot(ap - tp) >= 0.0;
+        let look = if target == self.my_id() {
+            self.me.as_ref().and_then(|m| m.look.clone())
+        } else {
+            self.actors.get(&target).and_then(|a| a.look.clone())
+        };
+        let Some(m) = self.model(&look) else { return };
+        let set = self.battle_set(&look);
+        let status = if target == self.my_id() {
+            let Some(me) = self.me.as_ref() else { return };
+            me.motion.status
+        } else {
+            let Some(a) = self.actors.get(&target) else { return };
+            a.motion.status
+        };
+        if matches!(status, 2 | 3 | 5 | 6 | 0x55) {
+            return;
+        }
+        let (hold, after) = if front { ("bf0", "bf1") } else { ("bb0", "bb1") };
+        if own_chunks(&m, set.as_deref(), hold).is_empty() {
+            return;
+        }
+        log::info!("knockback level {level} on {target:#x}: {hold} for {} ticks", row[2]);
+        // Ours: pushed away from the attacker (combat.rs knock), through the walking collision in move_me.
+        if target == self.my_id()
+            && let Some(me) = self.me.as_mut()
+        {
+            me.push = Some(Push {
+                vel: (tp - ap).normalize_or_zero() * row[0],
+                decay: row[1],
+                left: if row[2] == 0.0 { 1.0 } else { row[2] },
+                carry: 0.0,
+            });
+        }
+        let anim = if target == self.my_id() {
+            let Some(me) = self.me.as_mut() else { return };
+            &mut me.anim
+        } else {
+            let Some(a) = self.actors.get_mut(&target) else { return };
+            &mut a.anim
+        };
+        anim.queue.clear();
+        anim.once =
+            Some(Once { blend: 12.0, out: 12.0, hold: Some(row[2].max(1.0)), ..Once::new(hold, 1.0, OnceKind::Other) });
+        anim.queue.push_back(Once { blend: 12.0, out: 24.0, ..Once::new(after, 1.0, OnceKind::Other) });
+        anim.name = "";
+    }
+
+    /// The rounds' next hits whose time has come.
+    fn next_hits(&mut self) {
+        let now = Instant::now();
+        let due: Vec<u32> = self.rounds.iter().filter(|(_, (t, _))| *t <= now).map(|(id, _)| *id).collect();
+        for actor in due {
+            let Some((_, mut rest)) = self.rounds.remove(&actor) else { continue };
+            let Some(hit) = rest.pop_front() else { continue };
+            let len = self.play_hit(actor, hit);
+            if !rest.is_empty() {
+                self.rounds.insert(actor, (now + ticks(len), rest));
+            }
+        }
+    }
+
+    /// A battle message (combat.rs print / render): hidden for its relation or by the default Chat Filters, else its
+    /// lines in its mode's colour.
+    fn print_battle(&mut self, id: u16, actor: u32, target: u32, work: [i32; 5]) {
+        let Some(bt) = &self.battle else { return };
+        let rel = self.relation(actor, target);
+        let mode = bt.mode(id, rel);
+        if mode == battle::HIDDEN || bt.filtered(id, self.filter_relation(actor, target), &self.cfg) {
+            log::info!("battle message {id} ({actor:#x} -> {target:#x}) not shown: mode {mode:#x}");
+            return;
+        }
+        let ctx = Ctx { actor: self.who(actor), target: self.who(target), work, ..self.ctx() };
+        let Some(line) = bt.expand(id, &ctx) else {
+            log::info!("battle message {id} has no text");
+            return;
+        };
+        let colour = bt.colour_in(line.mode.unwrap_or(mode), &self.cfg);
+        for l in line.lines.into_iter().filter(|l| !l.is_empty()) {
+            self.print(&l, colour);
+        }
+    }
+
+    /// s2c 0x05A's line (combat.rs on_emote, without the motion).
+    fn on_emote(&mut self, caster: u32, target: u32, emote: u16, mode: u8) {
+        let here = |id: u32| id == self.my_id() || self.actors.contains_key(&id);
+        if emote >= 0x61 || mode > 1 || !here(caster) || (target != 0 && !here(target)) {
+            return;
+        }
+        let Some(bt) = &self.battle else { return };
+        let ctx =
+            Ctx { actor: self.who(caster), target: if target != 0 { self.who(target) } else { None }, ..self.ctx() };
+        let Some(line) = bt.emote(emote as u32 * 2 + (target == 0) as u32, &ctx) else { return };
+        let colour = bt.colour_in(if target == 0 && caster == self.my_id() { 7 } else { 0x0f }, &self.cfg);
+        for l in line.lines.into_iter().filter(|l| !l.is_empty()) {
+            self.print(&l, colour);
+        }
+    }
+
+    /// A zone's place name, else its short name (message group 4), else its number.
+    fn area(&self, zone: u16) -> String {
+        self.places
+            .as_ref()
+            .and_then(|p| p.text(zone as usize))
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                self.areas
+                    .as_ref()
+                    .and_then(|m| m.raw(zone as usize))
+                    .map(|r| dat::font::decode_sjis(&r))
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or_else(|| format!("Zone {zone}"))
+    }
+
+    /// A frame with no zone: logging in, zoning or logging out, said in the middle of the screen.
+    fn draw_waiting(&mut self) {
+        render::begin_frame(LOADING);
+        let msg = if let Some(t) = &self.trouble {
+            t.as_str()
+        } else if self.logout_at.is_some() {
+            "Logging out..."
+        } else if self.my_name.is_empty() {
+            "Logging in..."
+        } else {
+            "Zoning..."
+        };
+        if let Some(h) = &mut self.hud {
+            let w = h.say_width(msg);
+            h.say(msg, ((render::W as f32 - w) / 2.0).round(), render::H as f32 / 2.0 - 8.0, WHITE);
+            h.draw();
+        }
+        render::end_frame(false);
+    }
+
+    /// Name plates, the zone's name and our status panel, over the scene.
+    fn draw_hud(&mut self, vp: &Mat4, eye: Vec3) {
+        let Some(mut hud) = self.hud.take() else { return };
+        let (sw, sh) = (render::W as f32, render::H as f32);
+        let to_screen = |p: Vec3| to_screen(vp, p, 1.1);
+
+        // Name plates: characters near and in sight (the zone's collision between the camera and the head hides
+        // them), the far ones first so the near ones are on top; the target's comes last, whatever its distance.
+        let zone = self.zone.as_ref();
+        self.plate_frame = self.plate_frame.wrapping_add(1);
+        let mut sight = std::mem::take(&mut self.plate_sight);
+        if sight.len() > self.actors.len() * 2 + 16 {
+            sight.retain(|id, _| self.actors.contains_key(id));
+        }
+        let mut plates: Vec<(f32, &str, Vec3, [u8; 4])> = Vec::new();
+        for (id, a) in &self.actors {
+            let Some(m) = self.model(&a.look) else { continue };
+            if a.name.is_empty() || a.name.starts_with('_') || a.no_plate || a.untargetable || a.object || !m.shown {
+                continue;
+            }
+            if self.target == Some(*id) {
+                continue;
+            }
+            let head = head_of(&m, a.drawn, a.motion.graph_size);
+            let d = (head - eye).length();
+            // Off screen or too far: no plate, and no ray (the budget pass, console run 035: a ray for every actor
+            // in range every frame was the HUD's 4-12 ms in towns).
+            if d > PLATE_FAR || to_screen(head).is_none() {
+                continue;
+            }
+            // Behind the zone's walls: the ray is cast again every PLATE_RECHECK frames per actor, spread by id, so
+            // a plate shows or hides at most a few frames late.
+            let due = (self.plate_frame.wrapping_add(*id)) % PLATE_RECHECK == 0;
+            let hidden = match sight.get(id) {
+                Some(&h) if !due => h,
+                _ => {
+                    let h =
+                        zone.and_then(|z| z.ground.cam_ray(eye, head)).is_some_and(|hit| (hit - head).length() > 0.5);
+                    sight.insert(*id, h);
+                    h
+                }
+            };
+            if hidden {
+                continue;
+            }
+            plates.push((d, &a.name, head, self.name_colour(a)));
+        }
+        if let Some(me) = &self.me
+            && let Some(m) = self.model(&me.look)
+            && !self.my_name.is_empty()
+        {
+            let head = head_of(&m, me.drawn, me.motion.graph_size);
+            plates.push(((head - eye).length(), &self.my_name, head, WHITE));
+        }
+        plates.sort_by(|a, b| b.0.total_cmp(&a.0));
+        for (_, name, head, color) in plates {
+            if let Some((x, y)) = to_screen(head) {
+                let w = hud.say_width(name);
+                hud.say(name, (x - w / 2.0).round(), (y - 16.0).round(), color);
+            }
+        }
+        self.plate_sight = sight;
+        // The target: its plate with a marker above it that pulses.
+        let target = self.target.and_then(|id| self.actors.get(&id)).map(|a| (a, self.model(&a.look)));
+        let above = |a: &Actor, m: &Option<Rc<Model>>| match m {
+            Some(m) => head_of(m, a.drawn, a.motion.graph_size),
+            None => a.drawn + Vec3::new(0.0, -2.0, 0.0),
+        };
+        if let Some((a, m)) = &target
+            && let Some((x, y)) = to_screen(above(a, m))
+        {
+            let color = self.name_colour(a);
+            let name = self.shown_name(a);
+            let w = hud.say_width(name);
+            let (x, y) = (x.round(), (y - 16.0).round());
+            hud.say(name, (x - w / 2.0).round(), y, color);
+            let t = self.banner_at.map_or(0.0, |t| t.elapsed().as_secs_f32());
+            let alpha = (200.0 + 55.0 * (t * 5.0).sin()) as u8;
+            let bob = (t * 4.0).sin() * 2.0;
+            for (i, half) in [5.0f32, 4.0, 3.0, 2.0, 1.0].into_iter().enumerate() {
+                hud.rect(x - half, y - 12.0 + i as f32 + bob, half * 2.0, 1.0, [color[0], color[1], color[2], alpha]);
+            }
+        }
+
+        // The zone's name and id (user request): a band across the top for a few seconds after a zone-in, then small
+        // in the corner.
+        if let Some(z) = zone {
+            let name = format!("{} ({})", self.area(z.id), z.id);
+            let w = hud.say_width(&name);
+            match self.banner_at.map(|t| t.elapsed()).filter(|e| *e < BANNER) {
+                Some(e) => {
+                    let fade = ((BANNER - e).as_secs_f32()).min(1.0);
+                    let a = |v: f32| (v * fade) as u8;
+                    hud.rect(0.0, 56.0, sw, 32.0, [0, 0, 0, a(140.0)]);
+                    hud.say(&name, ((sw - w) / 2.0).round(), 64.0, [255, 255, 255, a(255.0)]);
+                }
+                None => {
+                    // The Vana'diel time beside the name (user request): yellow while our clock is set.
+                    let m = self.vana_minute() as u32;
+                    let clock = format!("{:02}:{:02}", m / 60, m % 60);
+                    let cw = hud.say_width(&clock);
+                    let w = w + 14.0 + cw;
+                    hud.rect(6.0, 6.0, w + 16.0, 24.0, [0, 0, 0, 120]);
+                    hud.say(&name, 14.0, 10.0, WHITE);
+                    let tint = if self.time_offset.is_some() { [255, 230, 120, 255] } else { WHITE };
+                    hud.say(&clock, 14.0 + w - cw, 10.0, tint);
+                    // The weather badge right of it (user request; retail's by the compass clock, client/hudtop.rs):
+                    // weather 4..19 as usgaiji 8 + (w - 4) / 2 -> shape 0, 5, 3, 2, 1, 4, 6, 7, twice for a double
+                    // weather (odd numbers); none for 0..3, as retail.
+                    let wx = self.shown_weather();
+                    if (4..20).contains(&wx) {
+                        let b = [0u8, 5, 3, 2, 1, 4, 6, 7][((wx - 4) / 2) as usize];
+                        let id = 0xf000 + b as u16;
+                        // Drawn into the atlas once (again if a full atlas started over); a shape that draws
+                        // nothing is not tried again.
+                        let size = match self.weather_badges[b as usize] {
+                            Some(None) => None,
+                            Some(Some(s)) if hud.has_icon(id) => Some(s),
+                            _ => {
+                                let s = hud.add_gaiji(id, b);
+                                log::info!("weather badge {b}: {s:?}");
+                                self.weather_badges[b as usize] = Some(s);
+                                s
+                            }
+                        };
+                        if let Some((bw, bh)) = size {
+                            let side = bw.max(bh) as f32;
+                            let x = 6.0 + w + 16.0 + 6.0;
+                            for i in 0..1 + (wx % 2) as usize {
+                                hud.icon(id, x + i as f32 * (bw as f32 + 2.0), (18.0 - side / 2.0).round(), side, 255);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Our panel, bottom right: name and jobs, HP and MP bars, TP.
+        let (pw, ph) = (230.0, 76.0);
+        let (px, py) = (sw - pw - 8.0, sh - ph - 8.0);
+        // The target's above it: its name, and the HP gauge of a monster or player.
+        if let Some((a, _)) = &target {
+            let th = if a.mob || a.kind == EntityKind::Player { 34.0 } else { 22.0 };
+            let ty = py - th - 6.0;
+            hud.rect(px, ty, pw, th, [0, 0, 0, 150]);
+            hud.say(self.shown_name(a), px + 8.0, ty + 3.0, self.name_colour(a));
+            if th > 22.0 {
+                let (bx, bw) = (px + 8.0, pw - 60.0);
+                hud.rect(bx, ty + 23.0, bw, 6.0, [40, 40, 40, 220]);
+                hud.rect(bx, ty + 23.0, bw * a.hpp.min(100) as f32 / 100.0, 6.0, [230, 120, 110, 255]);
+                let pct = format!("{}%", a.hpp);
+                let w = hud.say_width(&pct);
+                hud.say(&pct, px + pw - 8.0 - w, ty + 17.0, WHITE);
+            }
+        }
+        // The chat log, bottom left beside the panel.
+        self.log.draw(&mut hud, 8.0, sh - 8.0, px - 16.0);
+        hud.rect(px, py, pw, ph, [0, 0, 0, 150]);
+        hud.say(&self.my_name, px + 8.0, py + 4.0, WHITE);
+        if let Some(((mj, ml), (sj, sl))) = self.jobs {
+            let job = |j: u8| JOBS.get(j as usize).copied().unwrap_or("?");
+            let text = if sj != 0 { format!("{}{ml}/{}{sl}", job(mj), job(sj)) } else { format!("{}{ml}", job(mj)) };
+            let w = hud.say_width(&text);
+            hud.say(&text, px + pw - 8.0 - w, py + 4.0, [200, 210, 255, 255]);
+        }
+        let bar = |hud: &mut Hud, y: f32, label: &str, value: String, pct: u8, color: [u8; 4]| {
+            hud.say(label, px + 8.0, y, WHITE);
+            let (bx, bw) = (px + 40.0, 120.0);
+            hud.rect(bx, y + 6.0, bw, 6.0, [40, 40, 40, 220]);
+            hud.rect(bx, y + 6.0, bw * pct.min(100) as f32 / 100.0, 6.0, color);
+            let w = hud.say_width(&value);
+            hud.say(&value, px + pw - 8.0 - w, y, WHITE);
+        };
+        match self.vitals {
+            Some((hp, mp, tp, hpp, mpp)) => {
+                bar(&mut hud, py + 22.0, "HP", hp.to_string(), hpp, [230, 120, 110, 255]);
+                bar(&mut hud, py + 38.0, "MP", mp.to_string(), mpp, [120, 170, 240, 255]);
+                bar(&mut hud, py + 54.0, "TP", tp.to_string(), (tp / 30).min(100) as u8, [230, 220, 120, 255]);
+            }
+            None => {
+                hud.say("...", px + 8.0, py + 22.0, WHITE);
+            }
+        }
+        self.draw_event(&mut hud);
+        self.draw_menu(&mut hud);
+        self.draw_cast_bar(&mut hud);
+        if self.ko() && self.logout_at.is_none() {
+            let msg = if self.home_at.is_some() {
+                "Returning to your home point..."
+            } else {
+                "KO'd. START: menu, Return to home point."
+            };
+            let w = hud.say_width(msg);
+            hud.rect(0.0, sh / 2.0 - 16.0, sw, 32.0, [0, 0, 0, 140]);
+            hud.say(msg, ((sw - w) / 2.0).round(), sh / 2.0 - 8.0, WHITE);
+        }
+        if self.logout_at.is_some() {
+            let msg = "Logging out...";
+            let w = hud.say_width(msg);
+            hud.rect(0.0, sh / 2.0 - 16.0, sw, 32.0, [0, 0, 0, 140]);
+            hud.say(msg, ((sw - w) / 2.0).round(), sh / 2.0 - 8.0, WHITE);
+        }
+        // Our status icons, top left under the area name: 13 a row 34 px apart, 24 px, the time left under each (client/buffs.rs;
+        // the last 15 s blink, as the modern panel's).
+        let list = self.status_icons();
+        for (k, &(id, left)) in list.iter().enumerate() {
+            if !hud.has_icon(id)
+                && let Some((w, h, px)) = self.status_file.as_deref().and_then(|f| dat::statusinfo::icon(f, id))
+            {
+                hud.add_icon(id, w, h, &px);
+            }
+            let (x, y) = (8.0 + (k % 13) as f32 * 34.0, 36.0 + (k / 13) as f32 * 40.0);
+            let blink = left.is_some_and(|l| l <= 15) && self.started.elapsed().as_millis() / 250 % 2 == 1;
+            let alpha = if blink { 110 } else { 255 };
+            if !hud.icon(id, x, y, 24.0, alpha) {
+                hud.rect(x, y, 24.0, 24.0, [80, 80, 80, 200]);
+            }
+            if let Some(l) = left {
+                let t = match l.max(0) {
+                    l if l < 60 => format!("{l}"),
+                    l if l < 3600 => format!("{}m", l / 60),
+                    l => format!("{}h", l / 3600),
+                };
+                let w = hud.say_width(&t);
+                hud.say(&t, (x + 12.0 - w / 2.0).round(), y + 25.0, WHITE);
+            }
+        }
+        // The FPS counter (user request), top right.
+        self.fps.1 += 1;
+        let span = self.fps.2.elapsed().as_secs_f32();
+        if span >= 0.5 {
+            self.fps = (self.fps.1 as f32 / span, 0, Instant::now());
+        }
+        let fps = dat::font::encode_sjis(&format!("{:.0} FPS", self.fps.0));
+        let w = hud.width(&fps) as f32;
+        hud.text(&fps, sw - w - 8.0, 6.0, [255, 255, 160, 255]);
+        // The distance to the target (user request, 2026-12-08): top, two thirds across.
+        if let (Some(me), Some(a)) = (&self.me, self.target.and_then(|id| self.actors.get(&id))) {
+            let t = dat::font::encode_sjis(&format!("{:.1}", (a.drawn - me.drawn).length()));
+            let w = hud.width(&t) as f32;
+            hud.text(&t, (sw * 2.0 / 3.0 - w / 2.0).round(), 6.0, WHITE);
+        }
+        // The build number under it (user request; vita/build.sh's VANA_BUILD).
+        let build = dat::font::encode_sjis(&format!("build {}", super::BUILD));
+        let w = hud.width(&build) as f32;
+        hud.text(&build, sw - w - 8.0, 22.0, [200, 200, 200, 255]);
+        hud.draw();
+        self.hud = Some(hud);
+    }
+
+    /// This frame's fog, draw distance and clear colour from the zone's environment for its weather and the time of
+    /// day (client/mod.rs's lighting update, cut to what the Vita draws: no easing, no weather blends, no areas; the
+    /// Clipping setting at retail's default, 25 = factor 1). The interior's own environments: not yet.
+    fn update_atmos(&mut self) {
+        let Some(z) = &self.zone else { return };
+        let minute = self.vana_minute();
+        // thunk_FUN_1018ade0 (client/mod.rs): each weather blends its chain's output into its env by its elapsed
+        // share; a finished one drops the chain before it.
+        if let Some(k) = self.weather_chain.iter().rposition(|c| c.2 <= 0.0 || c.1.elapsed().as_secs_f32() >= c.2) {
+            self.weather_chain.drain(..k);
+        }
+        let chain: Vec<(&str, f32)> = if self.weather_chain.is_empty() {
+            vec![(dat::weather::weather_tag(self.shown_weather()), 1.0)]
+        } else {
+            self.weather_chain
+                .iter()
+                .map(|c| {
+                    let t = if c.2 <= 0.0 { 1.0 } else { (c.1.elapsed().as_secs_f32() / c.2).min(1.0) };
+                    (dat::weather::weather_tag(c.0), t)
+                })
+                .collect()
+        };
+        let mixed = z.weather.as_ref().and_then(|zw| {
+            let mut env = zw.at(chain[0].0, minute)?;
+            for &(tag, t) in &chain[1..] {
+                if let Some(e) = zw.at(tag, minute) {
+                    env = dat::weather::Env::lerp(&env, &e, t);
+                }
+            }
+            Some(env)
+        });
+        let env = dat::weather::Env::scene(mixed, None);
+        let x = dat::weather::clipping_factor(25);
+        let (d, k) = dat::weather::clipping(env.draw_dist, x, z.id);
+        // The light's direction and colour eased toward the env's (FUN_10187720 once a 2-tick retail frame, as
+        // client/mod.rs), so the 6:00 / 18:00 sun-moon switch turns instead of jumping.
+        let now = Instant::now();
+        let dt = now.duration_since(self.light_at.unwrap_or(now)).as_secs_f32().min(0.5);
+        self.light_at = Some(now);
+        self.light_acc += dt * 60.0;
+        let mut steps = 0;
+        while self.light_acc >= 2.0 && steps < 8 {
+            self.light_acc -= 2.0;
+            steps += 1;
+        }
+        self.light_acc = self.light_acc.min(2.0);
+        for _ in 0..steps {
+            self.light_ease.step(&env, minute);
+        }
+        let l = dat::weather::Lighting::from_env_eased(&env, minute, &self.light_ease, k);
+        // The clear colour: the sky dome's horizon ring when the env has a dome (the dome itself: the lighting
+        // step), else its clear colour.
+        let clear = l.sky.map_or(l.clear, |(rings, _)| rings[0]);
+        if ![d, k, l.fog_start, l.fog_end].iter().all(|v| v.is_finite()) || !(clear + l.fog).is_finite() {
+            if !self.atmos_bad {
+                log::warn!(
+                    "env at minute {minute} is not finite: draw distance {d}, fog {}-{}",
+                    l.fog_start,
+                    l.fog_end
+                );
+                self.atmos_bad = true;
+            }
+            return;
+        }
+        self.atmos = Atmos {
+            clear: clear.to_array(),
+            fog: l.fog.to_array(),
+            fog_range: [l.fog_start, l.fog_end],
+            reach: d,
+            k,
+            sky: l.sky,
+            ambient: ambient_rs(l.ambient),
+            lights: [((-l.two[0]).to_array(), l.two[1].to_array()), ((-l.two[2]).to_array(), l.two[3].to_array())],
+            actor_ambient: ambient_rs(l.actor_ambient),
+            actor_color: l.actor_diffuse.to_array(),
+            actor_dir: l.actor_dir.to_array(),
+        };
+    }
+
+    fn report(&mut self, s: &Stats, over: Duration) {
+        let a = &self.atmos;
+        log::info!(
+            "light: ambient {:.2?}, sun {:.2?} toward {:.2?}, moon {:.2?} toward {:.2?}; characters ambient {:.2?}, light {:.2?} travelling {:.2?}",
+            a.ambient,
+            a.lights[0].1,
+            a.lights[0].0,
+            a.lights[1].1,
+            a.lights[1].0,
+            a.actor_ambient,
+            a.actor_color,
+            a.actor_dir
+        );
+        let n = s.frames.max(1) as f64;
+        let loading = self.models.values().filter(|m| matches!(m, Slot::Loading)).count();
+        let ready = self.models.values().filter(|m| matches!(m, Slot::Ready(_))).count();
+        let [vram, ram, _] = render::memory();
+        let me = self.me.as_ref().map_or(Vec3::ZERO, |m| m.pos);
+        log::info!(
+            "{:.1} fps (worst {:.1} ms), CPU {:.1} ms a frame, {:.0} draws, {:.1} characters drawn; {} actors, looks {ready} \
+             loaded {loading} loading; at ({:.1}, {:.1}, {:.1}), us {}, drawn in {} frames; VRAM {:.1} of {:.1} MiB free, GPU RAM {:.1} of {:.1} free; {}",
+            n / over.as_secs_f64(),
+            s.worst.as_secs_f64() * 1000.0,
+            s.cpu.as_secs_f64() * 1000.0 / n,
+            s.draws as f64 / n,
+            s.chars as f64 / n,
+            self.actors.len(),
+            me.x,
+            me.y,
+            me.z,
+            match self.me.as_ref().and_then(|m| m.look.as_ref()).and_then(|k| self.models.get(k)) {
+                Some(Slot::Ready(_)) => "loaded",
+                Some(Slot::Loading) => "loading",
+                Some(Slot::Failed) => "failed",
+                None => "no look",
+            },
+            self.me_drawn,
+            vram.0,
+            vram.1,
+            ram.0,
+            ram.1,
+            super::heap_line()
+        );
+        let split: Vec<String> =
+            PARTS.iter().zip(&s.parts).map(|(k, t)| format!("{k} {:.1}", t.as_secs_f64() * 1000.0 / n)).collect();
+        let (chunks, free) = sys::heap_free();
+        log::info!(
+            "frame ms: {} (actors: motions {:.1}, posing {:.1} ({:.1} poses a frame reused), GL {:.1}); heap {free:.1} MiB free inside in {chunks} pieces; zone placements in view {:.0} ({:.0} at lower detail, {:.0} beyond the draw distance {:.0}; fog {:.0}-{:.0}, weather {}; {:.0} lamp-lit, {} lamps lit), camera list left out {:.0} (a list in {:.0}% of frames, now {:#x})",
+            split.join(", "),
+            self.actor_parts[0].as_secs_f64() * 1000.0 / n,
+            self.actor_parts[1].as_secs_f64() * 1000.0 / n,
+            self.pose_skipped as f64 / n,
+            self.actor_parts[2].as_secs_f64() * 1000.0 / n,
+            s.placed as f64 / n,
+            s.lowered as f64 / n,
+            s.beyond as f64 / n,
+            self.atmos.reach,
+            self.atmos.fog_range[0],
+            self.atmos.fog_range[1],
+            dat::weather::weather_tag(self.weather),
+            s.lamplit as f64 / n,
+            self.points.len(),
+            s.unlisted as f64 / n,
+            s.listed_frames as f64 * 100.0 / n,
+            self.cam_list
+        );
+        self.me_drawn = 0;
+        self.actor_parts = Default::default();
+        self.pose_skipped = 0;
+    }
+}
