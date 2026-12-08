@@ -2367,17 +2367,16 @@ fn main() -> Result<()> {
             }
             if let Some(c) = &scene.collision {
                 let (mut lo, mut hi) = (glam::Vec3::splat(f32::MAX), glam::Vec3::splat(f32::MIN));
-                for t in &c.tris {
-                    for v in t {
-                        lo = lo.min(*v);
-                        hi = hi.max(*v);
-                    }
+                // Every corner is some triangle's (parse adds them as they are used).
+                for v in &c.verts {
+                    lo = lo.min(*v);
+                    hi = hi.max(*v);
                 }
                 let flags: std::collections::BTreeSet<u16> = c.flags.iter().copied().collect();
                 println!(
                     "collision: grid {:?}, {} triangles, bounds {lo} .. {hi}, flags {flags:x?}",
                     c.grid,
-                    c.tris.len()
+                    c.idx.len()
                 );
             }
             println!("placement bounds {lo:?} .. {hi:?}");

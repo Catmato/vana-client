@@ -8,9 +8,13 @@ use anyhow::{Result, bail};
 use glam::{Mat3, Mat4, Vec3};
 use std::collections::HashMap;
 
+#[derive(Clone)]
 pub struct Collision {
-    /// World vertices in retail order (v1 / v2 swapped for mirrored objects).
-    pub tris: Vec<[Vec3; 3]>,
+    /// World corners: each mesh instance's once (its triangles share them: about one corner a triangle where three
+    /// would be stored, the PS Vita's heap), merged sources' side by side.
+    pub verts: Vec<Vec3>,
+    /// Per triangle: its corners in `verts`, in retail order (v1 / v2 swapped for mirrored objects).
+    pub idx: Vec<[u32; 3]>,
     /// Geometry flags per triangle; bit 0: does not block line of sight.
     pub flags: Vec<u16>,
     /// The camera's rays pass the face: its mesh word (+0xe) is non-zero and its v2 word has bit 14 (FUN_1016b1d0).
@@ -32,6 +36,7 @@ pub struct Collision {
     pub grid: (usize, usize),
 }
 
+#[derive(Clone)]
 pub struct Entry {
     pub first: u32,
     pub count: u32,
@@ -74,6 +79,42 @@ fn u16_at(b: &[u8], o: usize) -> Option<u16> {
     b.get(o..o + 2).map(|s| u16::from_le_bytes(s.try_into().unwrap()))
 }
 
+/// An empty Vec with room for `n`, or an error when the heap has no block that big (a per-triangle array).
+fn sized<T>(n: usize) -> Result<Vec<T>> {
+    let mut v = Vec::new();
+    if v.try_reserve_exact(n).is_err() {
+        bail!("not enough memory for {n} collision triangles");
+    }
+    Ok(v)
+}
+
+impl Collision {
+    /// `clone`, its per-triangle arrays reserved fallibly (`sized`): the PS Vita's zone loader keeps a copy for
+    /// sub-area merges, and a fragmented heap may have no block for it (Vita3K run 026, Gusgen Mines' 615k).
+    #[cfg(target_os = "vita")]
+    pub fn try_clone(&self) -> Result<Collision> {
+        fn copy<T: Clone>(v: &[T]) -> Result<Vec<T>> {
+            let mut out = sized(v.len())?;
+            out.extend_from_slice(v);
+            Ok(out)
+        }
+        Ok(Collision {
+            verts: copy(&self.verts)?,
+            idx: copy(&self.idx)?,
+            flags: copy(&self.flags)?,
+            cam_pass: copy(&self.cam_pass)?,
+            decal: copy(&self.decal)?,
+            normals: copy(&self.normals)?,
+            kinds: copy(&self.kinds)?,
+            object: copy(&self.object)?,
+            objects: self.objects.clone(),
+            entries: self.entries.clone(),
+            cells: self.cells.clone(),
+            grid: self.grid,
+        })
+    }
+}
+
 pub fn parse(p: &[u8]) -> Result<Collision> {
     // FUN_10179430 reads the offset at @8 only (a voyage zone's world MZB has 0 there, and no grid).
     let table = u32_at(p, 8).unwrap_or(0) as usize;
@@ -100,20 +141,65 @@ pub fn parse(p: &[u8]) -> Result<Collision> {
         })
     };
     let mut objects: HashMap<usize, u32> = HashMap::new();
+    // The triangles first, so the per-triangle arrays are allocated once at their size: grown by pushing, the last
+    // doubling holds the old array and one twice its size at once, which for Quicksand Caves' 628k triangles was
+    // over 70 MiB, more than the PS Vita's heap had (run 012). Each distinct (transform, geometry) pair adds the
+    // triangles add_geometry keeps of its geometry (half of Quicksand Caves' are not).
     let mut seen: HashMap<(usize, usize), u32> = HashMap::new();
+    let mut kept: HashMap<usize, (usize, usize)> = HashMap::new();
+    let (mut total, mut corners) = (0usize, 0usize);
+    for cell in 0..w * h {
+        let Some(entry) = u32_at(p, grid_at + cell * 4).map(|e| e as usize) else { continue };
+        if entry == 0 || entry >= p.len() {
+            continue;
+        }
+        let head = u32_at(p, entry).unwrap_or(0);
+        if head & 0x2000 != 0 {
+            continue;
+        }
+        for k in 0..(head & 0x7FF) as usize {
+            let o = entry + 4 + k * 8;
+            let (Some(xf), Some(geo)) = (u32_at(p, o), u32_at(p, o + 4)) else { break };
+            let (xf, geo) = (xf as usize, geo as usize);
+            if xf == 0 || geo == 0 || xf + 0xc0 > p.len() || geo >= p.len() {
+                continue;
+            }
+            if seen.insert((xf, geo), 0).is_none() {
+                let (n, c) = *kept.entry(geo).or_insert_with(|| kept_triangles(p, geo));
+                total += n;
+                corners += c;
+            }
+        }
+    }
+    drop(kept);
+    seen.clear();
+    // Reserved, not allocated outright: a heap too small for them (the PS Vita's, Vita3K's: West Altepa's 811k
+    // triangles are about 60 MiB) is an error the zone loader takes as "no collision", not an abort.
     let mut out = Collision {
-        tris: Vec::new(),
-        flags: Vec::new(),
-        cam_pass: Vec::new(),
-        decal: Vec::new(),
-        normals: Vec::new(),
-        kinds: Vec::new(),
-        object: Vec::new(),
+        verts: sized(corners)?,
+        idx: sized(total)?,
+        flags: sized(total)?,
+        cam_pass: sized(total)?,
+        decal: sized(total)?,
+        normals: sized(total)?,
+        kinds: sized(total)?,
+        object: sized(total)?,
         objects: Vec::new(),
         entries: Vec::new(),
         cells: vec![Vec::new(); w * h],
         grid: (w, h),
     };
+    // The PS Vita only: the rest of this parse (cells, objects) and the ground built from it allocate infallibly, so
+    // a heap the arrays above barely fit aborts there (console run 032, West Altepa's 811k: OOM in this parse). The
+    // ground's cell lists and flags need up to 27 bytes a triangle more (West Altepa, newlib-counted; 8 in
+    // Pso'Xja): 32 must be free beyond the arrays, or the zone goes without collision.
+    #[cfg(target_os = "vita")]
+    {
+        let mut room: Vec<u8> = Vec::new();
+        if room.try_reserve_exact(total * 32).is_err() {
+            bail!("not enough memory left for {total} collision triangles' grid and ground");
+        }
+    }
     let (mut lists, mut elsewhere) = (0usize, 0usize);
     for y in 0..h {
         for x in 0..w {
@@ -158,10 +244,10 @@ pub fn parse(p: &[u8]) -> Result<Collision> {
                             });
                             next
                         });
-                        let first = out.tris.len() as u32;
-                        add_geometry(p, xf, geo, obj, &mut out);
+                        let first = out.idx.len() as u32;
+                        add_geometry(p, xf, geo, obj, &mut out)?;
                         let id = out.entries.len() as u32;
-                        out.entries.push(Entry { first, count: out.tris.len() as u32 - first, object: obj });
+                        out.entries.push(Entry { first, count: out.idx.len() as u32 - first, object: obj });
                         seen.insert((xf, geo), id);
                         id
                     }
@@ -177,6 +263,31 @@ pub fn parse(p: &[u8]) -> Result<Collision> {
 }
 
 impl Collision {
+    /// Triangle `i`'s corners (tests; Ground keeps its own).
+    #[cfg(test)]
+    pub fn tri(&self, i: usize) -> [Vec3; 3] {
+        self.idx[i].map(|k| self.verts[k as usize])
+    }
+
+    /// Gives back the per-triangle arrays' spare capacity (they grow by pushing: an outdoor zone's held a third more
+    /// than its triangles, 20 MiB in Jugner Forest, which the PS Vita's heap cannot spare). Shrinking reallocates in
+    /// place.
+    pub fn shrink(&mut self) {
+        self.verts.shrink_to_fit();
+        self.idx.shrink_to_fit();
+        self.flags.shrink_to_fit();
+        self.cam_pass.shrink_to_fit();
+        self.decal.shrink_to_fit();
+        self.normals.shrink_to_fit();
+        self.kinds.shrink_to_fit();
+        self.object.shrink_to_fit();
+        self.objects.shrink_to_fit();
+        self.entries.shrink_to_fit();
+        for c in &mut self.cells {
+            c.shrink_to_fit();
+        }
+    }
+
     /// FUN_10173c10 -> FUN_10171930 / FUN_10167ad0: every '_' RID record gets a box (its pos, yaw and |size|) linked
     /// into the grid cells under it, after their entries. Object flags bit 1 (resolved late), y range pos.y -/+
     /// size.y / 2; box triangles carry no surface bits *(inf: RID u32 @0x30 bits 6 / 8 are 0 in the zones seen)*.
@@ -208,6 +319,11 @@ impl Collision {
             [1, 3, 2, 0],
         ];
         let (w, h) = self.grid;
+        // Room for the boxes' triangles first: the arrays are at their size (parse), and a push past it would double
+        // them.
+        let boxes = regions.iter().filter(|r| r.name.starts_with('_')).count();
+        self.reserve_tris(boxes * TRIS.len());
+        self.verts.reserve_exact(boxes * CORNERS.len());
         for r in regions.iter().filter(|r| r.name.starts_with('_')) {
             let size = Vec3::from(r.scale).abs();
             let pos = Vec3::from(r.pos);
@@ -225,9 +341,11 @@ impl Collision {
                 door: r.tag(),
                 vis: 0,
             });
-            let first = self.tris.len() as u32;
+            let first = self.idx.len() as u32;
+            let base = self.verts.len() as u32;
+            self.verts.extend_from_slice(&verts);
             for t in TRIS {
-                self.tris.push([verts[t[0]], verts[t[1]], verts[t[2]]]);
+                self.idx.push([base + t[0] as u32, base + t[1] as u32, base + t[2] as u32]);
                 self.normals.push(turn(Vec3::from(NORMALS[t[3]])));
                 self.flags.push(0);
                 self.cam_pass.push(false);
@@ -256,9 +374,21 @@ impl Collision {
         }
     }
 
+    /// Room for `n` more triangles in every per-triangle array, exactly.
+    fn reserve_tris(&mut self, n: usize) {
+        self.idx.reserve_exact(n);
+        self.flags.reserve_exact(n);
+        self.cam_pass.reserve_exact(n);
+        self.decal.reserve_exact(n);
+        self.normals.reserve_exact(n);
+        self.kinds.reserve_exact(n);
+        self.object.reserve_exact(n);
+    }
+
     pub fn empty(grid: (usize, usize)) -> Collision {
         Collision {
-            tris: Vec::new(),
+            verts: Vec::new(),
+            idx: Vec::new(),
             flags: Vec::new(),
             cam_pass: Vec::new(),
             decal: Vec::new(),
@@ -277,49 +407,86 @@ impl Collision {
     /// loaded id, FUN_10182700).
     pub fn merged(&self, sub: &Collision, link: u32) -> Collision {
         let (w, h) = self.grid;
+        let srcs = [(self, Some(link)), (sub, None)];
+        // Each source's entries kept, by their index in the merged list (None: a stand-in dropped), and the
+        // triangles they hold: every array is sized exactly before it is filled (the PS Vita: grown by doubling,
+        // Western Adoulin's merge took 29 MiB instead of 17, run 021).
+        let mut next = 0u32;
+        let mut tris = 0usize;
+        let maps: Vec<Vec<Option<u32>>> = srcs
+            .iter()
+            .map(|(src, skip)| {
+                src.entries
+                    .iter()
+                    .map(|e| {
+                        if skip.is_some_and(|l| src.objects[e.object as usize].link == l) {
+                            return None;
+                        }
+                        tris += e.count as usize;
+                        next += 1;
+                        Some(next - 1)
+                    })
+                    .collect()
+            })
+            .collect();
+        // Both grids are centred on the origin (x 4i - 2w), so a smaller one sits (w - w') / 2 cells in.
+        let place = |src: &Collision, c: usize| {
+            let (sw, sh) = src.grid;
+            let (dx, dy) = ((w as isize - sw as isize) / 2, (h as isize - sh as isize) / 2);
+            let (x, y) = ((c % sw) as isize + dx, (c / sw) as isize + dy);
+            (x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h).then(|| y as usize * w + x as usize)
+        };
+        let mut sizes = vec![0usize; w * h];
+        for ((src, _), map) in srcs.iter().zip(&maps) {
+            for (c, list) in src.cells.iter().enumerate() {
+                if let Some(at) = place(src, c) {
+                    sizes[at] += list.iter().filter(|&&e| map[e as usize].is_some()).count();
+                }
+            }
+        }
         let mut out = Collision {
-            tris: Vec::new(),
+            verts: Vec::new(),
+            idx: Vec::new(),
             flags: Vec::new(),
             cam_pass: Vec::new(),
             decal: Vec::new(),
             normals: Vec::new(),
             kinds: Vec::new(),
             object: Vec::new(),
-            objects: Vec::new(),
-            entries: Vec::new(),
-            cells: vec![Vec::new(); w * h],
+            objects: Vec::with_capacity(self.objects.len() + sub.objects.len()),
+            entries: Vec::with_capacity(next as usize),
+            cells: sizes.into_iter().map(Vec::with_capacity).collect(),
             grid: self.grid,
         };
-        for (src, skip) in [(self, Some(link)), (sub, None)] {
+        out.reserve_tris(tris);
+        // Both sources' corners whole (a dropped stand-in's few stay unused).
+        out.verts.reserve_exact(self.verts.len() + sub.verts.len());
+        for ((src, skip), map) in srcs.iter().zip(&maps) {
             let base = out.objects.len() as u32;
+            let vbase = out.verts.len() as u32;
+            out.verts.extend_from_slice(&src.verts);
             // The camera lists are the zone's (a sub-area's offsets name its MZB; interiors carry none).
             out.objects.extend(
                 src.objects.iter().map(|o| Object { vis: if skip.is_some() { o.vis } else { 0 }, ..o.clone() }),
             );
-            let mut entry = vec![None; src.entries.len()];
-            for (i, e) in src.entries.iter().enumerate() {
-                if skip.is_some_and(|l| src.objects[e.object as usize].link == l) {
+            for (e, kept) in src.entries.iter().zip(map) {
+                if kept.is_none() {
                     continue;
                 }
                 let r = e.first as usize..(e.first + e.count) as usize;
-                let first = out.tris.len() as u32;
-                out.tris.extend_from_slice(&src.tris[r.clone()]);
+                let first = out.idx.len() as u32;
+                out.idx.extend(src.idx[r.clone()].iter().map(|t| t.map(|k| k + vbase)));
                 out.flags.extend_from_slice(&src.flags[r.clone()]);
                 out.cam_pass.extend_from_slice(&src.cam_pass[r.clone()]);
                 out.decal.extend_from_slice(&src.decal[r.clone()]);
                 out.normals.extend_from_slice(&src.normals[r.clone()]);
                 out.kinds.extend_from_slice(&src.kinds[r.clone()]);
                 out.object.extend(src.object[r].iter().map(|o| o + base));
-                entry[i] = Some(out.entries.len() as u32);
                 out.entries.push(Entry { first, count: e.count, object: e.object + base });
             }
-            // Both grids are centred on the origin (x 4i - 2w), so a smaller one sits (w - w') / 2 cells in.
-            let (sw, sh) = src.grid;
-            let (dx, dy) = ((w as isize - sw as isize) / 2, (h as isize - sh as isize) / 2);
             for (c, list) in src.cells.iter().enumerate() {
-                let (x, y) = ((c % sw) as isize + dx, (c / sw) as isize + dy);
-                if x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h {
-                    out.cells[y as usize * w + x as usize].extend(list.iter().filter_map(|&e| entry[e as usize]));
+                if let Some(at) = place(src, c) {
+                    out.cells[at].extend(list.iter().filter_map(|&e| map[e as usize]));
                 }
             }
         }
@@ -327,7 +494,33 @@ impl Collision {
     }
 }
 
-fn add_geometry(p: &[u8], xf: usize, geo: usize, obj: u32, out: &mut Collision) {
+/// How many of a geometry's triangles add_geometry keeps, and the corners they use: its tests without the transforms.
+fn kept_triangles(p: &[u8], geo: usize) -> (usize, usize) {
+    let (Some(verts), Some(normals), Some(tris), Some(count), Some(_)) =
+        (u32_at(p, geo), u32_at(p, geo + 4), u32_at(p, geo + 8), u16_at(p, geo + 12), u16_at(p, geo + 14))
+    else {
+        return (0, 0);
+    };
+    // add_geometry's vertices are the ones that can be read, a prefix of the list.
+    let nverts = (normals.saturating_sub(verts) / 12) as usize;
+    let readable = nverts.min(p.len().saturating_sub(verts as usize) / 12);
+    let (mut n, mut used) = (0, vec![false; readable]);
+    for t in 0..count as usize {
+        let o = tris as usize + t * 8;
+        let Some(w) = (0..4).map(|k| u16_at(p, o + k * 2)).collect::<Option<Vec<u16>>>() else { break };
+        let idx = [(w[0] & 0x7FFF) as usize, (w[1] & 0x3FFF) as usize, (w[2] & 0x3FFF) as usize];
+        let normal = normals as usize + (w[3] & 0x7FFF) as usize * 12;
+        if idx.iter().all(|&i| i < readable) && normal + 12 <= p.len() {
+            n += 1;
+            for i in idx {
+                used[i] = true;
+            }
+        }
+    }
+    (n, used.iter().filter(|&&u| u).count())
+}
+
+fn add_geometry(p: &[u8], xf: usize, geo: usize, obj: u32, out: &mut Collision) -> Result<()> {
     let m: [f32; 41] = std::array::from_fn(|i| f32_at(p, xf + i * 4).unwrap_or(0.0));
     // Row-vector convention (translation in 12..15), so read it as columns.
     let mat = Mat4::from_cols_array(m[..16].try_into().unwrap());
@@ -336,12 +529,15 @@ fn add_geometry(p: &[u8], xf: usize, geo: usize, obj: u32, out: &mut Collision) 
     let (Some(verts), Some(normals), Some(tris), Some(count), Some(flags)) =
         (u32_at(p, geo), u32_at(p, geo + 4), u32_at(p, geo + 8), u16_at(p, geo + 12), u16_at(p, geo + 14))
     else {
-        return;
+        return Ok(());
     };
     let vec_at = |o: usize| Some(Vec3::new(f32_at(p, o)?, f32_at(p, o + 4)?, f32_at(p, o + 8)?));
     let nverts = (normals.saturating_sub(verts) / 12) as usize;
     let world: Vec<Vec3> =
         (0..nverts).filter_map(|i| vec_at(verts as usize + i * 12).map(|v| mat.transform_point3(v))).collect();
+    // This instance's corners, each added the first time a kept triangle uses it (parse reserved them all, counted
+    // by kept_triangles; growing, fallibly, only if the counts ever disagree).
+    let mut at = vec![u32::MAX; world.len()];
     for t in 0..count as usize {
         let o = tris as usize + t * 8;
         let Some(w) = (0..4).map(|k| u16_at(p, o + k * 2)).collect::<Option<Vec<u16>>>() else { break };
@@ -353,8 +549,21 @@ fn add_geometry(p: &[u8], xf: usize, geo: usize, obj: u32, out: &mut Collision) 
         // The loader turns -NaN components into 0 and a zero normal into (0, 1e-6, 0).
         let n = Vec3::from_array(n.to_array().map(|v| if v.is_nan() { 0.0 } else { v }));
         let n = if n == Vec3::ZERO { Vec3::new(0.0, 1e-6, 0.0) } else { n };
+        let _ = (a, b, c);
+        let mut ids = [0u32; 3];
+        for (k, &i) in idx.iter().enumerate() {
+            if at[i] == u32::MAX {
+                if out.verts.len() == out.verts.capacity() && out.verts.try_reserve(world.len()).is_err() {
+                    bail!("not enough memory for the collision's corners");
+                }
+                at[i] = out.verts.len() as u32;
+                out.verts.push(world[i]);
+            }
+            ids[k] = at[i];
+        }
+        let [ia, ib, ic] = ids;
         // FUN_101671b0: a mirrored object's triangles run v0, v2, v1.
-        out.tris.push(if mirrored { [a, c, b] } else { [a, b, c] });
+        out.idx.push(if mirrored { [ia, ic, ib] } else { [ia, ib, ic] });
         out.normals.push(nmat * n);
         out.kinds.push(((w[0] >> 15) | (w[1] >> 15) << 1 | (w[2] >> 15) << 2 | (w[3] >> 15) << 3) as u8);
         out.flags.push(flags);
@@ -362,6 +571,7 @@ fn add_geometry(p: &[u8], xf: usize, geo: usize, obj: u32, out: &mut Collision) 
         out.decal.push(flags == 0 && mat.transform_vector3(n).y <= 0.0);
         out.object.push(obj);
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -393,8 +603,9 @@ mod tests {
     #[test]
     fn east_ronfaure_mesh() {
         let Some(c) = load(101) else { return };
-        assert!(c.tris.len() > 300_000);
-        for (t, n) in c.tris.iter().zip(&c.normals) {
+        assert!(c.idx.len() > 300_000);
+        for (i, n) in c.normals.iter().enumerate() {
+            let t = c.tri(i);
             assert!((n.length() - 1.0).abs() < 1e-3);
             assert!((t[1] - t[0]).cross(t[2] - t[0]).dot(*n) < 0.0);
         }
@@ -403,10 +614,9 @@ mod tests {
             .entries
             .iter()
             .map(|e| {
-                c.tris[e.first as usize..(e.first + e.count) as usize]
-                    .iter()
-                    .flatten()
-                    .fold((Vec3::MAX, Vec3::MIN), |(lo, hi), v| (lo.min(*v), hi.max(*v)))
+                (e.first as usize..(e.first + e.count) as usize)
+                    .flat_map(|i| c.tri(i))
+                    .fold((Vec3::MAX, Vec3::MIN), |(lo, hi), v| (lo.min(v), hi.max(v)))
             })
             .collect();
         let meets = |flip: bool| {

@@ -10,6 +10,8 @@ use std::collections::HashMap;
 const CELL: f32 = 4.0;
 /// Margin a triangle is registered with around its bounds (camera ray sampling).
 const MARGIN: f32 = 0.4;
+/// TriCells::build: the index covers cells within this many of the origin (16,384 units; maps reach ~2,000).
+const FAR_CELL: i32 = 4096;
 /// The swept sphere: radius, centre this far above the feet (FUN_10167b10).
 const R: f32 = 0.5;
 /// |n.y| above this is a floor or ceiling to the sweep, else a wall (_DAT_1032af84).
@@ -71,39 +73,37 @@ impl Body {
 pub type Ride<'a> = &'a dyn Fn(Vec3, Vec3) -> Option<(f32, i8)>;
 
 pub struct Ground {
-    tris: Vec<[Vec3; 3]>,
+    /// The triangles as corners into `verts` (Collision's: a mesh instance's triangles share its corners, half the
+    /// bytes of whole triangles).
+    verts: Vec<Vec3>,
+    idx: Vec<[u32; 3]>,
     normals: Vec<Vec3>,
-    /// The object's y range (+0xb4 / +0xb8), tested before its triangles in the sweep.
-    y_range: Vec<(f32, f32)>,
-    /// Zero-length edge: FUN_10161130 marks these and the sweep skips them.
-    degenerate: Vec<bool>,
-    cells: HashMap<(i32, i32), Vec<u32>>,
+    /// Per triangle: DEGENERATE, CAM_PASS, DECAL, PLAIN.
+    bits: Vec<u8>,
+    /// The triangles touching each CELL-unit cell (MARGIN around each), in index order.
+    cells: TriCells,
     /// The MZB's grid, which sets the sweep's face order.
     grid: Option<Grid>,
     /// The player's body for walk_player().
     body: Cell<Body>,
-    /// Per triangle: its object is covered (+0xa4 bit 2), and its surface type (the four bit-15s).
-    covers: Vec<bool>,
-    /// Per triangle: its object's map sub-key (map_key_of).
-    map_keys: Vec<u8>,
+    /// Per triangle: its surface type (the four bit-15s), and its object's index.
     kinds: Vec<u8>,
-    /// Per triangle: its object's area 4cc (+0xb0), and its object's index.
-    areas: Vec<u32>,
     objs: Vec<u32>,
+    /// Per object: its y range (+0xb4 / +0xb8, tested before its triangles in the sweep), covered (+0xa4 bit 2), map
+    /// sub-key (map_key_of), area 4cc (+0xb0) and the door whose box it is (0 none). Kept per object, not per
+    /// triangle: an outdoor zone has 800k triangles (the PS Vita's heap).
+    obj_y: Vec<(f32, f32)>,
+    obj_cover: Vec<bool>,
+    obj_key: Vec<u8>,
+    obj_area: Vec<u32>,
+    obj_door: Vec<u32>,
     /// Per object: its four point lights (table slot + 1, 0 = none or past slot 254), and its type-9 water height.
     obj_lights: Vec<[u8; 4]>,
     obj_water: Vec<f32>,
     /// Per object: its camera list's MZB offset (+0xa8, 0 none).
     obj_vis: Vec<u32>,
-    /// Per triangle: the door whose box it is (0 none), and the doors open now (their boxes are skipped).
-    doors: Vec<u32>,
+    /// The doors open now (their boxes are skipped).
     open: std::cell::RefCell<std::collections::HashSet<u32>>,
-    /// Per triangle: the camera's rays pass it (cam_ray).
-    cam_pass: Vec<bool>,
-    /// Per triangle: effect ground projections paint it (Collision::decal); its geometry word is 0 (the silhouette
-    /// shadow's faces: the decal rule without the normal test).
-    decal: Vec<bool>,
-    plain: Vec<bool>,
     /// Mog House furniture boxes (FUN_1016d580): each piece's position and its 12 triangles with normals.
     furniture: Vec<(Vec3, Vec<([Vec3; 3], Vec3)>)>,
     /// The furniture meshes the camera ray tests (FUN_1016b1d0), each with its bounds; while `furcc` (config 0x99 bit 6
@@ -147,10 +147,132 @@ pub fn furniture_box(m: glam::Mat4, size: Vec3) -> Vec<([Vec3; 3], Vec3)> {
 }
 
 /// 4-unit cells centred on the origin, each listing (first triangle, count, resolved late) runs.
+/// Triangle bits: a zero-length edge (FUN_10161130 marks these and the sweep skips them); the camera's rays pass it
+/// (cam_ray); effect ground projections paint it (Collision::decal); its geometry word is 0 and it is no door's box
+/// (the silhouette shadow's faces: the decal rule without the normal test).
+const DEGENERATE: u8 = 1;
+const CAM_PASS: u8 = 2;
+const DECAL: u8 = 4;
+const PLAIN: u8 = 8;
+
+/// Lists of u32 laid end to end: list k is items[start[k]..start[k + 1]] (one allocation, not one a list: the MZB
+/// grid has 250,000 cells).
+#[derive(Default)]
+struct Lists {
+    start: Vec<u32>,
+    items: Vec<u32>,
+}
+
+impl Lists {
+    fn from_vecs(v: Vec<Vec<u32>>) -> Lists {
+        let mut items = Vec::with_capacity(v.iter().map(Vec::len).sum());
+        let mut start = Vec::with_capacity(v.len() + 1);
+        start.push(0);
+        for list in v {
+            items.extend_from_slice(&list);
+            start.push(items.len() as u32);
+        }
+        Lists { start, items }
+    }
+
+    fn get(&self, k: usize) -> &[u32] {
+        match (self.start.get(k), self.start.get(k + 1)) {
+            (Some(&a), Some(&b)) => &self.items[a as usize..b as usize],
+            _ => &[],
+        }
+    }
+}
+
+/// The CELL-unit cells over the triangles' extent, each listing the triangles whose bounds (MARGIN wider) touch it,
+/// in index order.
+#[derive(Default)]
+struct TriCells {
+    x0: i32,
+    z0: i32,
+    w: i32,
+    h: i32,
+    lists: Lists,
+}
+
+impl TriCells {
+    fn build(n: usize, tri: impl Fn(usize) -> [Vec3; 3]) -> TriCells {
+        let span = |t: &[Vec3; 3]| {
+            let (lo, hi) = (t[0].min(t[1]).min(t[2]), t[0].max(t[1]).max(t[2]));
+            (cell(lo.x - MARGIN, lo.z - MARGIN), cell(hi.x + MARGIN, hi.z + MARGIN))
+        };
+        if n == 0 {
+            return TriCells::default();
+        }
+        // Ours: the index stops at FAR_CELL (each triangle's span clamped to it, so every cell within holds what it
+        // did). Some zones park objects millions of units off the map (Ceizak Battlegrounds, scene 705: z
+        // -9,932,920), which stretched the grid to 750 M cells (3 GB: a 64-bit PC reserves it lazily, the PS Vita's
+        // 32-bit heap cannot: "capacity overflow", console run 053). Nobody stands out there.
+        let span = |t: &[Vec3; 3]| {
+            let (a, b) = span(t);
+            ((a.0.max(-FAR_CELL), a.1.max(-FAR_CELL)), (b.0.min(FAR_CELL), b.1.min(FAR_CELL)))
+        };
+        let near = |(a, b): ((i32, i32), (i32, i32))| a.0 <= b.0 && a.1 <= b.1;
+        let (mut lo, mut hi) = ((i32::MAX, i32::MAX), (i32::MIN, i32::MIN));
+        for i in 0..n {
+            let (a, b) = span(&tri(i));
+            if !near((a, b)) {
+                continue;
+            }
+            lo = (lo.0.min(a.0), lo.1.min(a.1));
+            hi = (hi.0.max(b.0), hi.1.max(b.1));
+        }
+        if lo.0 > hi.0 {
+            return TriCells::default();
+        }
+        let (w, h) = (hi.0 - lo.0 + 1, hi.1 - lo.1 + 1);
+        let at = |cx: i32, cz: i32| ((cz - lo.1) * w + (cx - lo.0)) as usize;
+        // Two passes: the counts, then each list filled at its place.
+        let mut start = vec![0u32; (w * h) as usize + 1];
+        for i in 0..n {
+            let (a, b) = span(&tri(i));
+            if !near((a, b)) {
+                continue;
+            }
+            for cx in a.0..=b.0 {
+                for cz in a.1..=b.1 {
+                    start[at(cx, cz) + 1] += 1;
+                }
+            }
+        }
+        for k in 1..start.len() {
+            start[k] += start[k - 1];
+        }
+        let mut fill = start.clone();
+        let mut items = vec![0u32; start[start.len() - 1] as usize];
+        for i in 0..n {
+            let (a, b) = span(&tri(i));
+            if !near((a, b)) {
+                continue;
+            }
+            for cx in a.0..=b.0 {
+                for cz in a.1..=b.1 {
+                    let k = at(cx, cz);
+                    items[fill[k] as usize] = i as u32;
+                    fill[k] += 1;
+                }
+            }
+        }
+        TriCells { x0: lo.0, z0: lo.1, w, h, lists: Lists { start, items } }
+    }
+
+    fn get(&self, (cx, cz): (i32, i32)) -> &[u32] {
+        let (x, z) = (cx - self.x0, cz - self.z0);
+        if x < 0 || z < 0 || x >= self.w || z >= self.h {
+            return &[];
+        }
+        self.lists.get((z * self.w + x) as usize)
+    }
+}
+
 struct Grid {
     w: usize,
     h: usize,
-    cells: Vec<Vec<u32>>,
+    cells: Lists,
     entries: Vec<(u32, u32, bool)>,
     /// Per entry: its triangles' bounds (ours: entries a segment's box misses are skipped, the result is the same).
     bounds: Vec<(Vec3, Vec3)>,
@@ -168,7 +290,7 @@ impl Grid {
         let rows = (cz - 1).max(0)..=(cz + 1).min(self.h as i32 - 1);
         for z in rows {
             for x in (cx - 1).max(0)..=(cx + 1).min(self.w as i32 - 1) {
-                let list = &self.cells[z as usize * self.w + x as usize];
+                let list = self.cells.get(z as usize * self.w + x as usize);
                 for late in [false, true] {
                     for &e in list {
                         let (first, count, l) = self.entries[e as usize];
@@ -318,26 +440,24 @@ impl Ground {
         match scene.collision.as_ref() {
             Some(c) => Self::from_collision(c, &scene.light_keys),
             None => Self {
-                tris: Vec::new(),
+                verts: Vec::new(),
+                idx: Vec::new(),
                 normals: Vec::new(),
-                y_range: Vec::new(),
-                degenerate: Vec::new(),
-                cells: HashMap::new(),
+                bits: Vec::new(),
+                cells: TriCells::default(),
                 grid: None,
                 body: Cell::new(Body::NEW),
-                covers: Vec::new(),
-                map_keys: Vec::new(),
                 kinds: Vec::new(),
-                areas: Vec::new(),
                 objs: Vec::new(),
+                obj_y: Vec::new(),
+                obj_cover: Vec::new(),
+                obj_key: Vec::new(),
+                obj_area: Vec::new(),
+                obj_door: Vec::new(),
                 obj_lights: Vec::new(),
                 obj_water: Vec::new(),
                 obj_vis: Vec::new(),
-                doors: Vec::new(),
                 open: Default::default(),
-                cam_pass: Vec::new(),
-                decal: Vec::new(),
-                plain: Vec::new(),
                 furniture: Vec::new(),
                 furn_mesh: Vec::new(),
                 furcc: true,
@@ -352,11 +472,42 @@ impl Ground {
 
     /// `light_keys`: the point-light table the objects' light keys resolve against.
     pub fn from_collision(c: &crate::dat::collision::Collision, light_keys: &[u32]) -> Self {
-        let tris = c.tris.clone();
-        let y_range = c.object.iter().map(|&o| c.objects[o as usize].y_range).collect();
-        let covers = c.object.iter().map(|&o| c.objects[o as usize].flags & 4 != 0).collect();
-        let map_keys = c.object.iter().map(|&o| map_key_of(c.objects[o as usize].flags)).collect();
-        let areas = c.object.iter().map(|&o| c.objects[o as usize].area).collect();
+        Self::from_collision_owned(c.clone(), light_keys)
+    }
+
+    /// As from_collision, taking the collision's per-triangle arrays over instead of copying them (the PS Vita: an
+    /// outdoor zone's are 30 MiB, and two copies at once ran its heap close to full).
+    pub fn from_collision_owned(mut c: crate::dat::collision::Collision, light_keys: &[u32]) -> Self {
+        // The per-triangle arrays are taken over, and what is per object stays per object, so the zone's arrays are
+        // not held twice while this builds (the PS Vita: West Altepa's 811k triangles).
+        let (verts, idx) = (std::mem::take(&mut c.verts), std::mem::take(&mut c.idx));
+        let corner = |i: usize| idx[i].map(|k| verts[k as usize]);
+        let n = idx.len();
+        let objs = std::mem::take(&mut c.object);
+        let obj_door: Vec<u32> = c.objects.iter().map(|o| o.door).collect();
+        let bits: Vec<u8> = (0..n)
+            .map(|i| {
+                let [a, b, t] = corner(i);
+                let mut f = 0;
+                if a == b || b == t || t == a {
+                    f |= DEGENERATE;
+                }
+                if c.cam_pass[i] {
+                    f |= CAM_PASS;
+                }
+                if c.decal[i] {
+                    f |= DECAL;
+                }
+                if c.flags[i] == 0 && obj_door[objs[i] as usize] == 0 {
+                    f |= PLAIN;
+                }
+                f
+            })
+            .collect();
+        for v in [std::mem::take(&mut c.cam_pass), std::mem::take(&mut c.decal)] {
+            drop(v);
+        }
+        drop(std::mem::take(&mut c.flags));
         // FUN_1017aba0: keys with bytes 1..3 'lgb' are skipped.
         let slot = |key: u32| match light_keys.iter().position(|&k| k == key) {
             Some(s) if key != 0 && key & 0xffff_ff00 != 0x6267_6c00 && s < 255 => s as u8 + 1,
@@ -365,57 +516,71 @@ impl Ground {
         let obj_lights = c.objects.iter().map(|o| o.lights.map(slot)).collect();
         let obj_water = c.objects.iter().map(|o| crate::dat::collision::water_of(o.flags)).collect();
         let obj_vis = c.objects.iter().map(|o| o.vis).collect();
-        let degenerate = tris.iter().map(|[a, b, c]| *a == *b || *b == *c || *c == *a).collect();
-        let mut cells: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
-        for (i, t) in tris.iter().enumerate() {
-            let lo = t[0].min(t[1]).min(t[2]);
-            let hi = t[0].max(t[1]).max(t[2]);
-            let (a, b) = (cell(lo.x - MARGIN, lo.z - MARGIN), cell(hi.x + MARGIN, hi.z + MARGIN));
-            for cx in a.0..=b.0 {
-                for cz in a.1..=b.1 {
-                    cells.entry((cx, cz)).or_default().push(i as u32);
-                }
-            }
-        }
+        let obj_y = c.objects.iter().map(|o| o.y_range).collect();
+        let obj_cover = c.objects.iter().map(|o| o.flags & 4 != 0).collect();
+        let obj_key = c.objects.iter().map(|o| map_key_of(o.flags)).collect();
+        let obj_area = c.objects.iter().map(|o| o.area).collect();
+        let cells = TriCells::build(n, corner);
         let entries =
             c.entries.iter().map(|e| (e.first, e.count, c.objects[e.object as usize].flags & 2 != 0)).collect();
         let bounds = c
             .entries
             .iter()
             .map(|e| {
-                tris[e.first as usize..(e.first + e.count) as usize]
-                    .iter()
-                    .flatten()
-                    .fold((Vec3::MAX, Vec3::MIN), |(lo, hi), v| (lo.min(*v), hi.max(*v)))
+                (e.first as usize..(e.first + e.count) as usize)
+                    .flat_map(corner)
+                    .fold((Vec3::MAX, Vec3::MIN), |(lo, hi), v| (lo.min(v), hi.max(v)))
             })
             .collect();
-        let grid = Some(Grid { w: c.grid.0, h: c.grid.1, cells: c.cells.clone(), entries, bounds });
-        let doors = c.object.iter().map(|&o| c.objects[o as usize].door).collect();
+        let grid = Some(Grid {
+            w: c.grid.0,
+            h: c.grid.1,
+            cells: Lists::from_vecs(std::mem::take(&mut c.cells)),
+            entries,
+            bounds,
+        });
         Self {
-            tris,
-            normals: c.normals.clone(),
-            y_range,
-            degenerate,
+            verts,
+            idx,
+            normals: std::mem::take(&mut c.normals),
+            bits,
             cells,
             grid,
             body: Cell::new(Body::NEW),
-            covers,
-            map_keys,
-            kinds: c.kinds.clone(),
-            areas,
-            objs: c.object.clone(),
+            kinds: std::mem::take(&mut c.kinds),
+            objs,
+            obj_y,
+            obj_cover,
+            obj_key,
+            obj_area,
+            obj_door,
             obj_lights,
             obj_water,
             obj_vis,
-            doors,
             open: Default::default(),
-            cam_pass: c.cam_pass.clone(),
-            decal: c.decal.clone(),
-            plain: c.flags.iter().zip(&c.object).map(|(&f, &o)| f == 0 && c.objects[o as usize].door == 0).collect(),
             furniture: Vec::new(),
             furn_mesh: Vec::new(),
             furcc: true,
         }
+    }
+
+    /// Triangle `i`'s corners.
+    fn tri(&self, i: usize) -> [Vec3; 3] {
+        self.idx[i].map(|k| self.verts[k as usize])
+    }
+
+    /// Triangle `i`'s object index.
+    fn obj(&self, i: usize) -> Option<usize> {
+        self.objs.get(i).map(|&o| o as usize)
+    }
+
+    fn bit(&self, i: usize, b: u8) -> bool {
+        self.bits.get(i).is_some_and(|f| f & b != 0)
+    }
+
+    /// Triangle `i`'s door (0 none).
+    fn door(&self, i: usize) -> u32 {
+        self.obj(i).and_then(|o| self.obj_door.get(o)).copied().unwrap_or(0)
     }
 
     /// FUN_10182700's cells: the MZB cell of `c` (truncated) and its neighbours clamped to the grid; None without one.
@@ -436,16 +601,16 @@ impl Ground {
     /// vertices, three a triangle.
     pub fn cell_tris(&self, x: usize, z: usize, any: bool) -> Vec<Vec3> {
         let Some(g) = self.grid.as_ref() else { return Vec::new() };
-        let flags = if any { &self.plain } else { &self.decal };
+        let flag = if any { PLAIN } else { DECAL };
         let mut out = Vec::new();
-        for &k in g.cells.get(z * g.w + x).map_or(&[][..], |v| &v[..]) {
+        for &k in g.cells.get(z * g.w + x) {
             let Some(&(first, count, _)) = g.entries.get(k as usize) else { continue };
             let mut n = 0;
             for t in first as usize..(first + count) as usize {
-                if flags.get(t) != Some(&true) {
+                if !self.bit(t, flag) {
                     continue;
                 }
-                out.extend_from_slice(&self.tris[t]);
+                out.extend_from_slice(&self.tri(t));
                 n += 1;
                 if n > 1500 {
                     break;
@@ -462,14 +627,14 @@ impl Ground {
         let mut out = Vec::new();
         for z in z0..=z1 {
             for x in x0..=x1 {
-                for &k in g.cells.get(z * g.w + x).map_or(&[][..], |v| &v[..]) {
+                for &k in g.cells.get(z * g.w + x) {
                     let Some(&(first, count, _)) = g.entries.get(k as usize) else { continue };
                     let mut n = 0;
                     for t in first as usize..(first + count) as usize {
-                        if self.decal.get(t) != Some(&true) {
+                        if !self.bit(t, DECAL) {
                             continue;
                         }
-                        out.extend_from_slice(&self.tris[t]);
+                        out.extend_from_slice(&self.tri(t));
                         n += 1;
                         if n > 1500 {
                             break;
@@ -501,7 +666,7 @@ impl Ground {
             .map(|(d, _)| d)
             .collect();
         let mut open = self.open.borrow_mut();
-        open.extend(self.doors.iter().copied().filter(|d| *d != 0 && !kept.contains(d)));
+        open.extend((0..self.objs.len()).map(|i| self.door(i)).filter(|d| *d != 0 && !kept.contains(d)));
         kept.into_iter().collect()
     }
 
@@ -510,19 +675,20 @@ impl Ground {
     pub fn key_borders(&self, a: u8, b: u8) -> (Vec<(Vec3, usize)>, Vec<(u8, usize)>) {
         let floor = |i: usize| self.normals.get(i).is_some_and(|n| n.y.abs() > 0.6);
         let mut keys: std::collections::BTreeMap<u8, usize> = Default::default();
-        for (_, k) in self.map_keys.iter().enumerate().filter(|(i, _)| floor(*i)) {
-            *keys.entry(*k).or_default() += 1;
+        let key = |i: usize| self.obj(i).and_then(|o| self.obj_key.get(o)).copied().unwrap_or(0);
+        for i in (0..self.objs.len()).filter(|&i| floor(i)) {
+            *keys.entry(key(i)).or_default() += 1;
         }
         let cell = |p: Vec3| (p.x.floor() as i32, p.z.floor() as i32);
         let mut grid: HashMap<(i32, i32), Vec<Vec3>> = HashMap::new();
-        for i in (0..self.tris.len()).filter(|&i| self.map_keys[i] == b && floor(i)) {
-            for p in self.tris[i] {
+        for i in (0..self.idx.len()).filter(|&i| key(i) == b && floor(i)) {
+            for p in self.tri(i) {
                 grid.entry(cell(p)).or_default().push(p);
             }
         }
         let mut hits: Vec<Vec3> = Vec::new();
-        for i in (0..self.tris.len()).filter(|&i| self.map_keys[i] == a && floor(i)) {
-            for p in self.tris[i] {
+        for i in (0..self.idx.len()).filter(|&i| key(i) == a && floor(i)) {
+            for p in self.tri(i) {
                 let (cx, cz) = cell(p);
                 let near = (-1..=1).any(|dx| {
                     (-1..=1)
@@ -549,8 +715,13 @@ impl Ground {
     /// Each door's id and the centre of its box (zone-path's listing).
     pub fn door_boxes(&self) -> Vec<(u32, Vec3)> {
         let mut sum: std::collections::BTreeMap<u32, (Vec3, f32)> = Default::default();
-        for (d, t) in self.doors.iter().zip(&self.tris).filter(|(d, _)| **d != 0) {
-            let e = sum.entry(*d).or_insert((Vec3::ZERO, 0.0));
+        for i in 0..self.idx.len() {
+            let d = self.door(i);
+            if d == 0 {
+                continue;
+            }
+            let e = sum.entry(d).or_insert((Vec3::ZERO, 0.0));
+            let t = self.tri(i);
             e.0 += t[0] + t[1] + t[2];
             e.1 += 3.0;
         }
@@ -570,11 +741,11 @@ impl Ground {
         let mut out = Vec::new();
         for cx in lo.0..=hi.0 {
             for cz in lo.1..=hi.1 {
-                for &i in self.cells.get(&(cx, cz)).into_iter().flatten() {
+                for &i in self.cells.get((cx, cz)) {
                     let i = i as usize;
-                    let t = self.tris[i];
+                    let t = self.tri(i);
                     if self.live(i)
-                        && !self.degenerate[i]
+                        && !self.bit(i, DEGENERATE)
                         && seen.insert(i)
                         && t.iter().any(|v| (v.x - x).powi(2) + (v.z - z).powi(2) <= r * r)
                     {
@@ -587,20 +758,20 @@ impl Ground {
     }
 
     /// Every live triangle (mods: game.collision_mesh).
-    pub fn all_tris(&self) -> impl Iterator<Item = &[Vec3; 3]> + '_ {
-        self.tris.iter().enumerate().filter(|&(i, _)| self.live(i) && !self.degenerate[i]).map(|(_, t)| t)
+    pub fn all_tris(&self) -> impl Iterator<Item = [Vec3; 3]> + '_ {
+        (0..self.idx.len()).filter(|&i| self.live(i) && !self.bit(i, DEGENERATE)).map(|i| self.tri(i))
     }
 
     /// Triangle `i` counts: not the box of an open door.
     fn live(&self, i: usize) -> bool {
-        match self.doors.get(i) {
-            Some(&d) if d != 0 => !self.open.borrow().contains(&d),
-            _ => true,
+        match self.door(i) {
+            0 => true,
+            d => !self.open.borrow().contains(&d),
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.tris.is_empty()
+        self.idx.is_empty()
     }
 
     /// The normal of the floor face under feet at `p` (as `surface` finds it), turned to +y (into the floor;
@@ -628,7 +799,7 @@ impl Ground {
     /// The area 4cc of the floor under `p` (FUN_100a3560: the ground info +0x34), None without a floor.
     pub fn area(&self, p: Vec3) -> Option<u32> {
         let (_, i) = self.floor_face(p)?;
-        self.areas.get(i).copied()
+        self.obj(i).and_then(|o| self.obj_area.get(o)).copied()
     }
 
     /// The wade height under `p` (FUN_100d4bc0: the floor's type 9 and its object's water, actor +0x174 / +0x178);
@@ -643,10 +814,8 @@ impl Ground {
     /// feet, FUN_10162470) and whether its object is covered (actor+0x17c).
     pub fn surface(&self, p: Vec3) -> (u8, bool) {
         match self.floor_face(p) {
-            Some((h, i)) if h - p.y <= 0.4 => {
-                (self.kinds.get(i).copied().unwrap_or(0), self.covers.get(i).copied().unwrap_or(false))
-            }
-            Some((_, i)) => (0, self.covers.get(i).copied().unwrap_or(false)),
+            Some((h, i)) if h - p.y <= 0.4 => (self.kinds.get(i).copied().unwrap_or(0), self.cover(i)),
+            Some((_, i)) => (0, self.cover(i)),
             None => (0, false),
         }
     }
@@ -657,7 +826,12 @@ impl Ground {
         let hits = || self.hits(eye.x, eye.z);
         let down = hits().filter(|h| h.0 >= eye.y - 0.51 && h.0 <= eye.y + 100.0).min_by(|a, b| a.0.total_cmp(&b.0));
         let up = || hits().filter(|h| h.0 <= eye.y + 0.51 && h.0 >= eye.y - 15.0).max_by(|a, b| a.0.total_cmp(&b.0));
-        down.or_else(up).is_some_and(|h| self.covers.get(h.1).copied().unwrap_or(false))
+        down.or_else(up).is_some_and(|h| self.cover(h.1))
+    }
+
+    /// Triangle `i`'s object is covered (+0xa4 bit 2).
+    fn cover(&self, i: usize) -> bool {
+        self.obj(i).and_then(|o| self.obj_cover.get(o)).copied().unwrap_or(false)
     }
 
     /// FUN_101813f0 / FUN_1016a2d0 for the camera lists (FUN_10179390): a ray from 0.51 above the eye 100 down, else
@@ -680,11 +854,11 @@ impl Ground {
         let hits = || self.hits(p.x, p.z);
         let down = hits().filter(|h| h.0 >= p.y - 0.51 && h.0 <= p.y - 0.51 + 10.0).min_by(|a, b| a.0.total_cmp(&b.0));
         let up = || hits().filter(|h| h.0 <= p.y + 0.51 && h.0 >= p.y + 0.51 - 15.0).max_by(|a, b| a.0.total_cmp(&b.0));
-        down.or_else(up).and_then(|h| self.map_keys.get(h.1).copied()).unwrap_or(0)
+        down.or_else(up).and_then(|h| self.obj(h.1)).and_then(|o| self.obj_key.get(o)).copied().unwrap_or(0)
     }
 
     fn near(&self, x: f32, z: f32) -> impl Iterator<Item = usize> + '_ {
-        self.cells.get(&cell(x, z)).into_iter().flatten().map(|&i| i as usize).filter(|&i| self.live(i))
+        self.cells.get(cell(x, z)).iter().map(|&i| i as usize).filter(|&i| self.live(i))
     }
 
     /// Highest face at (x, z) no more than `step` above `feet_y`, i.e. y >= feet_y - step.
@@ -749,7 +923,7 @@ impl Ground {
     /// Heights of the faces over (x, z), with their triangle (worked out as read: nothing is collected).
     fn hits(&self, x: f32, z: f32) -> impl Iterator<Item = (f32, usize)> + '_ {
         self.near(x, z).filter_map(move |i| {
-            let [a, b, c] = self.tris[i];
+            let [a, b, c] = self.tri(i);
             let d = (b.x - a.x) * (c.z - a.z) - (c.x - a.x) * (b.z - a.z);
             if d.abs() < 1e-8 {
                 return None;
@@ -783,7 +957,7 @@ impl Ground {
         let (mut best, mut hit) = (1e6f32, None);
         for z in (cz - 2).max(0)..=(cz + 2).min(g.h as i32 - 1) {
             for x in (cx - 2).max(0)..=(cx + 2).min(g.w as i32 - 1) {
-                for &en in &g.cells[z as usize * g.w + x as usize] {
+                for &en in g.cells.get(z as usize * g.w + x as usize) {
                     let (bl, bh) = g.bounds[en as usize];
                     if !seen.insert(en)
                         || bh.x < lo.x
@@ -797,11 +971,11 @@ impl Ground {
                     }
                     let (first, count, _) = g.entries[en as usize];
                     for i in first as usize..(first + count) as usize {
-                        let (ylo, yhi) = self.y_range[i];
-                        if self.cam_pass[i] || yhi < lo.y || ylo > hi.y || !self.live(i) {
+                        let (ylo, yhi) = self.obj_y[self.objs[i] as usize];
+                        if self.bit(i, CAM_PASS) || yhi < lo.y || ylo > hi.y || !self.live(i) {
                             continue;
                         }
-                        let [a, b, c] = self.tris[i];
+                        let [a, b, c] = self.tri(i);
                         let n = self.normals[i];
                         let d = n.dot(e - s);
                         if d == 0.0 {
@@ -863,7 +1037,7 @@ impl Ground {
                 if !checked.insert(i) {
                     continue;
                 }
-                let [a, b, c] = self.tris[i];
+                let [a, b, c] = self.tri(i);
                 // Moller-Trumbore
                 let (e1, e2) = (b - a, c - a);
                 let h = d.cross(e2);
@@ -936,7 +1110,7 @@ impl Ground {
                 let (c0, c1) = (cell(lo.x, lo.z), cell(hi.x, hi.z));
                 let mut ids: Vec<u32> = (c0.0..=c1.0)
                     .flat_map(|cx| (c0.1..=c1.1).map(move |cz| (cx, cz)))
-                    .flat_map(|k| self.cells.get(&k).into_iter().flatten().copied())
+                    .flat_map(|k| self.cells.get(k).iter().copied())
                     .collect();
                 ids.sort_unstable();
                 ids.dedup();
@@ -949,11 +1123,11 @@ impl Ground {
                 break;
             }
             let i = i as usize;
-            let (ymin, ymax) = self.y_range[i];
-            if self.degenerate[i] || ymin > y_hi || ymax < y_lo || !self.live(i) {
+            let (ymin, ymax) = self.obj_y[self.objs[i] as usize];
+            if self.bit(i, DEGENERATE) || ymin > y_hi || ymax < y_lo || !self.live(i) {
                 continue;
             }
-            let v = self.tris[i];
+            let v = self.tri(i);
             let l = v.map(local);
             let (bmin, bmax) = (l[0].min(l[1]).min(l[2]), l[0].max(l[1]).max(l[2]));
             let (mid, half) = ((bmin + bmax) * 0.5, (bmax - bmin) * 0.5);
@@ -1167,42 +1341,38 @@ pub(super) mod tests {
                 normals.push(-(t[1] - t[0]).cross(t[2] - t[0]).normalize());
             }
         }
-        let mut cells: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
-        for (i, t) in tris.iter().enumerate() {
-            let (lo, hi) = (t[0].min(t[1]).min(t[2]), t[0].max(t[1]).max(t[2]));
-            let (a, b) = (cell(lo.x - MARGIN, lo.z - MARGIN), cell(hi.x + MARGIN, hi.z + MARGIN));
-            for cx in a.0..=b.0 {
-                for cz in a.1..=b.1 {
-                    cells.entry((cx, cz)).or_default().push(i as u32);
-                }
-            }
-        }
         let n = tris.len();
-        // One MZB entry listed in every cell of a 256-unit grid, for cam_ray.
         let bounds = vec![tris.iter().flatten().fold((Vec3::MAX, Vec3::MIN), |(lo, hi), v| (lo.min(*v), hi.max(*v)))];
-        let grid =
-            Some(Grid { w: 64, h: 64, cells: vec![vec![0]; 64 * 64], entries: vec![(0, n as u32, false)], bounds });
+        let verts: Vec<Vec3> = tris.iter().flatten().copied().collect();
+        let idx: Vec<[u32; 3]> = (0..n as u32).map(|i| [3 * i, 3 * i + 1, 3 * i + 2]).collect();
+        let cells = TriCells::build(n, |i| idx[i].map(|k| verts[k as usize]));
+        // One MZB entry listed in every cell of a 256-unit grid, for cam_ray.
+        let grid = Some(Grid {
+            w: 64,
+            h: 64,
+            cells: Lists::from_vecs(vec![vec![0]; 64 * 64]),
+            entries: vec![(0, n as u32, false)],
+            bounds,
+        });
         Ground {
-            tris,
+            verts,
+            idx,
             normals,
-            y_range: vec![(f32::MIN, f32::MAX); n],
-            degenerate: vec![false; n],
+            bits: vec![DECAL | PLAIN; n],
             cells,
             grid,
             body: Cell::new(Body::NEW),
-            covers: vec![false; n],
-            map_keys: vec![0; n],
             kinds: vec![0; n],
-            areas: vec![0; n],
             objs: vec![0; n],
+            obj_y: vec![(f32::MIN, f32::MAX)],
+            obj_cover: vec![false],
+            obj_key: vec![0],
+            obj_area: vec![0],
+            obj_door: vec![0],
             obj_lights: vec![[0; 4]],
             obj_water: vec![0.0],
             obj_vis: vec![0],
-            doors: vec![0; n],
             open: Default::default(),
-            cam_pass: vec![false; n],
-            decal: vec![true; n],
-            plain: vec![true; n],
             furniture: Vec::new(),
             furn_mesh: Vec::new(),
             furcc: true,
@@ -1494,15 +1664,14 @@ pub(super) mod tests {
                 "zone {id}: file {}, warnings {:?}, collision tris {:?}",
                 crate::dat::zone::file_id(id),
                 s.warnings,
-                c.map(|c| c.tris.len())
+                c.map(|c| c.idx.len())
             );
             if let Some(c) = c {
                 let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
-                for t in &c.tris {
-                    for v in t {
-                        lo = lo.min(*v);
-                        hi = hi.max(*v);
-                    }
+                // Every corner is some triangle's (parse adds them as they are used).
+                for v in &c.verts {
+                    lo = lo.min(*v);
+                    hi = hi.max(*v);
                 }
                 println!("  bounds {lo} .. {hi}");
             }

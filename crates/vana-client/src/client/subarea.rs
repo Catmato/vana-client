@@ -162,6 +162,6 @@ mod tests {
         assert!(l.textures.len() > 10);
         let sub = zone::load_scene(&keys, &index.read(zone::file_id(335)).unwrap()).unwrap();
         let merged = zc.merged(sub.collision.as_ref().unwrap(), 335);
-        assert_eq!(merged.tris.len(), zc.tris.len() - stand_ins + sub.collision.as_ref().unwrap().tris.len());
+        assert_eq!(merged.idx.len(), zc.idx.len() - stand_ins + sub.collision.as_ref().unwrap().idx.len());
     }
 }

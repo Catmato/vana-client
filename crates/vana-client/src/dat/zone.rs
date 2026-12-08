@@ -976,6 +976,7 @@ pub fn load_scene(keys: &Keys, file: &[u8]) -> Result<ZoneScene> {
     // Door boxes go into the grid once both the collision and the RID records are in.
     if let Some(c) = scene.collision.as_mut() {
         c.add_door_boxes(&scene.regions);
+        c.shrink();
     }
     if crate::material::available() {
         let n = crate::material::attach(&mut scene.textures);
