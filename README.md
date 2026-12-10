@@ -4,6 +4,19 @@
 
 # vana-client
 
+> **This is a fork of [lenonk/vana-client](https://github.com/lenonk/vana-client) that adds a PS Vita / PS TV
+> port.** To play on a Vita or PS TV, read the [install guide](docs/vita.md) and get the VPK from this fork's
+> [releases page](https://github.com/Catmato/vana-client/releases). Everything after the Vita section below is the
+> upstream project's description of the desktop client, which this fork still builds from the same code.
+
+## PS Vita / PS TV port (this fork)
+
+A native build for the PlayStation Vita and PlayStation TV (custom firmware). It logs in to an LSB server, draws
+zones, characters and effects, plays music and sound, and handles combat, NPC talk and the main menus at up to
+60 fps. Installation, controls and what is missing: [docs/vita.md](docs/vita.md).
+
+## The desktop client (Linux, Windows, macOS)
+
 A native client for FINAL FANTASY XI, written in Rust, for [LandSandBoat](https://github.com/LandSandBoat/server)
 (LSB) servers. It runs without Wine and without PlayOnline: it reads the game's data files and talks to the
 server directly.
@@ -13,16 +26,9 @@ from the game's files and from the behaviour of the original executable. Improve
 Retail limits that only existed because of 2002 hardware, like the 30 fps cap, become settings.
 
 It runs on Linux (x86-64 and ARM), Windows and macOS (Apple Silicon and Intel); builds of each are on the
-[releases page](https://github.com/lenonk/vana-client/releases).
+upstream [releases page](https://github.com/lenonk/vana-client/releases).
 
 If you're having trouble or just want to chat, join us on [Discord](https://discord.gg/9WNtDsdw9y).
-
-## PS Vita / PS TV port (this fork)
-
-This fork adds a native build for the PlayStation Vita and PlayStation TV (custom firmware). It logs in to an LSB
-server, draws zones, characters and effects, plays music and sound, and handles combat, NPC talk and the main
-menus at up to 60 fps. Installation, controls and what is missing: [docs/vita.md](docs/vita.md). The VPK is on
-this fork's [releases page](https://github.com/Catmato/vana-client/releases).
 
 ## Two interfaces
 
