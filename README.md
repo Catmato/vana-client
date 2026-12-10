@@ -17,6 +17,13 @@ It runs on Linux (x86-64 and ARM), Windows and macOS (Apple Silicon and Intel); 
 
 If you're having trouble or just want to chat, join us on [Discord](https://discord.gg/9WNtDsdw9y).
 
+## PS Vita / PS TV port (this fork)
+
+This fork adds a native build for the PlayStation Vita and PlayStation TV (custom firmware). It logs in to an LSB
+server, draws zones, characters and effects, plays music and sound, and handles combat, NPC talk and the main
+menus at up to 60 fps. Installation, controls and what is missing: [docs/vita.md](docs/vita.md). The VPK is on
+this fork's [releases page](https://github.com/Catmato/vana-client/releases).
+
 ## Two interfaces
 
 The client has two interfaces, switched at any time in Config > Settings > Client > Interface:
