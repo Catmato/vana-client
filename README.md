@@ -8,6 +8,7 @@
 > port.** To play on a Vita or PS TV, read the [install guide](docs/vita.md) and get the VPK from this fork's
 > [releases page](https://github.com/Catmato/vana-client/releases). Everything after the Vita section below is the
 > upstream project's description of the desktop client, which this fork still builds from the same code.
+ The Vita port is entirely vibe coded (or cuck coded as I like to call it) so support will be very limited.
 
 ## PS Vita / PS TV port (this fork)
 
