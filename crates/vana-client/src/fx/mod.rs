@@ -12,11 +12,18 @@ pub mod sched;
 pub mod sound;
 pub mod spline;
 mod tasks;
+// The PS Vita build uses part of the effects so far (vita/world.rs).
+#[cfg_attr(target_os = "vita", allow(unused_imports))]
 pub use tasks::is_skill_file;
+#[cfg_attr(not(target_os = "vita"), allow(unused_imports))]
+pub use tasks::skill_files;
 pub mod trail;
 pub mod voyage;
+#[cfg_attr(target_os = "vita", allow(unused_imports))]
 pub use tasks::event_action_file;
+#[cfg_attr(target_os = "vita", allow(unused_imports))]
 pub use tasks::{HOLD_REACT, HOLD_STATUS};
+#[cfg_attr(target_os = "vita", allow(unused_imports))]
 pub use tasks::{effects_allowed, filter_class};
 
 use crate::dat::generator::{KeyFrame, Op, kind};
@@ -979,6 +986,9 @@ pub struct LampScan {
     pub shells: usize,
 }
 
+/// A library load, run on the worker `Effects.load_jobs` names.
+pub type LoadJob = Box<dyn FnOnce() + Send>;
+
 /// Every running generator and live element.
 pub struct Effects {
     pub reg: Registry,
@@ -1083,6 +1093,19 @@ pub struct Effects {
     /// FUN_10002d80: Misc.'s weather density (config 0x3b as a float, DAT_10456a68), or 1.0 while an event forces it
     /// (DAT_10487ef5, event op 0xab subs 9 / 10).
     pub weather_density: f32,
+    /// Chunk kinds loaded hollow (lib::hollow) in the actors' and skill files: none on the desktop; the PS Vita
+    /// leaves out what the effects never read (skeletons, skinned meshes, motion data) to save memory.
+    pub hollow_kinds: Vec<u8>,
+    /// Where a library load goes: None (the desktop) = a thread of its own each; Some = one worker the owner made
+    /// (the PS Vita: its threads are few, and dozens of actors' files at once ran out of them, console run 070).
+    pub load_jobs: Option<std::sync::mpsc::Sender<LoadJob>>,
+    /// 0 (the desktop): every generator runs every frame. N > 1 (the PS Vita, whose CPU can't run Ru'Hmet's ~970 a
+    /// frame: 8 ms, console run 073): a zone / sub-area generator placed beyond D + FAR_MARGIN from the eye (past the
+    /// fog's end: nothing there shows) runs one frame in N (staggered by slot) with N frames' time.
+    pub far_every: u32,
+    /// 0 (the desktop) or (M, d): such a generator nearer than that but beyond d runs one frame in M (the Sea Serpent
+    /// Grotto: ~900 glow generators within D, 5 ms a frame on the console, run 076).
+    pub mid_every: (u32, f32),
     pub releases: Vec<u32>,
     /// Load holds taken here (op 0x80's skillchain burst, FUN_100a8e30); released like the action's.
     pub loads: Vec<u32>,
@@ -1248,6 +1271,9 @@ impl Default for Effects {
     }
 }
 
+/// Effects.far_every's margin past the draw distance D (a far generator's particles may drift into the fog's end).
+const FAR_MARGIN: f32 = 40.0;
+
 impl Effects {
     pub fn new() -> Self {
         let (load_tx, load_rx) = std::sync::mpsc::channel();
@@ -1314,6 +1340,10 @@ impl Effects {
             equip_calls: Vec::new(),
             weapon_effect_off: false,
             weather_density: 1.0,
+            hollow_kinds: Vec::new(),
+            load_jobs: None,
+            far_every: 0,
+            mid_every: (0, 0.0),
             releases: Vec::new(),
             loads: Vec::new(),
             reacts: Vec::new(),
@@ -2155,8 +2185,34 @@ impl Effects {
         self.step_models(f, actors);
         self.step_decals(actors);
         let voyage = self.voyage;
+        let (every, far) = (self.far_every.max(1), f.draw_distance + FAR_MARGIN);
+        let (mid_every, mid) = (self.mid_every.0.max(1), self.mid_every.1);
+        let slow = Frame { dt: f.dt * every as f32, seconds: f.seconds * every as f32, ..*f };
+        let mid_f = Frame { dt: f.dt * mid_every as f32, seconds: f.seconds * mid_every as f32, ..*f };
+        let base = f;
         for i in 0..self.insts.len() {
             let Some(inst) = self.insts[i].as_mut().filter(|x| !x.held) else { continue };
+            let mut f = base;
+            if (every > 1 || mid_every > 1)
+                && matches!(inst.owner, Owner::Zone | Owner::SubArea)
+                && inst.driven.is_none()
+            {
+                let p = inst.streams[1].first().map(|o| Vec3::new(o.f32(5), o.f32(6), o.f32(7))).unwrap_or_default();
+                let d2 = (inst.matrix.map_or(p, |m| m.transform_point3(p)) - f.eye).length_squared();
+                let n = if every > 1 && d2 > far * far {
+                    every
+                } else if mid_every > 1 && d2 > mid * mid {
+                    mid_every
+                } else {
+                    1
+                };
+                if n > 1 {
+                    if (self.ticks as usize).wrapping_add(i) % n as usize != 0 {
+                        continue;
+                    }
+                    f = if n == every { &slow } else { &mid_f };
+                }
+            }
             attach(inst, f, voyage);
             // Generator op 0x11: follow the actors every frame.
             if let Some(word) = inst.streams[0].iter().find(|o| o.code == 0x11).map(|o| o.u32(1))
@@ -3224,17 +3280,32 @@ impl Effects {
     /// infinite, denormal) are not inserted. Nodes insert in their task's update, i.e. in the task walk: an
     /// after-image's task sits by the scheduler that made it (`None`), ahead of the elements, which the factory
     /// moves to the front of bucket 0xb (`run_order`): the newest element inserts, and draws, first.
-    fn table_order(mut v: Vec<(f32, Option<RunKey>, u32)>) -> Vec<(f32, u32)> {
-        v.retain(|n| n.0 == 0.0 || n.0.is_normal());
-        v.sort_by_key(|n| n.1.map(std::cmp::Reverse));
-        let mut v: Vec<(usize, (f32, Option<RunKey>, u32))> = v.into_iter().enumerate().collect();
-        v.sort_by(|(i, a), (j, b)| {
-            // + 0.0: -0.0 is 0 to retail's compare.
-            let (ka, kb) = (a.0.clamp(0.0, 512.0) + 0.0, b.0.clamp(0.0, 512.0) + 0.0);
-            let (na, nb) = (a.0 < 0.0, b.0 < 0.0);
-            kb.total_cmp(&ka).then(na.cmp(&nb)).then(if na { j.cmp(i) } else { i.cmp(j) })
-        });
-        v.into_iter().map(|(_, (k, _, i))| (k, i)).collect()
+    ///
+    /// One unstable sort on precomputed keys (the Vita sorts ~550 a frame in the Sea Serpent Grotto), the order of a
+    /// stable sort by walk place (after-images first, as given; then the newest element first) followed by a
+    /// stable sort by clamped key, below-0 ties reversed.
+    fn table_order(v: Vec<(f32, Option<RunKey>, u32)>) -> Vec<(f32, u32)> {
+        // One integer key a node, compared as a whole (the Vita's sort with nested comparisons took ~6 us an
+        // element): the clamped key's bits, larger first (+ 0.0 makes -0.0 the 0 of retail's compare, and a key in
+        // [0, 512] orders as its bits); below 0 last; then the walk place: None first, the larger run key first, as
+        // given (reversed below 0).
+        let mut n: Vec<((u32, bool, u128, u32), f32, u32)> = v
+            .into_iter()
+            .filter(|n| n.0 == 0.0 || n.0.is_normal())
+            .enumerate()
+            .map(|(at, (k, run, i))| {
+                let below = k < 0.0;
+                let place = run.map_or(0, |(born, (m, started), serial)| {
+                    let r = (born as u128) << 65 | (m as u128 & 1) << 64 | (started as u128) << 32 | serial as u128;
+                    1 << 97 | (!r & ((1 << 97) - 1))
+                });
+                let at = at as u32;
+                let key = if below { (!place, !at) } else { (place, at) };
+                ((!(k.clamp(0.0, 512.0) + 0.0).to_bits(), below, key.0, key.1), k, i)
+            })
+            .collect();
+        n.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        n.into_iter().map(|x| (x.1, x.2)).collect()
     }
 
     fn elem_nodes(&self) -> impl Iterator<Item = (f32, Option<RunKey>, u32)> + '_ {
@@ -3246,11 +3317,26 @@ impl Effects {
     /// The draw order with the after-images among the elements (`TRAIL_ITEM | slot`), each with its sort key (view
     /// depth: larger is farther; an element's clamped to the table's range): `table_order`.
     pub fn draw_items_keyed(&self) -> Vec<(f32, u32)> {
+        self.draw_items_keyed_if(|_| true)
+    }
+
+    /// draw_items_keyed with only the elements `keep` passes (after-images always): the same order as the whole
+    /// list filtered afterwards (the sorts are stable and their ties go by position), without sorting the rest.
+    pub fn draw_items_keyed_if(&self, keep: impl Fn(u32) -> bool) -> Vec<(f32, u32)> {
         let view = self.last_frame.map_or(Mat4::IDENTITY, |f| f.view);
         let trails = self.trails.iter().enumerate().filter_map(|(i, t)| {
             t.as_ref().filter(|t| t.count >= 2).map(|t| (t.key(&view), None, TRAIL_ITEM | i as u32))
         });
-        Self::table_order(trails.chain(self.elem_nodes()).collect())
+        // Each instance's (mode, started) once, in a small table (run_order read the instance record an element).
+        let insts: Vec<(u8, u32)> =
+            self.insts.iter().map(|x| x.as_ref().map_or((0, 0), |x| (x.mode, x.started))).collect();
+        let elems = self.elems.iter().enumerate().filter_map(|(i, c)| {
+            c.as_ref().filter(|c| c.draw != Draw::None && !c.hidden && keep(i as u32)).map(|c| {
+                let (mode, started) = insts.get(c.inst).copied().unwrap_or((0, 0));
+                (c.key, Some(run_key(c.born, mode, started, c.serial)), i as u32)
+            })
+        });
+        Self::table_order(trails.chain(elems).collect())
             .into_iter()
             .map(|(k, i)| (if i & TRAIL_ITEM != 0 { k } else { k.clamp(0.0, 512.0) }, i))
             .collect()

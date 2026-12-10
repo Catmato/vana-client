@@ -1,6 +1,7 @@
 //! The PS Vita client (main.rs for target_os = "vita"): log in with the settings in `vita.txt`, zone in, draw the
 //! zone (its interiors as we walk in) with its NPCs and players (GPU-skinned), move, target, read the chat log, talk
-//! to NPCs and doors, type lines and GM commands. The milestones are in world.rs. No sound or effects yet.
+//! to NPCs and doors, fight and cast, with music, sound and effects; type lines and GM commands. The milestones are
+//! in world.rs. Users' guide: docs/vita.md.
 //!
 //! Its files live under ux0:data/vana-client: `vita.txt` (below), config.json (the desktop's settings file, read
 //! for the server's ports and the client version), the game in `FINAL FANTASY XI`, and every run's log as
@@ -16,8 +17,10 @@
 //! (not while a menu has it), D-pad right / left pick the next / previous target, CIRCLE drops it, CROSS talks to an
 //! NPC or door (else opens the action menu, vita/actions.rs), SQUARE dismounts or disengages, TRIANGLE makes the
 //! chat log large (D-pad left / right scroll it then), SELECT takes a screenshot.
-//! START opens the menu (vita/menu.rs): type a line, lines sent before, GM commands, warps, /logout (KO'd: the home
-//! point). Only while logging in or zoning, with no world shown, START held two seconds logs out.
+//! START opens retail's main menu (vita/menu.rs); its first row is the debug menu: type a line, lines sent before,
+//! GM commands, warps, test spots, forced weather / time, volumes, /logout (KO'd: the home point). L3 toggles first
+//! person, L2 + D-pad left / right turn 90 degrees (PS TV with a DualShock). Only while logging in or zoning, with
+//! no world shown, START held two seconds logs out.
 
 mod actions;
 mod autotest;
@@ -27,6 +30,8 @@ mod event;
 pub(crate) mod lamps;
 mod menu;
 mod session;
+mod ships;
+mod spots;
 pub(crate) mod sys;
 mod world;
 
@@ -236,6 +241,7 @@ pub fn main() {
         log::error!("graphics: {e:#}");
         return;
     }
+    sys::clocks_up();
     sys::pad_init();
     let result = world::run(&game, &settings);
     if let Err(e) = &result {

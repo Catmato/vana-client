@@ -4,6 +4,7 @@
 pub mod atrac3;
 pub mod format;
 pub mod mixer;
+#[cfg_attr(target_os = "vita", path = "output_vita.rs")]
 pub mod output;
 
 use mixer::{Cmd, Mixer, Status};
@@ -142,9 +143,10 @@ impl Audio {
                 log::info!("audio: {} at {} Hz", out.host, out.rate);
                 let (tx, req) = channel();
                 let ls = status.clone();
+                let again = tx.clone();
                 std::thread::Builder::new()
                     .name("audio-load".into())
-                    .spawn(move || loader(ffxi_dir, req, mixer_tx, ls))
+                    .spawn(move || loader(ffxi_dir, req, again, mixer_tx, ls))
                     .ok()?;
                 Some(Self {
                     tx,
@@ -651,9 +653,28 @@ impl Audio {
 
 enum Req {
     Cmd(Cmd),
-    Music { id: u32, level: u8 },
-    Se { id: u32, level: u8 },
-    Voice { id: u32, level: u8, pan: u8, handle: u32, limit: u8 },
+    Music {
+        id: u32,
+        level: u8,
+    },
+    Se {
+        id: u32,
+        level: u8,
+    },
+    Voice {
+        id: u32,
+        level: u8,
+        pan: u8,
+        handle: u32,
+        limit: u8,
+    },
+    /// A streamed track's next window (format::Stream): read into `slot`.
+    Fill {
+        path: Arc<PathBuf>,
+        at: usize,
+        len: usize,
+        slot: format::Window,
+    },
 }
 
 /// FUN_100377a0's choice: (track, sequence entry, no follow-up) for option 0xaf;  stands for timeGetTime.
@@ -688,8 +709,9 @@ struct SeCache {
     tick: u64,
 }
 
-/// About 550 effects at their average 116 KB (sound/win/se holds 9459, 1.1 GB).
-const SE_BUDGET: usize = 64 << 20;
+/// About 550 effects at their average 116 KB (sound/win/se holds 9459, 1.1 GB). The PS Vita keeps about 70 (8 MiB):
+/// 64 MiB of its heap held between zones left too little for a big zone's collision (console run 072, West Altepa).
+const SE_BUDGET: usize = if cfg!(target_os = "vita") { 8 << 20 } else { 64 << 20 };
 
 impl SeCache {
     fn get(&mut self, id: u32, read: impl FnOnce() -> Option<Arc<[u8]>>) -> Option<Arc<[u8]>> {
@@ -720,7 +742,8 @@ fn decoder(bytes: Arc<[u8]>, what: &str, id: u32) -> Option<Box<format::Decoder>
 }
 
 /// Reads sound files off the UI thread, keeping command order (effects cached, SeCache).
-fn loader(dir: PathBuf, rx: Receiver<Req>, tx: Sender<Cmd>, status: Arc<Status>) {
+/// `again` puts requests back on its own queue (a streamed track's read-ahead).
+fn loader(dir: PathBuf, rx: Receiver<Req>, again: Sender<Req>, tx: Sender<Cmd>, status: Arc<Status>) {
     // Mod packs change on restart, so the roots are listed once (each lookup read the config).
     let roots = format::sound_dirs(&dir);
     let mut effects = SeCache::default();
@@ -734,9 +757,36 @@ fn loader(dir: PathBuf, rx: Receiver<Req>, tx: Sender<Cmd>, status: Arc<Status>)
     for r in rx {
         let cmd = match r {
             Req::Cmd(c) => Some(c),
+            // The PS Vita streams music (a track is up to ~17 MB, too much of its heap); the desktop reads it whole.
+            Req::Music { id, level } if cfg!(target_os = "vita") => {
+                let path = format::music_in(&dir, &roots, id);
+                if path.is_none() {
+                    log::warn!("no music {id}");
+                }
+                path.and_then(|p| {
+                    let len = std::fs::metadata(&p).map_or(0, |m| m.len() as usize);
+                    let (path, again) = (Arc::new(p), again.clone());
+                    let fill = path.clone();
+                    let ask = Box::new(move |at: usize, slot: &format::Window| {
+                        let _ = again.send(Req::Fill { path: fill.clone(), at, len, slot: slot.clone() });
+                    });
+                    format::Decoder::streamed(&path, ask)
+                        .map(Box::new)
+                        .inspect_err(|e| log::warn!("music {id}: {e:#}"))
+                        .ok()
+                })
+                .map(|dec| Cmd::PlayBgm { id, dec, level, ticks: 0 })
+            }
             Req::Music { id, level } => read(format::music_in(&dir, &roots, id), "music", id)
                 .and_then(|bytes| decoder(bytes, "music", id))
                 .map(|dec| Cmd::PlayBgm { id, dec, level, ticks: 0 }),
+            Req::Fill { path, at, len, slot } => {
+                let w = format::read_window(&path, at, len);
+                if let Ok(mut s) = slot.lock() {
+                    *s = w;
+                }
+                None
+            }
             Req::Se { id, level } => {
                 log::debug!("se {id} at level {level}");
                 effects

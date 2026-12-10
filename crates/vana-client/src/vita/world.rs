@@ -86,6 +86,8 @@ const WHITE: [u8; 4] = [255, 255, 255, 255];
 const PLATE_FAR: f32 = 25.0;
 /// A name plate's line of sight is cast again every this many frames (draw_hud).
 const PLATE_RECHECK: u32 = 4;
+/// First person's focal length (client/camera.rs FIRST_FOCAL, retail's 280).
+const FIRST_FOCAL: f32 = 280.0;
 /// The zone's name in large letters for this long after a zone-in.
 const BANNER: Duration = Duration::from_secs(5);
 /// No zone-in this long after logging in or zoning: give up.
@@ -96,10 +98,7 @@ const TARGET_DROP: f32 = 50.0;
 const NPC_GREEN: [u8; 4] = [150, 240, 150, 255];
 
 /// Job abbreviations by job id (the 0x061 main / sub job).
-const JOBS: [&str; 23] = [
-    "", "WAR", "MNK", "WHM", "BLM", "RDM", "THF", "PLD", "DRK", "BST", "BRD", "RNG", "SAM", "NIN", "DRG", "SMN", "BLU",
-    "COR", "PUP", "DNC", "SCH", "GEO", "RUN",
-];
+use crate::client::items::JOBS;
 
 /// A look, loaded: what posing needs, its GPU side, and its region chunks by motion name.
 struct Model {
@@ -287,6 +286,72 @@ fn spawn_trash() -> Sender<Box<dyn Send>> {
     tx
 }
 
+/// How long a finish waits for its effect file before its motion is dropped.
+const FX_WAIT_MAX: Duration = Duration::from_millis(1500);
+
+/// The "fx-plans" thread (cores 1-2): reads and parses a finish's effect file (fx_plan) off the main thread
+/// (console run 087: Provoke's file read on the main thread came with a 2.6 s freeze). Answers (file, plan, ms).
+fn spawn_fx_plans(index: Arc<DatIndex>) -> (Sender<u32>, Receiver<(u32, Option<FxPlan>, f32)>) {
+    let (tx, jobs) = channel::<u32>();
+    let (done, rx) = channel();
+    let _ = std::thread::Builder::new().name("fx-plans".into()).stack_size(256 << 10).spawn(move || {
+        super::sys::pin("fx-plans", 0b110);
+        for file in jobs {
+            let t = Instant::now();
+            let plan = fx_plan(&index, file);
+            if done.send((file, plan, t.elapsed().as_secs_f32() * 1000.0)).is_err() {
+                break;
+            }
+        }
+    });
+    (tx, rx)
+}
+
+/// An effect file's motions on the caster: its `main` scheduler's op 0x05 motions, op 0x03 calls into the file's
+/// own schedulers followed (they keep the actors: fx tasks op 0x03); calls the file doesn't have (`stnm`, `mdam`,
+/// `proc`: the hit and its lines) and ops on actor 2 (0x09) are left out. Its own motion chunks come too (parsed
+/// once per file, kept for the run), and the op 0x3c calls (fx tasks: the caster's own scheduler, call-and-wait; a
+/// spell's `shwh` / `shbk`, whose `sswh`... play the release `mw1?` and the recovery `mw2?`) with their ticks.
+fn fx_plan(index: &DatIndex, file: u32) -> Option<FxPlan> {
+    let data = index.read(file).ok()?;
+    let chunks = dat::chunks(&data).ok()?;
+    let fx: &'static [Animation] = Box::leak(
+        chunks
+            .iter()
+            .filter(|c| c.kind == dat::generator::kind::MOTION)
+            .filter_map(|c| dat::character::parse_animation(c.name(), c.data).ok())
+            .collect::<Vec<_>>()
+            .into_boxed_slice(),
+    );
+    let find =
+        |n: &str| chunks.iter().find(|c| c.kind == dat::generator::kind::SCHEDULER && c.name() == n).map(|c| c.data);
+    let mut motions: Vec<dat::sched::Motion> = Vec::new();
+    let mut calls: Vec<(String, u32)> = Vec::new();
+    let mut todo = vec![("main".to_string(), 0u32, 0)];
+    while let Some((n, at, depth)) = todo.pop() {
+        let Some(d) = find(&n) else { continue };
+        let mut t = 0u32;
+        for op in dat::sched::ops(d) {
+            if let (0x3c, Some(call)) = (op.code, op.name()) {
+                calls.push((call.to_string(), at + t));
+            }
+            t += op.wait as u32;
+        }
+        motions.extend(dat::sched::plan(d, &[]).motions.into_iter().map(|x| dat::sched::Motion { at: x.at + at, ..x }));
+        if depth < 3 {
+            let mut t = 0u32;
+            for op in dat::sched::ops(d) {
+                if let (0x03, Some(call)) = (op.code, op.name()) {
+                    todo.push((call.to_string(), at + t, depth + 1));
+                }
+                t += op.wait as u32;
+            }
+        }
+    }
+    motions.sort_by_key(|x| x.at);
+    (!motions.is_empty() || !calls.is_empty()).then_some(FxPlan { fx, motions, calls })
+}
+
 fn spawn_loader(index: Arc<DatIndex>) -> Loader {
     let (tx, jobs) = channel::<(String, Job)>();
     let (done, rx) = channel();
@@ -369,6 +434,12 @@ struct Anim {
     /// (draw_actors, pose_every).
     posed: Vec<crate::dat::character::BoneXf>,
     posed_for: usize,
+    /// Schedulers to start through the effects for their sounds and particles (World::draw_actors hands them over;
+    /// their motions are ours): the draw / sheathe (actmotion.rs fx_too), a model's `ntob` / `bton` and the death
+    /// (combat.rs status_schedulers).
+    fx: Vec<[u8; 4]>,
+    /// Op 0xac's death pick (combat.rs death_scheduler: `dead`, `1ead`..`3ead`).
+    death_pick: u8,
 }
 
 /// One hit of a melee round: its record's (kind, animation) for the hand, its battle lines, and its target with the
@@ -395,7 +466,7 @@ struct Once {
     /// cast's pose until end_cast).
     hold: Option<f32>,
     ticks: f32,
-    /// An effect file's own motion chunks, looked in before the model's (a TP move's motions: World::fx_motions).
+    /// An effect file's own motion chunks, looked in before the model's (a TP move's motions: fx_plan).
     fx: Option<&'static [Animation]>,
 }
 
@@ -489,7 +560,8 @@ fn fx_chunks(fx: &'static [Animation], name: &str) -> Vec<&'static Animation> {
         .collect()
 }
 
-/// An effect file's part on the caster (World::fx_motions).
+/// An effect file's part on the caster (fx_plan).
+#[derive(Clone)]
 struct FxPlan {
     fx: &'static [Animation],
     motions: Vec<dat::sched::Motion>,
@@ -587,6 +659,7 @@ impl Anim {
         // combat.rs die: falling dead plays `ded` once, then the corpse loop (`cor`, motion::choose).
         let dead = matches!(motion.status, 2 | 3);
         if dead && self.status.is_some_and(|s| !matches!(s, 2 | 3)) {
+            self.fx.push(*[b"dead", b"1ead", b"2ead", b"3ead"][(self.death_pick & 3) as usize]);
             self.once = Some(Once::new("ded", 1.0, OnceKind::Other));
             self.queue.clear();
             self.react = None;
@@ -594,6 +667,17 @@ impl Anim {
             self.draw_wait = false;
         } else if !dead && self.once.as_ref().is_some_and(|o| o.name == "ded") {
             self.once = None;
+        }
+        if m.ch.pc.is_none()
+            && let Some(was) = self.status
+            && was != motion.status
+        {
+            if was == 1 {
+                self.fx.push(*b"bton");
+            }
+            if motion.status == 1 {
+                self.fx.push(*b"ntob");
+            }
         }
         self.weapon(m, set, motion.status);
         self.status = Some(motion.status);
@@ -710,6 +794,9 @@ impl Anim {
             let name = dat::motionfile::draw_scheduler(pc, false);
             let n = self.play_scheduler(m, set, pc, &name, OnceKind::Draw);
             log::info!("draw {name:?}: {n} motion(s)");
+            if let Ok(f) = <[u8; 4]>::try_from(name.as_bytes()) {
+                self.fx.push(f);
+            }
         } else if status != 1 {
             self.draw_wait = false;
         }
@@ -719,6 +806,9 @@ impl Anim {
                 let name = dat::motionfile::draw_scheduler(pc, true);
                 let n = self.play_scheduler(m, set, pc, &name, OnceKind::Sheathe);
                 log::info!("sheathe {name:?}: {n} motion(s)");
+                if let Ok(f) = <[u8; 4]>::try_from(name.as_bytes()) {
+                    self.fx.push(f);
+                }
             }
         }
     }
@@ -790,7 +880,7 @@ impl Anim {
         n
     }
 
-    /// An effect file's motions on this actor, one after another (World::fx_motions): each stretched over its op's
+    /// An effect file's motions on this actor, one after another (fx_plan): each stretched over its op's
     /// ticks, from the file's own chunks when it has them, else the model's.
     fn play_fx(
         &mut self,
@@ -1055,15 +1145,309 @@ fn save_history(h: &[String]) {
 
 /// A list box on the left: its title and rows (each in its colour), the cursor's row lit; past 20 rows it scrolls.
 fn draw_list(hud: &mut Hud, title: &str, rows: &[(String, [u8; 4])], cursor: usize) {
+    draw_list_at(hud, 24.0, 340.0, title, rows, Some(cursor));
+}
+
+/// A character as the effects see it (client/mod.rs FxActors' actor branches): its model and battle set, where it
+/// stands, and this frame's pose (`posed`, model space; empty before its first draw).
+struct FxChar<'a> {
+    model: Rc<Model>,
+    set: Option<Rc<MotionSet>>,
+    pos: Vec3,
+    face: f32,
+    scale: f32,
+    status: u8,
+    moving: bool,
+    posed: &'a [crate::dat::character::BoneXf],
+}
+
+/// The world's actors for the effects (fx::Actors): the ships (vita/ships.rs) and the characters, so the actions'
+/// schedulers (swings, hits, spells) play their sounds and particles on them.
+struct FxWorld<'a> {
+    ships: Vec<(u32, u32, Mat4, Vec3, bool, bool)>,
+    chars: HashMap<u32, FxChar<'a>>,
+    me: u32,
+}
+
+impl FxWorld<'_> {
+    fn ship(&self, id: u32) -> Option<&(u32, u32, Mat4, Vec3, bool, bool)> {
+        self.ships.iter().find(|s| s.0 == id)
+    }
+}
+
+impl crate::fx::Actors for FxWorld<'_> {
+    fn matrix(&self, id: u32) -> Option<Mat4> {
+        if let Some(s) = self.ship(id) {
+            return Some(s.2);
+        }
+        let c = self.chars.get(&id)?;
+        Some(actor_matrix(c.pos, c.face, 1.0))
+    }
+
+    fn rotation(&self, id: u32) -> Option<Vec3> {
+        if let Some(s) = self.ship(id) {
+            return Some(s.3);
+        }
+        self.chars.get(&id).map(|c| Vec3::new(0.0, c.face, 0.0))
+    }
+
+    /// client/mod.rs FxActors::point: point 2 is the root plus its offset; the others ride the drawn pose's bones.
+    /// A model actor's (ship's) every point is its position.
+    fn point(&self, id: u32, k: u16) -> Option<Vec3> {
+        if self.ship(id).is_some() {
+            return Some(Vec3::ZERO);
+        }
+        let c = self.chars.get(&id)?;
+        let &(bone, off) = c.model.ch.skeleton.points.get(k as usize)?;
+        if k == 2 {
+            return Some(off * c.scale);
+        }
+        c.posed.get(bone as usize).map(|b| b.at(off) * c.scale)
+    }
+
+    /// client/mod.rs point_frame: the bone, then the point's translation and rotations z, y, x.
+    fn point_frame(&self, id: u32, k: u16) -> Option<Mat4> {
+        if self.ship(id).is_some() {
+            return Some(Mat4::IDENTITY);
+        }
+        let c = self.chars.get(&id)?;
+        let skel = &c.model.ch.skeleton;
+        let (bone, off) = *skel.points.get(k as usize)?;
+        let r = skel.point_rots.get(k as usize).copied().unwrap_or(Vec3::ZERO);
+        let b = *c.posed.get(bone as usize)?;
+        let local = Mat4::from_translation(off)
+            * Mat4::from_rotation_z(r.z)
+            * Mat4::from_rotation_y(r.y)
+            * Mat4::from_rotation_x(r.x);
+        let mut f = Mat4::from_scale_rotation_translation(b.s, b.q, b.t) * local;
+        f.w_axis = (f.w_axis.truncate() * c.scale).extend(1.0);
+        Some(f)
+    }
+
+    fn scale(&self, id: u32) -> f32 {
+        self.chars.get(&id).map_or(1.0, |c| c.scale)
+    }
+
+    fn sizes(&self, id: u32) -> [f32; 3] {
+        let Some(c) = self.chars.get(&id) else { return [1.0; 3] };
+        let Some(&[b0, b1, b2, b3, b4, b5]) = c.model.ch.skeleton.boxes.first() else { return [1.0; 3] };
+        [c.scale * (b2 - b3) / 1.7, c.scale * (b1 - b0) / 1.9, c.scale * (b4 - b5) / 1.9]
+    }
+
+    fn files(&self, id: u32) -> (Vec<u32>, Vec<u32>) {
+        if let Some(s) = self.ship(id) {
+            return (Vec::new(), vec![s.1]);
+        }
+        let Some(c) = self.chars.get(&id) else { return (Vec::new(), Vec::new()) };
+        let ch = &c.model.ch;
+        let battle = if c.set.is_some() { battle_files(&c.model) } else { Vec::new() };
+        (ch.part_files.clone(), battle.into_iter().chain(ch.files.iter().copied()).collect())
+    }
+
+    fn model_files(&self, id: u32) -> Vec<u32> {
+        if let Some(s) = self.ship(id) {
+            return vec![s.1];
+        }
+        self.chars.get(&id).map_or(Vec::new(), |c| c.model.ch.files.clone())
+    }
+
+    fn ready(&self, id: u32) -> Option<bool> {
+        (self.ship(id).is_some() || self.chars.contains_key(&id)).then_some(true)
+    }
+
+    fn posed(&self, id: u32) -> bool {
+        self.chars.get(&id).is_some_and(|c| !c.posed.is_empty())
+    }
+
+    fn hidden(&self, id: u32) -> bool {
+        if let Some(s) = self.ship(id) {
+            return s.4;
+        }
+        self.chars.get(&id).is_none_or(|c| !c.model.shown)
+    }
+
+    /// The model generators' files: the character's own model files only. The desktop adds every equipment part
+    /// file (gear glows), each a whole library kept until the zone changes: too much for a crowd on the Vita.
+    fn models(&self) -> Vec<(u32, Vec<u32>)> {
+        let chars = self.chars.iter().map(|(id, c)| (*id, c.model.ch.files.clone()));
+        chars.chain(self.ships.iter().map(|s| (s.0, vec![s.1]))).collect()
+    }
+
+    fn pc(&self, id: u32) -> Option<(u8, i8)> {
+        let c = self.chars.get(&id)?;
+        Some(c.model.ch.pc.as_ref().map_or((0, -1), |pc| (pc.race, pc.skirt)))
+    }
+
+    fn status(&self, id: u32) -> u8 {
+        self.chars.get(&id).map_or(0, |c| c.status)
+    }
+
+    fn moving(&self, id: u32) -> bool {
+        self.chars.get(&id).is_some_and(|c| c.moving)
+    }
+
+    fn cib(&self, id: u32) -> Option<[i8; 3]> {
+        self.chars.get(&id).map(|c| c.model.ch.cib)
+    }
+
+    fn player(&self) -> Option<u32> {
+        Some(self.me)
+    }
+
+    fn ranged_class(&self, id: u32) -> Option<i8> {
+        self.chars.get(&id).map(|c| c.model.ch.ranged)
+    }
+
+    fn hand_draw(&self, id: u32, sub: bool) -> Option<i8> {
+        let pc = self.chars.get(&id)?.model.ch.pc.as_ref()?;
+        Some(if sub { pc.sub_draw } else { pc.draw })
+    }
+
+    fn model_gens_off(&self, id: u32) -> bool {
+        self.ship(id).is_some_and(|s| s.5)
+    }
+
+    /// Anim::swing's pool (combat.rs swing_patterns without the strafe quarters).
+    fn swings(&self, id: u32, moving: bool) -> Option<Vec<String>> {
+        let c = self.chars.get(&id)?;
+        let names: Vec<&str> = c.model.schedulers(c.set.as_deref()).map(|(n, _)| n.as_str()).collect();
+        let (first, other) = if moving { ("atf?", "ati?") } else { ("ati?", "atf?") };
+        let mut pool = dat::sched::matching(names.iter().copied(), first);
+        if pool.is_empty() {
+            pool = dat::sched::matching(names.iter().copied(), other);
+        }
+        Some(pool.into_iter().map(str::to_string).collect())
+    }
+}
+
+/// client/footsteps.rs POINTS: the front feet, then the hind feet (four-legged models, Cib leg mode 2).
+const FOOT_POINTS: [usize; 4] = [9, 8, 0xb, 0xa];
+
+/// A foot point this frame: whose, which, its height relative to the root (model space, y down), where the actor
+/// stands, its movement ratio and its Cib (leg mode, footstep kind, shoe).
+struct Foot {
+    id: u32,
+    slot: usize,
+    y: f32,
+    pos: Vec3,
+    ratio: f32,
+    cib: [i8; 3],
+}
+
+/// The atlas id of the item info window's icon (one cell, replaced per item shown).
+const INFO_ICON: u16 = 0xe000;
+
+/// The item info window's texts (game_ui.rs: lobby groups 9..0xc, file slot 0x1c's formats) and augment data (slot
+/// 0x1b texts, group 0x16 server names, FFXiMain's tables, file 81's mnc2 chunk), loaded once at start.
+#[derive(Default)]
+struct ItemTexts {
+    groups: HashMap<u8, dat::msg::Messages>,
+    fmt: Option<dat::msg::Messages>,
+    aug_text: Option<dat::msg::Messages>,
+    servers: Option<dat::msg::Messages>,
+    tables: Option<crate::client::augment::AugTables>,
+    mnc2: Option<Vec<u8>>,
+}
+
+impl ItemTexts {
+    fn load(index: &DatIndex, dll: &[u8]) -> Self {
+        use dat::msg::{Messages, group_file, slot_file};
+        let load = |what: &str, f: Option<u32>| {
+            f.and_then(|f| Messages::load(index, f).map_err(|e| log::warn!("{what}: {e:#}")).ok())
+        };
+        let groups = [9u8, 10, 0x0b, 0x0c]
+            .into_iter()
+            .filter_map(|g| Some((g, load("item info texts", group_file(dll, 1, g))?)))
+            .collect();
+        let t = ItemTexts {
+            groups,
+            fmt: load("item info formats", slot_file(dll, 1, 0x1c)),
+            aug_text: load("augment texts", slot_file(dll, 1, 0x1b)),
+            servers: load("server names", group_file(dll, 1, 0x16)),
+            tables: crate::client::augment::AugTables::find(dll),
+            mnc2: index.read(81).ok().as_deref().and_then(crate::client::augment::mnc2),
+        };
+        log::info!(
+            "item info: {} text groups, formats {}, augment texts {}, tables {}, mnc2 {}",
+            t.groups.len(),
+            t.fmt.is_some(),
+            t.aug_text.is_some(),
+            t.tables.is_some(),
+            t.mnc2.is_some()
+        );
+        t
+    }
+
+    /// game_ui.rs item_msg.
+    fn msg(&self, group: u8, id: usize) -> Option<String> {
+        let m = if group == 0x1c { self.fmt.as_ref() } else { self.groups.get(&group) };
+        m.and_then(|m| m.get(id)).filter(|s| !s.is_empty())
+    }
+
+    /// game_ui.rs aug_ctx.
+    fn aug_ctx(&self) -> Option<crate::client::augment::AugCtx<'_>> {
+        Some(crate::client::augment::AugCtx {
+            tables: self.tables.as_ref()?,
+            mnc2: self.mnc2.as_deref(),
+            text: self.aug_text.as_ref()?,
+            fmt88: self.fmt.as_ref(),
+            servers: self.servers.as_ref(),
+        })
+    }
+}
+
+/// keyitems.rs categories (FUN_1022a360): each '-' row closes the entries before it, titled by its name.
+fn key_categories(list: &[(u32, String)]) -> Vec<(String, Vec<(u16, String)>)> {
+    let mut out = Vec::new();
+    let mut cur = Vec::new();
+    for (id, name) in list {
+        match name.strip_prefix('-') {
+            Some(title) => out.push((title.to_string(), std::mem::take(&mut cur))),
+            None => cur.push((*id as u16, name.clone())),
+        }
+    }
+    out
+}
+
+/// Greyed rows (not usable now).
+const GREY: [u8; 4] = [128, 128, 128, 255];
+
+fn i_line(i: &Item) -> bool {
+    matches!(i, Item::Line)
+}
+
+/// textcmd.rs printf: %s / %d take the arguments in turn, %% is a percent sign.
+fn printf(f: &str, args: &[String]) -> String {
+    let (mut out, mut k, mut it) = (String::new(), 0, f.chars().peekable());
+    while let Some(c) = it.next() {
+        match (c, it.peek()) {
+            ('%', Some('%')) => {
+                it.next();
+                out.push('%');
+            }
+            ('%', Some('s' | 'd')) => {
+                it.next();
+                out.push_str(args.get(k).map_or("", |a| a.as_str()));
+                k += 1;
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// A list box at `x`, `w` wide; no cursor: a panel of lines.
+fn draw_list_at(hud: &mut Hud, x: f32, w: f32, title: &str, rows: &[(String, [u8; 4])], cursor: Option<usize>) {
     let line_h = 18.0;
     let shown = 20usize;
-    let first = cursor.saturating_sub(shown - 1);
+    let at = cursor.unwrap_or(0);
+    let first = at.saturating_sub(shown - 1);
     let visible = &rows[first..rows.len().min(first + shown)];
-    let w = 340.0;
     let h = (visible.len() + 1) as f32 * line_h + 20.0;
-    let (x, y0) = (24.0, 40.0);
-    hud.rect(x, y0, w, h, [10, 10, 30, 225]);
-    hud.rect(x, y0, w, 1.0, [200, 200, 220, 160]);
+    // Left-side boxes start under the status icons' first row; the main menu's column at the right edge has none.
+    let y0 = if x < render::W as f32 / 2.0 { 72.0 } else { 40.0 };
+    let cursor = cursor.unwrap_or(usize::MAX);
+    hud.panel(x, y0, w, h, 1.0);
     hud.text(&dat::font::encode_sjis(title), x + 12.0, y0 + 8.0, [200, 200, 255, 255]);
     let mut y = y0 + 8.0 + line_h + 4.0;
     for (i, (label, colour)) in visible.iter().enumerate() {
@@ -1185,6 +1569,15 @@ fn load_sub(index: &DatIndex, keys: &Keys, id: u32, zone: &Collision, zone_keys:
         Some(c) => zone.merged(&c, id),
         None => zone.merged(&Collision::empty(zone.grid), id),
     };
+    // The ground's cell index and flags allocate infallibly (console run 078: Al'Taieu's interior 551 aborted in
+    // TriCells::build after eight zones, 125 MiB in use, the heap fragmented): one block of 32 bytes a triangle must
+    // be free first (dat/collision.rs's probe for a zone), else the interior doesn't load ("not enough memory").
+    let tris = merged.idx.len();
+    let mut room: Vec<u8> = Vec::new();
+    if room.try_reserve_exact(tris * 32).is_err() {
+        anyhow::bail!("not enough memory left to build the ground for {tris} collision triangles");
+    }
+    drop(room);
     let ground = Ground::from_collision_owned(merged, &all);
     scene.regions = Vec::new();
     Ok(SubLoaded { scene: Some(scene), ground, scripts, lamps, keys: all })
@@ -1263,6 +1656,8 @@ struct Stats {
     beyond: u64,
     lamplit: u64,
     listed_frames: u32,
+    /// The scenery's time (us): selection, GL passes, glDrawElements (estimated).
+    zone_us: [u64; 3],
 }
 
 /// Stats::parts' names, in order.
@@ -1312,6 +1707,7 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         .map(|(n, id, _)| (n.trim_start_matches('/').to_ascii_lowercase(), id))
         .collect();
     log::info!("{} emotes", emotes.len());
+    let item_texts = ItemTexts::load(&index, &ffximain);
     drop(ffximain);
     // Zone names: the place names ("La Theine Plateau", dat/names.rs PLACES, English), else the short ones of message
     // group 4 ("LaTheine", the desktop's info panel).
@@ -1334,16 +1730,31 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
     let progs = Programs::new()?;
     let chars = CharProgram::new()?;
     let net = super::session::start(game, s)?;
+    let keys = Arc::new(keys);
+    let effects = new_effects(&index, &keys);
+    let fx_gl = crate::render::effects::EffectsGl::new()?;
+    // Music and sound (src/audio, the desktop's; output_vita.rs feeds SceAudio): the levels are the game's
+    // defaults for now (config 10 music, 9 effects), no menu yet.
+    let audio =
+        crate::audio::Audio::open(game.to_path_buf(), None, cfg.get(10) as f32 / 100.0, cfg.get(9) as f32 / 100.0);
+    // Retail's key item categories, built once.
+    let ki_cats = names.as_ref().map(|n| key_categories(&n.key_item_list())).unwrap_or_default();
+    let mut emote_list: Vec<String> = emotes.keys().cloned().collect();
+    emote_list.sort();
     let mut w = World {
+        audio,
+        music: Default::default(),
+        volumes: (cfg.get(10).min(100) as u8, cfg.get(9).min(100) as u8),
         net,
         index: index.clone(),
-        keys: Arc::new(keys),
+        keys,
         zone: None,
         me: None,
         actors: HashMap::new(),
         models: HashMap::new(),
         looks: HashMap::new(),
         uploads: VecDeque::new(),
+        fx_plan_jobs: spawn_fx_plans(index.clone()),
         loader: spawn_loader(index),
         trash: spawn_trash(),
         cam: Cam { yaw: 0.0, pitch: 0.35, dist: 6.0 },
@@ -1378,6 +1789,7 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         trouble: None,
         cam_list: 0,
         actor_parts: Default::default(),
+        input_parts: Default::default(),
         hitch: Hitch::default(),
         drawn_looks: Default::default(),
         pose_frame: 0,
@@ -1389,6 +1801,22 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         my_name: String::new(),
         vitals: None,
         jobs: None,
+        stats: None,
+        inv: Default::default(),
+        equip: [None; 16],
+        key_items: vec![0; 128],
+        ki_seen: vec![0; 128],
+        ki_cats,
+        item_recs: Default::default(),
+        item_texts,
+        feet: HashMap::new(),
+        step_count: 0,
+        se_started: Default::default(),
+        item_info: Default::default(),
+        info_page: Default::default(),
+        info_icon: Default::default(),
+        emote_list,
+        refused: false,
         banner_at: None,
         logout_at: None,
         start_held: None,
@@ -1411,6 +1839,22 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         weather_badges: [None; 8],
         atmos: Atmos::default(),
         points: HashMap::new(),
+        ships: super::ships::Ships::new(),
+        effects,
+        fx_gl,
+        fx_sum: [0; 5],
+        weather_fx: 6,
+        weather_layer: true,
+        first_person: false,
+        fp_look: (0.0, 0.0),
+        fp_height: 1.5,
+        stats_now: false,
+        spot_face: None,
+        spot_label: String::new(),
+        spot_measure: None,
+        call_at: None,
+        weather_auto: super::menu::AutoWeather::new(),
+        last_swap: 0.0,
         atmos_bad: false,
         time_offset: None,
         light_ease: Default::default(),
@@ -1418,6 +1862,10 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         light_at: None,
         status_file,
         fx_anims: HashMap::new(),
+        fx_plans: HashMap::new(),
+        fx_plan_asked: Default::default(),
+        fx_waiting: Vec::new(),
+        act_ms: Vec::new(),
         cfg,
         log: Log::default(),
         target: None,
@@ -1432,9 +1880,9 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
     let mut sky = crate::render::sky::Sky::new()?;
     // The far plane: retail's at the draw distance D (render/cull.rs's seventh plane), the settings' `far` while
     // there is none (D 0, or before the zone's env). Before 078 it was `far` (200) always, nearer than every D.
-    let proj = |far: f32| {
+    let proj = |far: f32, fov: f32| {
         glam::camera::rh::proj::opengl::perspective(
-            s.fov.to_radians(),
+            fov.to_radians(),
             render::W as f32 / render::H as f32,
             render::NEAR,
             far,
@@ -1500,6 +1948,11 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
                         super::autotest::Out::Shot => shot_now = true,
                         super::autotest::Out::Target(n) => w.target_named(&n),
                         super::autotest::Out::Weather(x) => w.force_weather(x),
+                        super::autotest::Out::WeatherFx(l) => w.set_weather_fx(Some(l), None),
+                        super::autotest::Out::WeatherLayer(on) => w.set_weather_fx(None, Some(on)),
+                        super::autotest::Out::FirstPerson(on) => w.set_first_person(on),
+                        super::autotest::Out::Stats => w.stats_now = true,
+                        super::autotest::Out::Spot(i) => w.go_to_spot(i),
                         super::autotest::Out::Time(h) => w.set_time(h),
                         // A real /logout, so the server lets the character go (closing at once left it logged
                         // in for minutes); the app ends when the logout completes, as for the menu's.
@@ -1526,12 +1979,18 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         let far = if w.atmos.reach > 0.0 { w.atmos.reach } else { s.far };
         let (eye, target) = w.camera();
         let view = glam::camera::rh::view::look_at_mat4(eye, target, Vec3::NEG_Y);
-        let vp = proj(far) * view;
+        let fov = w.fov(s.fov);
+        let vp = proj(far, fov) * view;
         w.update_points(&view);
+        w.tick_effects(&view, eye, dt, fov);
+        let t_audio = Instant::now();
+        w.update_audio(dt);
+        w.input_parts[2] += t_audio.elapsed();
         w.keyboard();
         w.buttons(&pad, &vp, eye);
         w.run_event(dt);
         let t_input = Instant::now();
+        let layer = w.weather_layer && w.fx_gl.draw_layer(&w.effects, &proj(far, fov), w.atmos.fog, w.atmos.fog_range);
         render::begin_frame(w.atmos.clear);
         if let Some(rings) = &w.atmos.sky {
             sky.draw(&vp, eye, far * 0.9, rings);
@@ -1552,23 +2011,42 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         if under != 0 || !inside {
             w.cam_list = under;
         }
-        let mut drawn =
-            zone.gpu.draw(&progs, &vp, eye, zone.sub.as_ref().map(|s| s.id), w.cam_list, &pose, &w.atmos, &w.points);
+        let mut drawn = zone.gpu.draw(
+            &progs,
+            &vp,
+            eye,
+            zone.sub.as_ref().map(|s| s.id),
+            w.cam_list,
+            &pose,
+            &w.atmos,
+            &w.points,
+            None,
+        );
         if let Some(s) = &zone.sub {
-            let d = s.gpu.draw(&progs, &vp, eye, None, 0, &pose, &w.atmos, &w.points);
+            let d = s.gpu.draw(&progs, &vp, eye, None, 0, &pose, &w.atmos, &w.points, None);
             (drawn.draws, drawn.tris) = (drawn.draws + d.draws, drawn.tris + d.tris);
             drawn.lamplit += d.lamplit;
             drawn.lowered += d.lowered;
             drawn.beyond += d.beyond;
+            drawn.select_us += d.select_us;
+            drawn.passes_us += d.passes_us;
+            drawn.calls_us += d.calls_us;
         }
+        w.ships.draw(&progs, &vp, eye, &w.atmos, &w.points, &mut drawn);
         let t_zone = Instant::now();
         let (d, n) = w.draw_actors(&chars, &vp, eye, dt, &mut rows);
+        w.fx_gl.draw(&w.effects, &proj(far, fov), w.atmos.fog, w.atmos.fog_range, layer);
+        let fs = w.fx_gl.stats;
+        for (k, v) in [fs.update_us, fs.draw_us, fs.drawn as u64, fs.particles as u64, 1].into_iter().enumerate() {
+            w.fx_sum[k] += v;
+        }
         let t_actors = Instant::now();
         w.draw_hud(&vp, eye);
         let t_hud = Instant::now();
         let cpu = cpu_start.elapsed();
         let select = pad.held(button::SELECT);
-        if (select && !select_was) || shot_now {
+        // SELECT: a screenshot at its release.
+        if (!select && select_was) || shot_now {
             shots += 1;
             render::screenshot(&super::run_file(&format!("shot_{shots}.png")));
         }
@@ -1576,6 +2054,7 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         let t_swap = Instant::now();
         render::end_frame(w.ime.is_some());
         let marks = [now, cpu_start, t_input, t_zone, t_actors, t_hud, t_swap, Instant::now()];
+        w.last_swap = (marks[7] - marks[6]).as_secs_f32();
         for (k, part) in stats.parts.iter_mut().enumerate() {
             // The screenshot between the HUD and the swap counts in neither.
             let (from, to) = if k == 5 { (marks[6], marks[7]) } else { (marks[k], marks[k + 1]) };
@@ -1618,11 +2097,16 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         stats.placed += drawn.placed as u64;
         stats.unlisted += drawn.unlisted as u64;
         stats.lowered += drawn.lowered as u64;
+        stats.zone_us[0] += drawn.select_us as u64;
+        stats.zone_us[1] += drawn.passes_us as u64;
+        stats.zone_us[2] += drawn.calls_us as u64;
         stats.beyond += drawn.beyond as u64;
         stats.lamplit += drawn.lamplit as u64;
         stats.listed_frames += (w.cam_list != 0) as u32;
         stats.chars += n as u64;
-        if stats_at.elapsed() >= Duration::from_secs(10) {
+        w.pump_fx_plans();
+        w.spot_tick(took);
+        if stats_at.elapsed() >= Duration::from_secs(10) || std::mem::take(&mut w.stats_now) {
             w.report(&stats, stats_at.elapsed());
             stats = Stats::default();
             stats_at = Instant::now();
@@ -1630,7 +2114,53 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
     }
 }
 
+/// An effect manager with DAT 0 (the shared meshes and keyframes every file falls back to) and the zone keys; the
+/// zone's library follows at load. A fresh one each zone-in: the desktop keeps every zone's library for the session.
+fn new_effects(index: &Arc<DatIndex>, keys: &Arc<Keys>) -> crate::fx::Effects {
+    let t = Instant::now();
+    let mut fx = crate::fx::Effects::new();
+    fx.set_keys(keys.clone());
+    // Files the effects ask for later (a ship's sequences) load on their own thread.
+    fx.set_index(index.clone());
+    // Characters' and skills' files load without what the effects never read (skeletons 0x29, skinned meshes 0x2a,
+    // motion data 0x2b: only their names are looked up): about 70% of a monster's model file.
+    fx.hollow_kinds = vec![0x29, 0x2a, 0x2b];
+    // Zone generators far past the draw distance run one frame in 4 (Ru'Hmet: ~970 of them cost 8 ms a frame), those
+    // beyond 30 units one in 2 (the Sea Serpent Grotto: ~900 within D, 5 ms).
+    fx.far_every = 4;
+    fx.mid_every = (2, 30.0);
+    // One loader thread for this Effects' files (it ends when the Effects goes at the next zone-in), not one each:
+    // a crowd's files at once ran the Vita out of threads (console run 070, "failed to spawn thread").
+    let (jobs, queue) = std::sync::mpsc::channel::<crate::fx::LoadJob>();
+    match std::thread::Builder::new().name("fx-load".into()).spawn(move || {
+        super::sys::pin("fx-load", 0b110);
+        for job in queue {
+            job();
+        }
+    }) {
+        Ok(_) => fx.load_jobs = Some(jobs),
+        Err(e) => {
+            // A queue nobody reads: the files never load (no sounds or particles from actors), rather than a thread
+            // each.
+            log::warn!("effects: no loader thread ({e}): actors' effect files will not load");
+            fx.load_jobs = Some(std::sync::mpsc::channel().0);
+        }
+    }
+    match index.read(0).and_then(|f| crate::fx::lib::Library::load(0, f)) {
+        Ok(lib) => fx.set_global(lib),
+        Err(e) => log::warn!("effects: DAT 0: {e:#}"),
+    }
+    fx.reg.aspect = render::W as f32 / render::H as f32;
+    log::info!("effects: DAT 0 in {:.1?}", t.elapsed());
+    fx
+}
+
 struct World {
+    /// Music and sound effects (None: no output, the game runs silent), and the zone's music choice.
+    audio: Option<crate::audio::Audio>,
+    music: crate::audio::ZoneMusic,
+    /// Music and sound effects volumes, percent (the START menu; the game's defaults at start, not saved).
+    volumes: (u8, u8),
     net: NetHandle,
     index: Arc<DatIndex>,
     keys: Arc<Keys>,
@@ -1700,6 +2230,8 @@ struct World {
     cam_list: u32,
     /// The actors part's split since the last report: motions stepped, posing, GL (draw_actors).
     actor_parts: [Duration; 3],
+    /// The input step's parts: the effects' actor list, the effects' tick, the audio's update.
+    input_parts: [Duration; 3],
     /// This frame's hitch record (the main loop logs it when the frame is long).
     hitch: Hitch,
     /// draw_actors' frame count (pose_every's spread) and the poses reused since the last report.
@@ -1718,6 +2250,35 @@ struct World {
     vitals: Option<(u32, u32, u32, u8, u8)>,
     /// 0x061: ((main job, level), (sub job, level)).
     jobs: Option<((u8, u8), (u8, u8))>,
+    /// Our items (s2c 0x01C / 0x01E / 0x01F / 0x020 / 0x050; client/items.rs Inventory): (container, index) ->
+    /// (id, count, 0x020's extdata), equipment slot -> (container, index), and the key item bits (0x055, tables
+    /// 0..7).
+    inv: std::collections::BTreeMap<(u8, u8), (u16, u32, Option<[u8; 24]>)>,
+    equip: [Option<(u8, u8)>; 16],
+    key_items: Vec<u32>,
+    /// The key items' seen bits (0x055; ours marked by c2s 0x064 added) and retail's ten categories (keyitems.rs
+    /// categories: each '-' row of the key item table closes the entries before it, titled by its name).
+    ki_seen: Vec<u32>,
+    ki_cats: Vec<(String, Vec<(u16, String)>)>,
+    /// Item records read (the file is read per record): by id.
+    item_recs: std::cell::RefCell<HashMap<u16, Option<Arc<dat::items::Item>>>>,
+    /// What the item info window needs (texts, augment tables), and the window shown: its item (container,
+    /// index, id), the built lines and the page (L / R turn it).
+    item_texts: ItemTexts,
+    /// Each stepping actor's last foot heights (footsteps), and the steps played since the last status line.
+    feet: HashMap<u32, [f32; 4]>,
+    step_count: u32,
+    /// Sound effects started by the effects since the last status line: se number -> times.
+    se_started: std::collections::BTreeMap<u32, u32>,
+    item_info: RefCell<Option<((u8, u8, u16), Rc<crate::client::iteminfo::Info>)>>,
+    info_page: std::cell::Cell<usize>,
+    /// The item whose icon is in the atlas as INFO_ICON (its id and tint).
+    info_icon: std::cell::Cell<Option<(u16, u32)>>,
+    /// s2c 0x061 whole, for the Status panel.
+    stats: Option<crate::client::items::CharStats>,
+    /// The emote names, sorted (the Communication page).
+    emote_list: Vec<String>,
+    refused: bool,
     /// The last zone-in, for the zone name's banner.
     banner_at: Option<Instant>,
     logout_at: Option<Instant>,
@@ -1756,6 +2317,38 @@ struct World {
     atmos: Atmos,
     /// The zone's and interior's point lights lit this frame, by key (update_points).
     points: HashMap<u32, PointLight>,
+    /// The ships (0x00E SubKind 4: vita/ships.rs).
+    ships: super::ships::Ships,
+    /// The effects (the shared fx/: zone and weather generators so far) and their CPU update and drawing
+    /// (render/vita/effects.rs); a fresh manager each zone-in. Sums for the status line: update us, draw us,
+    /// elements drawn, particles, frames.
+    effects: crate::fx::Effects,
+    fx_gl: crate::render::effects::EffectsGl,
+    fx_sum: [u64; 5],
+    /// Weather effects level (the START menu; menu::WEATHER_LEVELS: retail's Misc. setting 0x3b is density 1 / 0)
+    /// and the weather drawn at quarter resolution (EffectsGl's layer). Per session.
+    weather_fx: u8,
+    weather_layer: bool,
+    /// First-person view (client/camera.rs first_person: L3, the debug menu, script `firstperson`): the eye at our
+    /// head, turned with our facing, so !pos (facing 0) gives the same view each time (user, 2026-12-09).
+    first_person: bool,
+    /// Its eased look offsets (pitch, yaw: the right stick's, springing back) and the eye's height over our feet
+    /// (from our pose's point 12 or 6, as the desktop).
+    fp_look: (f32, f32),
+    fp_height: f32,
+    /// A script's `stats`: the status lines this frame, their window restarted.
+    stats_now: bool,
+    /// A test spot picked (vita/spots.rs): its facing, put on us when the server places us there; then its
+    /// measurement (label, placed at, stage: 0 settling, 1 measuring).
+    spot_face: Option<u8>,
+    spot_label: String,
+    spot_measure: Option<(Instant, u8)>,
+    /// The last chat call's start (one at a time).
+    call_at: Option<Instant>,
+    /// The Auto level's frame-rate controller (menu::AutoWeather), and the last frame's wait in end_frame (GPU finish
+    /// + vsync: long when the GPU made the frame late).
+    weather_auto: super::menu::AutoWeather,
+    last_swap: f32,
     /// A non-finite env has been logged once (update_atmos keeps the last good one).
     atmos_bad: bool,
     /// Our clock set from the menu: minutes added to the server's (vana_minute), until "Server's".
@@ -1769,6 +2362,14 @@ struct World {
     /// Effect files' own motion chunks by file, parsed once and kept for the run (most TP move files have none:
     /// they play the monster's own motions).
     fx_anims: HashMap<u32, &'static [Animation]>,
+    /// Finishes' effect file plans by file (None: nothing for the caster), read on the fx-plans thread; the files
+    /// asked for; finishes waiting for theirs (played when they come within FX_WAIT_MAX, else dropped).
+    fx_plans: HashMap<u32, Option<FxPlan>>,
+    fx_plan_jobs: (Sender<u32>, Receiver<(u32, Option<FxPlan>, f32)>),
+    fx_plan_asked: std::collections::HashSet<u32>,
+    fx_waiting: Vec<(Instant, crate::net::action::Action)>,
+    /// An action's steps' times (ms), logged when the whole took over HITCH.
+    act_ms: Vec<(&'static str, f32)>,
     /// The game's settings, at their defaults (the log colours).
     cfg: crate::gamecfg::Values,
     log: Log,
@@ -1861,6 +2462,48 @@ fn actor_matrix(pos: Vec3, face: f32, scale: f32) -> Mat4 {
         * Mat4::from_scale(Vec3::splat(scale))
 }
 
+/// What the interface sounds follow: each menu's (depth, cursor) while open, an event choice's cursor, the target.
+#[derive(Clone, Copy, PartialEq)]
+struct UiSnap {
+    menu: Option<(usize, usize)>,
+    act: Option<(usize, usize)>,
+    door: Option<(usize, usize)>,
+    choice: Option<usize>,
+    target: Option<u32>,
+}
+
+/// The interface sound for a change (audio::Ui; client/mod.rs plays the same ids): a menu opened (START menu and door
+/// menu 0014, the action menu 0011), closed or a page back (CIRCLE: cancel 0003, else the pick 0002), a page deeper
+/// or a row chosen in place (0002), the cursor moved (0001); a target set (0009), switched (0010), cleared (0003).
+fn ui_sound(a: &UiSnap, b: &UiSnap, pressed: u32) -> Option<crate::audio::Ui> {
+    use crate::audio::Ui;
+    let back = pressed & button::CIRCLE != 0;
+    let pick = pressed & button::CROSS != 0;
+    let menu = |x: Option<(usize, usize)>, y: Option<(usize, usize)>, opened: Ui| match (x, y) {
+        (None, Some(_)) => Some(opened),
+        (Some(_), None) => Some(if back { Ui::Cancel } else { Ui::Select }),
+        (Some(p), Some(q)) if q.0 > p.0 => Some(Ui::Select),
+        (Some(p), Some(q)) if q.0 < p.0 => Some(Ui::Cancel),
+        (Some(p), Some(q)) if q.1 != p.1 => Some(Ui::Cursor),
+        (Some(_), Some(_)) if pick => Some(Ui::Select),
+        _ => None,
+    };
+    menu(a.menu, b.menu, Ui::Open)
+        .or_else(|| menu(a.act, b.act, Ui::ActionMenu))
+        .or_else(|| menu(a.door, b.door, Ui::Open))
+        .or_else(|| match (a.choice, b.choice) {
+            (Some(_), None) => Some(if back { Ui::Cancel } else { Ui::Select }),
+            (Some(p), Some(q)) if p != q => Some(Ui::Cursor),
+            _ => None,
+        })
+        .or_else(|| match (a.target, b.target) {
+            (None, Some(_)) => Some(Ui::Target),
+            (Some(p), Some(q)) if p != q => Some(Ui::Switch),
+            (Some(_), None) if back => Some(Ui::Cancel),
+            _ => None,
+        })
+}
+
 impl World {
     /// Handles one event; true when we are logged out.
     fn event(&mut self, e: NetEvent) -> Result<bool> {
@@ -1880,9 +2523,16 @@ impl World {
                 send_count,
                 game_time,
                 weather,
+                music,
                 ..
             } => {
                 self.clock = Some((game_time, Instant::now()));
+                // The zone's music slots (client/mod.rs: 0x00A MusicNum; the Mog House's slot 6).
+                self.music.zone_in(music);
+                if myroom.is_some() {
+                    self.music.myroom();
+                }
+                log::info!("zone music {music:?}");
                 self.weather = weather;
                 // A forced weather ends with the zone (console run 050: Sunshine forced in Port Jeuno hid Qufim's
                 // thunder and its badge; the next zone may not have that weather at all).
@@ -1948,6 +2598,7 @@ impl World {
                     me.pos = p.to_array();
                     me.dir = dir;
                 }
+                self.spot_arrived();
                 self.zone_line_at = None;
                 // A zone-in that carries an event (a cutscene on arrival) runs it now the zone is here.
                 if let Some(s) = event {
@@ -1974,10 +2625,31 @@ impl World {
                 self.me = None;
                 self.set_target(None);
                 self.actors.clear();
+                self.ships.clear();
                 self.uploads.clear();
                 self.models.clear();
                 self.looks.clear();
-                log::info!("zone dropped; {}", super::heap_line());
+                // The effects hold the old zone's library and every actor's files: freed now, before the next zone's
+                // collision needs the room (console run 072: West Altepa after Zi'Tah went without collision, 78 MiB
+                // still in use here). new_effects makes the next zone's.
+                // The old effects' voices (a looping one never ends otherwise: console run 074, sound 2323 from West
+                // Adoulin playing on in West Altepa): faded out; the ambient loop and music (handles from 0xffffff00)
+                // change with the zone themselves.
+                if let Some(a) = self.audio.as_mut() {
+                    for h in a.alive().into_iter().filter(|&h| h < 0xffff_ff00) {
+                        a.voice_stop(h, 15);
+                    }
+                }
+                self.effects = crate::fx::Effects::new();
+                self.fx_gl.clear();
+                // PCs' battle motion sets, one per weapon combination seen: reloaded on the next engage.
+                let sets = self.sets.len();
+                self.sets.clear();
+                // The old zone's event scripts and dialogue (load_zone cleared them only after the new zone's
+                // collision was built: console run 073, Ru'Hmet without collision after Zi'Tah).
+                self.event_files.clear();
+                self.event_prefetch = None;
+                log::info!("zone dropped ({sets} battle sets freed); {}", super::heap_line());
             }
             NetEvent::Entity(u) => {
                 if u.king && u.kind == EntityKind::Npc {
@@ -1994,7 +2666,10 @@ impl World {
                     return Ok(false);
                 }
                 if u.despawn {
-                    self.actors.remove(&u.id);
+                    if self.actors.remove(&u.id).is_some() {
+                        self.effects.forget_actor(u.id);
+                    }
+                    self.ships.remove(&mut self.effects, u.id);
                     if self.target == Some(u.id) {
                         self.set_target(None);
                     }
@@ -2102,10 +2777,47 @@ impl World {
                     }
                 }
                 self.door_state(u.id);
+                if let Some(ship) = u.ship {
+                    let state = self.actors.get(&u.id).map_or(u.motion.status, |a| a.motion.status);
+                    let pose = u.pos.map(|p| (Vec3::from(p), face_of(u.dir)));
+                    let hidden = (u.mask & 7 != 0).then_some(u.status & 2 != 0);
+                    let now = self.vana_secs();
+                    self.ships.update(&self.index, &self.keys, &mut self.effects, now, u.id, ship, state, pose, hidden);
+                }
             }
             // The zone's weather changing (s2c 0x057), as client/mod.rs: FUN_101874f0 makes a new weather object
             // only for a new number; it blends from the current mix over the change's time (a Vana'diel minute is
             // 2.4 s), at once with none (the chain goes).
+            NetEvent::Music { slot, id } => self.music.set_slot(slot, id),
+            NetEvent::Item { container, index, id, count, ext, .. } => {
+                if id == 0 {
+                    self.inv.remove(&(container, index));
+                } else {
+                    // 0x01F carries no extdata: the same item keeps what 0x020 gave.
+                    let ext = ext.or_else(|| self.inv.get(&(container, index)).filter(|s| s.0 == id).and_then(|s| s.2));
+                    self.inv.insert((container, index), (id, count, ext));
+                }
+            }
+            NetEvent::ItemNum { container, index, count } => {
+                if count == 0 {
+                    self.inv.remove(&(container, index));
+                } else if let Some(s) = self.inv.get_mut(&(container, index)) {
+                    s.1 = count;
+                }
+            }
+            NetEvent::Equip { slot, index, container } => {
+                if let Some(e) = self.equip.get_mut(slot as usize) {
+                    *e = (index != 0).then_some((container, index));
+                }
+            }
+            NetEvent::EquipClear => self.equip = [None; 16],
+            NetEvent::KeyItems { table, bits, seen } if table <= 7 => {
+                let at = table as usize * 16;
+                self.key_items[at..at + 16].copy_from_slice(&bits);
+                for (k, s) in seen.iter().enumerate() {
+                    self.ki_seen[at + k] |= s;
+                }
+            }
             NetEvent::Weather(w, minutes) => {
                 let secs = minutes as f32 * 2.4;
                 if self.forced_weather.is_none() && self.weather_chain.last().is_none_or(|c| c.0 != w) {
@@ -2114,6 +2826,7 @@ impl World {
                         self.weather_chain.clear();
                     }
                     self.weather_chain.push((w, Instant::now(), secs));
+                    self.effects.set_weather(dat::weather::weather_tag(w), secs);
                 }
                 self.weather = w;
             }
@@ -2164,7 +2877,10 @@ impl World {
                 }
             }
             NetEvent::Vitals { hp, mp, tp, hpp, mpp } => self.vitals = Some((hp, mp, tp, hpp, mpp)),
-            NetEvent::CharStats(s) => self.jobs = Some((s.main, s.sub)),
+            NetEvent::CharStats(s) => {
+                self.jobs = Some((s.main, s.sub));
+                self.stats = Some(s);
+            }
             NetEvent::Chat { kind, attr, data, from, text } => self.on_chat(kind, attr, data, &from, &text),
             // s2c 0x067 kind 2 on us: whose Mog House we are in and whether its 2F is unlocked (client/mod.rs).
             NetEvent::CharSync { id, owner, floors, .. } if id == self.my_id() => {
@@ -2286,6 +3002,9 @@ impl World {
                         }
                         me.dir = dir;
                     }
+                    if mode == 0 {
+                        self.spot_arrived();
+                    }
                 } else if let Some(a) = self.actors.get_mut(&id) {
                     a.target = Vec3::from(pos);
                     a.dir = dir;
@@ -2349,7 +3068,21 @@ impl World {
         let weather =
             dat::weather::ZoneWeather::parse(&file).map_err(|e| log::warn!("zone {zone} weather: {e:#}")).ok();
         let lamps = lamps::scan(&file, &format!("zone {zone}"));
-        drop(file);
+        // The effects: a new manager with this zone's library (its auto-start world generators start) and the
+        // weather's generators. The library keeps the file.
+        let t_fx = Instant::now();
+        self.fx_gl.clear();
+        self.effects = new_effects(&self.index, &self.keys);
+        // Its collision (0x1c, several MiB) is the ground's, not the effects'.
+        let file = crate::fx::lib::hollow(&file, &[0x1c]);
+        match crate::fx::lib::Library::load(id, file) {
+            Ok(lib) => {
+                self.effects.load_zone(lib);
+                self.effects.set_weather(dat::weather::weather_tag(self.shown_weather()), 0.0);
+            }
+            Err(e) => log::warn!("effects: zone {zone}: {e:#}"),
+        }
+        log::info!("effects: zone {zone}'s library in {:.1?}; {}", t_fx.elapsed(), super::heap_line());
         self.swings.clear();
         let parsed = t.elapsed();
         let gpu = ZoneGpu::upload(&scene);
@@ -2651,6 +3384,23 @@ impl World {
             .and_then(|z| z.weather.as_ref())
             .map(|zw| (0..20).filter(|&n| zw.keys.contains_key(dat::weather::weather_tag(n))).collect())
             .unwrap_or_default();
+        match m.page {
+            Page::Items => return self.item_rows(),
+            Page::Equipment => return self.equipment_rows(),
+            Page::EquipFor(slot) => return self.equip_rows(slot),
+            Page::KeyItems => return self.key_cat_rows(),
+            Page::KeyCat(c) => return self.key_item_rows(c),
+            Page::KeyAsk(id) => {
+                let name = self.key_name(id);
+                return vec![
+                    (format!("Examine {name}?"), Item::Line),
+                    ("Yes".into(), Item::MarkSeen(id)),
+                    ("No".into(), Item::Close),
+                ];
+            }
+            Page::KeyDesc(id) => return self.key_desc_rows(id),
+            _ => {}
+        }
         m.items(&menu::Ctx {
             ko: self.ko(),
             me: &self.my_name,
@@ -2661,6 +3411,13 @@ impl World {
             weather: (self.weather, self.forced_weather),
             weathers: &weathers,
             time_set: self.time_offset.is_some(),
+            weather_fx: self.weather_fx,
+            weather_auto: self.weather_auto.density,
+            weather_layer: self.weather_layer,
+            first_person: self.first_person,
+            volumes: self.audio.as_ref().map(|_| self.volumes),
+            emotes: &self.emote_list,
+            status: &if m.page == Page::Status { self.status_lines() } else { Vec::new() },
         })
     }
 
@@ -2675,12 +3432,29 @@ impl World {
         if tap(button::DOWN) {
             m.move_cursor(1, rows.len());
         }
+        // On the main menu left / right turn the page (retail's arrows), elsewhere they move by 5.
+        if m.is_main() && tap(button::LEFT | button::RIGHT) {
+            m.flip();
+            let n = self.menu_rows().len();
+            if let Some(m) = &mut self.menu {
+                m.cursor = m.cursor.min(n.saturating_sub(1));
+            }
+            return;
+        }
         if tap(button::LEFT) {
             m.move_cursor(-5, rows.len());
         }
         if tap(button::RIGHT) {
             m.move_cursor(5, rows.len());
         }
+        // L / R turn the item info window's pages (long descriptions, augments).
+        if tap(button::L_TRIGGER | button::R_TRIGGER) {
+            let pages = self.item_info.borrow().as_ref().map_or(1, |i| i.1.pages.len().max(1));
+            let p = self.info_page.get();
+            self.info_page.set(if tap(button::R_TRIGGER) { (p + 1) % pages } else { (p + pages - 1) % pages });
+            return;
+        }
+        let Some(m) = &mut self.menu else { return };
         if tap(button::CIRCLE) && !m.back() {
             if m.page == Page::Raise {
                 self.answer_raise(false);
@@ -2694,6 +3468,64 @@ impl World {
         let Some((_, item)) = rows.get(m.cursor).cloned() else { return };
         match item {
             Item::Page(p) => m.open(p),
+            Item::Line => {}
+            Item::NotYet(name) => {
+                self.refused = true;
+                self.print(&format!("{name} is not on the Vita yet."), [0x80, 0x80, 0x80, 0x80]);
+            }
+            Item::Cats(magic) => {
+                let Some(k) = self.known() else { return };
+                let cats = if magic { k.magic_cats() } else { k.ability_cats() };
+                if cats.is_empty() {
+                    self.refused = true;
+                    if magic {
+                        self.refuse(0x57);
+                    }
+                    return;
+                }
+                self.menu = None;
+                self.actmenu =
+                    Some(super::actions::Menu { stack: vec![(super::actions::Screen::Cats(magic, cats), 0)] });
+            }
+            Item::UseItem(c, i) => {
+                self.menu = None;
+                self.use_item(c, i);
+            }
+            Item::Describe(..) => {}
+            Item::KeyItem(id) => {
+                let id = id as u16;
+                let seen = self.has_seen(id);
+                if let Some(m) = &mut self.menu {
+                    m.open(if seen { Page::KeyDesc(id) } else { Page::KeyAsk(id) });
+                    // The question's cursor on Yes.
+                    if !seen {
+                        m.cursor = 1;
+                    }
+                }
+            }
+            Item::MarkSeen(id) => {
+                self.mark_seen(id);
+                if let Some(m) = &mut self.menu {
+                    m.back();
+                    m.open(Page::KeyDesc(id));
+                }
+            }
+            Item::Equip(slot, c, i) => {
+                if let Some(m) = &mut self.menu {
+                    m.back();
+                }
+                log::info!("equip slot {slot}: container {c} index {i}");
+                let _ = self.net.commands.send(NetCommand::Equip { index: i, slot, container: c });
+            }
+            Item::Clock => {
+                self.menu = None;
+                self.clock_lines();
+            }
+            Item::Shutdown => {
+                self.menu = None;
+                log::info!("menu: shutdown");
+                self.logout();
+            }
             Item::Type => {
                 self.menu = None;
                 self.ime = Ime::open("Say, /command or !GM command", "");
@@ -2744,7 +3576,55 @@ impl World {
                 self.menu = None;
                 self.set_time(h);
             }
+            Item::WeatherFx(l) => {
+                self.menu = None;
+                self.set_weather_fx(Some(l), None);
+            }
+            Item::WeatherLayer(on) => {
+                self.menu = None;
+                self.set_weather_fx(None, Some(on));
+            }
+            Item::FirstPerson(on) => {
+                self.menu = None;
+                self.set_first_person(on);
+            }
+            Item::Spot(i) => {
+                self.menu = None;
+                self.go_to_spot(i);
+            }
+            Item::SceneryShared(on) => {
+                self.menu = None;
+                crate::render::zone::SHARED_BUFFERS.store(on, std::sync::atomic::Ordering::Relaxed);
+                log::info!("scenery buffers {}", if on { "shared" } else { "per draw" });
+            }
+            // The menu stays open: the change is heard at once.
+            Item::Volume(music, v) => {
+                if music {
+                    self.volumes.0 = v;
+                } else {
+                    self.volumes.1 = v;
+                }
+                log::info!("volumes: music {}%, effects {}%", self.volumes.0, self.volumes.1);
+                if let Some(a) = self.audio.as_mut() {
+                    a.set_volumes(self.volumes.0 as f32 / 100.0, self.volumes.1 as f32 / 100.0);
+                }
+            }
         }
+    }
+
+    /// The weather effects level and / or the quarter-resolution layer (menu and scripts).
+    fn set_weather_fx(&mut self, level: Option<u8>, layer: Option<bool>) {
+        if let Some(l) = level {
+            self.weather_fx = l.min(super::menu::WEATHER_LEVELS.len() as u8 - 1);
+        }
+        if let Some(on) = layer {
+            self.weather_layer = on;
+        }
+        log::info!(
+            "weather effects {}, quarter resolution {}",
+            super::menu::level_name(self.weather_fx, self.weather_auto.density),
+            if self.weather_layer { "on" } else { "off" }
+        );
     }
 
     /// Our weather forced (menu, user request: testing the looks), or the server's again: blended in over
@@ -2757,6 +3637,7 @@ impl World {
         log::info!("weather forced: {w:?} ({} -> {now})", was);
         if now != was {
             self.weather_chain.push((now, Instant::now(), FORCED_BLEND));
+            self.effects.set_weather(dat::weather::weather_tag(now), FORCED_BLEND);
         }
     }
 
@@ -2784,6 +3665,160 @@ impl World {
         }
     }
 
+    /// The effects' frame (client/mod.rs's fx::Frame): ticks, the shown time of day, the camera, the moon and
+    /// weekday from the server's clock; then the CPU update of the elements.
+    fn tick_effects(&mut self, view: &Mat4, eye: Vec3, dt: f32, fov: f32) {
+        let mut view_rot = *view;
+        view_rot.w_axis = glam::Vec4::W;
+        // Vana'diel days since the epoch (one Vana minute = 2.4 s).
+        let days = self.clock.map(|(t, at)| (t as f64 + at.elapsed().as_secs_f64()) / 2.4 / 1440.0);
+        let f = crate::fx::Frame {
+            dt: dt * 60.0,
+            seconds: dt,
+            dayfrac: self.vana_minute() / 1440.0,
+            view: *view,
+            view_rot,
+            eye,
+            draw_distance: if self.atmos.reach > 0.0 { self.atmos.reach } else { 2000.0 },
+            area_light: Vec3::ONE,
+            focal: 192.0 / (fov.to_radians() * 0.5).tan(),
+            moon_phase: days.map_or(0, |d| ((d + 0.5) as u64 / 7 % 12) as u32),
+            weekday: days.map_or(0, |d| (d as u64 & 7) as u32),
+        };
+        let precip = self.fx_gl.stats.precip > 0;
+        if let Some(line) = self.weather_auto.step(dt, self.last_swap, self.shown_weather(), precip) {
+            log::info!("{line}");
+        }
+        let density = super::menu::level_fixed(self.weather_fx).unwrap_or(self.weather_auto.density);
+        self.effects.weather_density = density;
+        // Fewer drops at a lower density, each drawn stronger (1 / density: 75% x1.33, 60% x1.67; the user found
+        // 1 / sqrt too weak), so the weather still reads while the GPU covers fewer pixels. Not the rain's mist.
+        self.fx_gl.weather_alpha = if density > 0.0 { density.recip() } else { 1.0 };
+        let now = self.vana_secs();
+        self.ships.take_loaded(&mut self.effects, now);
+        // The characters with their models in (and engaged PCs' battle sets), for the actions' schedulers.
+        let t0 = Instant::now();
+        let my_id = self.my_id();
+        let looks: Vec<(u32, Option<String>, bool)> = self
+            .actors
+            .iter()
+            .map(|(id, a)| (*id, a.look.clone(), a.motion.status == 1 || a.anim.wants_set()))
+            .chain(self.me.as_ref().map(|m| (my_id, m.look.clone(), m.motion.status == 1 || m.anim.wants_set())))
+            .collect();
+        let mut models = Vec::with_capacity(looks.len());
+        for (id, look, engaged) in looks {
+            let Some(m) = self.model(&look) else { continue };
+            let set = if engaged { self.battle_set(&look) } else { None };
+            models.push((id, m, set));
+        }
+        // Sounds (client/mod.rs): the voices still playing, and under a roof (rain sounds are muffled there).
+        if let Some(a) = &self.audio {
+            self.effects.set_alive(a.alive());
+        }
+        if let Some(z) = &self.zone {
+            self.effects.set_covered(z.ground.covered(eye));
+        }
+        let mut chars = HashMap::with_capacity(models.len());
+        for (id, model, set) in models {
+            let (pos, face, motion, anim) = if id == my_id {
+                let Some(me) = self.me.as_ref() else { continue };
+                (me.drawn, me.face, &me.motion, &me.anim)
+            } else {
+                let Some(a) = self.actors.get(&id) else { continue };
+                (a.drawn, a.face, &a.motion, &a.anim)
+            };
+            let scale = model.ch.scale(motion.graph_size);
+            let (status, moving, posed) = (motion.status, anim.ratio > 1e-4, anim.posed.as_slice());
+            chars.insert(id, FxChar { model, set, pos, face, scale, status, moving, posed });
+        }
+        let actors = FxWorld { ships: self.ships.fx_actors(), chars, me: my_id };
+        let t1 = Instant::now();
+        self.effects.tick(&f, &actors);
+        drop(actors);
+        self.input_parts[0] += t1 - t0;
+        self.input_parts[1] += t1.elapsed();
+        // Op 0xac's death pick, for the death scheduler (client/mod.rs takes it the same way).
+        for (id, pick) in std::mem::take(&mut self.effects.death_picks) {
+            if let Some(a) = self.actors.get_mut(&id) {
+                a.anim.death_pick = pick;
+            }
+        }
+        self.drop_fx_outputs();
+        // The effects' sound commands and the zone's ambient loop to the sound thread (dropped without audio).
+        let cmds = std::mem::take(&mut self.effects.sound_cmds);
+        let ambient = self.effects.ambient(self.vana_minute());
+        if let Some(a) = &mut self.audio {
+            use crate::fx::sound::SoundCmd;
+            for c in cmds {
+                match c {
+                    SoundCmd::Play { handle, se, vol, pan, stream } => {
+                        *self.se_started.entry(se).or_default() += 1;
+                        a.play_voice(handle, se, vol, pan, stream);
+                    }
+                    SoundCmd::Level { handle, vol } => a.voice_level(handle, vol),
+                    SoundCmd::Pan { handle, pan } => a.voice_pan(handle, pan),
+                    SoundCmd::Stop { handle, ticks } => a.voice_stop(handle, ticks),
+                }
+            }
+            a.ambient(ambient, self.zone.as_ref().map(|z| z.scene));
+        }
+        self.ships.apply(&mut self.effects, f.dt);
+        self.fx_gl.update(&mut self.effects, &f);
+    }
+
+    /// The effects' per-frame requests the Vita does not act on (client/mod.rs takes each): motions, battle lines,
+    /// reactions and knockbacks are the Vita's own (Anim, print_battle, react, knock); the rest (event cameras, door
+    /// and lift moves, model spawns...) are not ported. Cleared so they do not pile up.
+    fn drop_fx_outputs(&mut self) {
+        let e = &mut self.effects;
+        e.motions.clear();
+        e.fades.clear();
+        e.self_moves.clear();
+        e.anchor_points.clear();
+        e.gens_off.clear();
+        e.locks.clear();
+        e.status_restarts.clear();
+        e.weapons.clear();
+        e.releases.clear();
+        e.loads.clear();
+        e.reacts.clear();
+        e.guards.clear();
+        e.knocks.clear();
+        e.entity_scales.clear();
+        e.action_prints.clear();
+        e.motion_files.clear();
+        e.effect_motions.clear();
+        e.effect_motions_done.clear();
+        e.skill_files_done.clear();
+        e.door_moves.clear();
+        e.screen_ops.clear();
+        e.event_cameras.clear();
+        e.event_crosses.clear();
+        e.env_ops.clear();
+        e.event_path_stops.clear();
+        e.motion_sets.clear();
+        e.look_holds.clear();
+        e.motion_locks.clear();
+        e.draw_overrides.clear();
+        e.step_holds.clear();
+        e.weapon_shows.clear();
+        e.camera_rigs.clear();
+        e.bg_lits.clear();
+        e.model_spawns.clear();
+        e.model_places.clear();
+        e.model_drops.clear();
+        e.plate_lifts.clear();
+        e.base_resets.clear();
+        e.death_picks.clear(); // taken first by tick_effects
+        e.races.clear();
+        e.lift_moves.clear();
+    }
+
+    /// The server's clock now: Vana'diel-epoch seconds (client/mod.rs vana_now).
+    fn vana_secs(&self) -> u32 {
+        self.clock.map_or(0, |(t, at)| (t as u64 + at.elapsed().as_secs()) as u32)
+    }
+
     fn vana_minute(&self) -> f32 {
         let server = self.clock.map_or(720.0, |(t, at)| {
             let ms = t as u64 * 1000 + at.elapsed().as_millis() as u64;
@@ -2791,6 +3826,43 @@ impl World {
             (whole % 1440) as f32 + part as f32 / 2400.0
         });
         (server + self.time_offset.unwrap_or(0.0)) % 1440.0
+    }
+
+    /// The zone's music for what we are doing (client/mod.rs update_audio's world part), and the music task.
+    fn update_audio(&mut self, dt: f32) {
+        let hour = self.vana_minute() as u32 / 60;
+        let Some(a) = self.audio.as_mut() else { return };
+        let me = self.me.as_ref();
+        let status = me.map_or(0, |m| m.motion.status);
+        let my_id = me.map_or(0, |m| m.id);
+        let at = me.map(|m| m.drawn);
+        // party_battle without a party: a live monster we claimed within 45.
+        let battle = !matches!(status, 2 | 3)
+            && at.is_some_and(|p| {
+                self.actors.values().any(|x| {
+                    x.mob
+                        && x.claim != 0
+                        && x.claim == my_id
+                        && !matches!(x.motion.status, 2 | 3)
+                        && (x.drawn - p).length() < 45.0
+                })
+            });
+        let cx = crate::audio::MusicContext {
+            status,
+            hour,
+            party: 1,
+            party_battle: battle,
+            myroom: self.myroom.is_some_and(|r| r.map != 0x2d4),
+            basket: false,
+        };
+        if let Some(c) = self.music.select(cx) {
+            log::info!("music: {c:?}");
+            if c.clear {
+                a.clear_positions();
+            }
+            a.change_music(c.id, c.vol, c.vol, c.fade_in, 0x3c, c.save);
+        }
+        a.update(dt);
     }
 
     /// The weather we show: forced, else the server's.
@@ -2925,6 +3997,9 @@ impl World {
             5 => (format!("<{me}> {text}"), [0x40, 0x80, 0x40, 0x80]),
             _ => (format!("{me} : {text}"), [0x80; 4]),
         };
+        if kind == 4 {
+            self.chat_call(&line, 5);
+        }
         self.print(&line, colour);
         let _ = self.net.commands.send(NetCommand::Chat { kind, text: text.to_string() });
     }
@@ -2942,8 +4017,435 @@ impl World {
             draw_list(hud, &title, &rows, m.top().1);
         }
         let Some(m) = &self.menu else { return };
-        let rows: Vec<(String, [u8; 4])> = self.menu_rows().into_iter().map(|(l, _)| (l, WHITE)).collect();
-        draw_list(hud, m.title(), &rows, m.cursor);
+        let rows: Vec<(String, [u8; 4])> = self
+            .menu_rows()
+            .into_iter()
+            .map(|(l, i)| (l, if menu::usable(&i) || i_line(&i) { WHITE } else { GREY }))
+            .collect();
+        if m.is_main() {
+            // Retail's main menu stands at the right edge, a narrow column.
+            draw_list_at(hud, render::W as f32 - 224.0, 200.0, m.title(), &rows, Some(m.cursor));
+        } else if m.page == Page::Status || matches!(m.page, Page::KeyDesc(_)) {
+            draw_list_at(hud, 24.0, 520.0, m.title(), &rows, None);
+        } else {
+            draw_list(hud, m.title(), &rows, m.cursor);
+            if let Some(key) = self.hovered_item(m) {
+                self.draw_item_info(hud, key, 24.0 + 340.0 + 8.0, 72.0);
+            }
+        }
+    }
+
+    /// The item under the menu's cursor: an Items row, an equipment slot's worn item, or a candidate for a slot.
+    fn hovered_item(&self, m: &Menu) -> Option<(u8, u8)> {
+        let rows = self.menu_rows();
+        match rows.get(m.cursor)?.1 {
+            Item::UseItem(c, i) | Item::Describe(c, i) => Some((c, i)),
+            Item::Equip(_, c, i) if i != 0 => Some((c, i)),
+            Item::Page(Page::EquipFor(k)) => self.equip[k as usize],
+            _ => None,
+        }
+    }
+
+    /// Retail's item info window (client/iteminfo.rs build: name, Rare / Ex / Aug / Temp marks, skill or slot and
+    /// races, description, level and jobs, augments, charges / signature / item level) beside the list; a long one
+    /// in pages that L / R turn.
+    fn draw_item_info(&self, hud: &mut Hud, (c, i): (u8, u8), x: f32, y: f32) {
+        use crate::client::iteminfo;
+        let Some(&(id, _, ext)) = self.inv.get(&(c, i)) else { return };
+        let Some(rec) = self.item_rec(id) else { return };
+        let key = (c, i, id);
+        let fresh = self.item_info.borrow().as_ref().is_none_or(|(k, _)| *k != key);
+        if fresh {
+            let cx = iteminfo::Ctx {
+                now: self.vana_secs(),
+                equipped: self.equip.contains(&Some((c, i))),
+                container: Some(c),
+                ..Default::default()
+            };
+            let t = &self.item_texts;
+            let aug = t.aug_ctx();
+            let info =
+                iteminfo::build(&rec, ext.as_ref(), &cx, &|g, k| t.msg(g, k), &|s| hud.say_width(s), aug.as_ref());
+            *self.item_info.borrow_mut() = Some((key, Rc::new(info)));
+            self.info_page.set(0);
+        }
+        let Some(info) = self.item_info.borrow().as_ref().map(|i| i.1.clone()) else { return };
+        let page = self.info_page.get().min(info.pages.len().saturating_sub(1));
+        let Some(codes) = info.pages.get(page) else { return };
+        // The icon, tinted (a linkshell's colour), into the atlas once per item shown.
+        if self.info_icon.get() != Some((id, info.icon_tint))
+            && let Some((w, h, mut px)) = rec.icon_rgba()
+        {
+            let [b, g, r, _] = info.icon_tint.to_le_bytes().map(|v| v as u32);
+            for p in px.chunks_mut(4) {
+                for (k, m) in [r, g, b].into_iter().enumerate() {
+                    p[k] = (p[k] as u32 * m / 0x80).min(255) as u8;
+                }
+            }
+            hud.set_icon(INFO_ICON, w, h, &px);
+            self.info_icon.set(Some((id, info.icon_tint)));
+        }
+        const W: f32 = 370.0;
+        let rows = codes.len().clamp(3, 12);
+        hud.panel(x, y, W, 8.0 + 16.0 * rows as f32, 1.0);
+        let col = |c: u32| c.to_le_bytes();
+        let white = 0x8080_8080u32;
+        let more = [0x81u8, 0xa5];
+        // Right-aligned text ending at rx.
+        let right = |hud: &mut Hud, s: &[u8], rx: f32, ry: f32, c: u32| {
+            let w = hud.width(s) as f32;
+            hud.text_bgra(s, rx - w, ry, col(c));
+        };
+        for (k, &code) in codes.iter().enumerate() {
+            let ry = y + 4.0 + 16.0 * k as f32;
+            let text = |hud: &mut Hud, s: &str, c: u32| {
+                hud.text_bgra(&dat::font::encode_sjis(s), x + 51.0, ry, col(c));
+            };
+            match code {
+                1 => {
+                    hud.icon(INFO_ICON, x + 8.0, y + 12.0, 32.0, 255);
+                    text(hud, &info.name, info.name_tint);
+                    // The marks (windowps 293 Aug, 294 Rare, 295 Ex, 296 Temp; 842 Alt) as tags at the right.
+                    let mut tags: Vec<&str> = info
+                        .marks
+                        .iter()
+                        .map(|m| match m {
+                            293 => "Aug",
+                            294 => "Rare",
+                            295 => "Ex",
+                            _ => "Temp",
+                        })
+                        .collect();
+                    if info.alt {
+                        tags.insert(0, "Alt");
+                    }
+                    let mut tx = x + W - 8.0;
+                    for t in tags.iter().rev() {
+                        let w = hud.say_width(t) + 6.0;
+                        tx -= w;
+                        hud.rect(tx, y + 4.0, w - 2.0, 15.0, [70, 60, 110, 255]);
+                        hud.say(t, tx + 2.0, y + 4.0, [255, 230, 160, 255]);
+                        tx -= 2.0;
+                    }
+                    let mut lx = x + 51.0;
+                    for part in &info.line2 {
+                        lx = hud.text_bgra(&dat::font::encode_sjis(part), lx, y + 20.0, col(white));
+                    }
+                }
+                10..=29 => {
+                    if let Some(l) = info.desc.get(code as usize - 10) {
+                        text(hud, l, white);
+                    }
+                }
+                0x1e..=0x31 => {
+                    if let Some(l) = info.augs.get(code as usize - 0x1e) {
+                        text(hud, l.trim_end_matches('\n'), 0x8080_8050);
+                    }
+                }
+                0x32..=0x3b => {
+                    if let Some(l) = info.jobs.get(code as usize - 0x32) {
+                        text(hud, l, white);
+                    }
+                }
+                0x3c..=0x3e | 0x46..=0x48 => {
+                    let (s, tint) = match code % 10 {
+                        0 => (&info.extra, info.extra_tint),
+                        1 => (&info.sig, white),
+                        _ => (&info.ilvl, white),
+                    };
+                    let s = dat::font::encode_sjis(s);
+                    if code >= 0x46 {
+                        right(hud, &s, x + W - 30.0, ry, tint);
+                        right(hud, &more, x + W - 10.0, ry, white);
+                    } else {
+                        right(hud, &s, x + W - 10.0, ry, tint);
+                    }
+                }
+                0x50 => right(hud, &more, x + W - 10.0, ry, white),
+                _ => {}
+            }
+        }
+        if info.pages.len() > 1 {
+            let s = format!("L / R  page {} of {}", page + 1, info.pages.len());
+            let w = hud.say_width(&s);
+            hud.rect(x, y + 8.0 + 16.0 * rows as f32, W, 20.0, [10, 10, 30, 225]);
+            hud.say(&s, x + W - 8.0 - w, y + 10.0 + 16.0 * rows as f32, [160, 160, 200, 255]);
+        }
+    }
+
+    /// The Status panel (retail's persona / statcom2 windows, as lines): name, jobs, HP / MP, EXP, attributes, attack
+    /// and defence, resistances, rank and nation.
+    fn status_lines(&self) -> Vec<String> {
+        let job = |j: (u8, u8)| {
+            let n = JOBS.get(j.0 as usize).copied().unwrap_or("?");
+            format!("{n}{}", j.1)
+        };
+        let mut v = vec![self.my_name.clone()];
+        let Some(s) = &self.stats else {
+            v.push("(waiting for the server's status)".into());
+            return v;
+        };
+        v.push(format!("{} / {}", job(s.main), if s.sub.0 == 0 { "---".into() } else { job(s.sub) }));
+        let (hp, mp) = self.vitals.map_or((0, 0), |v| (v.0, v.1));
+        v.push(format!("HP {hp} / {}    MP {mp} / {}", s.hp_max, s.mp_max));
+        v.push(format!("EXP {} / {}", s.exp.0, s.exp.1));
+        if s.ml.0 > 0 {
+            v.push(format!("Master Level {}", s.ml.0));
+        }
+        v.push(String::new());
+        const ATTR: [&str; 7] = ["STR", "DEX", "VIT", "AGI", "INT", "MND", "CHR"];
+        let attr = |k: usize| {
+            let adj = s.adj[k];
+            let extra = if adj > 0 {
+                format!(" +{adj}")
+            } else if adj < 0 {
+                format!(" {adj}")
+            } else {
+                String::new()
+            };
+            format!("{} {}{extra}", ATTR[k], s.base[k])
+        };
+        v.push((0..4).map(attr).collect::<Vec<_>>().join("   "));
+        v.push((4..7).map(attr).collect::<Vec<_>>().join("   "));
+        v.push(format!("Attack {}    Defense {}", s.atk, s.def));
+        const ELEM: [&str; 8] = ["Fire", "Ice", "Wind", "Earth", "Lightning", "Water", "Light", "Dark"];
+        v.push(format!(
+            "Resist  {}",
+            (0..4).map(|k| format!("{} {}", ELEM[k], s.elem[k])).collect::<Vec<_>>().join("  ")
+        ));
+        v.push(format!(
+            "        {}",
+            (4..8).map(|k| format!("{} {}", ELEM[k], s.elem[k])).collect::<Vec<_>>().join("  ")
+        ));
+        v.push(String::new());
+        const NATIONS: [&str; 3] = ["San d'Oria", "Bastok", "Windurst"];
+        v.push(format!(
+            "{} rank {} ({} points)",
+            NATIONS.get(s.nation as usize).copied().unwrap_or("?"),
+            s.rank,
+            s.rank_points
+        ));
+        v
+    }
+
+    /// An item's record (cached: the item files are read per record).
+    fn item_rec(&self, id: u16) -> Option<Arc<dat::items::Item>> {
+        let names = self.names.as_ref()?;
+        self.item_recs.borrow_mut().entry(id).or_insert_with(|| names.items.peek(id as u32).map(Arc::new)).clone()
+    }
+
+    fn item_name(&self, id: u16) -> String {
+        self.item_rec(id).map_or_else(|| format!("item {id:#x}"), |r| r.name.clone())
+    }
+
+    /// The Items page: gil, then the temporary items and the inventory in slot order; usable items (a target kind
+    /// in the record) are used, the rest describe themselves.
+    fn item_rows(&self) -> Vec<(String, Item)> {
+        let gil = self.inv.get(&(0, 0)).map_or(0, |s| s.1);
+        let mut v = vec![(format!("Gil: {gil}"), Item::Line)];
+        for c in [3u8, 0] {
+            for (&(_, i), &(id, count, _)) in self.inv.range((c, 1)..=(c, 255)) {
+                let rec = self.item_rec(id);
+                let worn = self.equip.contains(&Some((c, i)));
+                let label = format!(
+                    "{}{}{}",
+                    self.item_name(id),
+                    if count > 1 { format!(" x{count}") } else { String::new() },
+                    if worn { "  (worn)" } else { "" }
+                );
+                let item = if rec.as_ref().is_some_and(|r| r.targets != 0) && !worn {
+                    Item::UseItem(c, i)
+                } else {
+                    Item::Describe(c, i)
+                };
+                v.push((label, item));
+            }
+        }
+        if v.len() == 1 {
+            v.push(("(nothing yet: the server sends the bag at zone-in)".into(), Item::Line));
+        }
+        v
+    }
+
+    /// The containers equipment comes from: the inventory and the wardrobes (LSB LOC_WARDROBE..8).
+    const WEAR_FROM: [u8; 9] = [0, 8, 10, 11, 12, 13, 14, 15, 16];
+
+    fn equipment_rows(&self) -> Vec<(String, Item)> {
+        menu::SLOTS
+            .iter()
+            .enumerate()
+            .map(|(k, s)| {
+                let worn = self.equip[k].and_then(|key| self.inv.get(&key)).map(|s| self.item_name(s.0));
+                (format!("{s:<7} {}", worn.unwrap_or_else(|| "-".into())), Item::Page(Page::EquipFor(k as u8)))
+            })
+            .collect()
+    }
+
+    /// What can go in a slot: our items whose record names the slot and our main job, at our level; first "take
+    /// it off" when something is worn.
+    fn equip_rows(&self, slot: u8) -> Vec<(String, Item)> {
+        let (job, level) = self.stats.as_ref().map_or((0, 0), |s| s.main);
+        let mut v = Vec::new();
+        if self.equip[slot as usize].is_some() {
+            v.push(("(take it off)".to_string(), Item::Equip(slot, 0, 0)));
+        }
+        for c in Self::WEAR_FROM {
+            for (&(_, i), &(id, ..)) in self.inv.range((c, 1)..=(c, 255)) {
+                let Some(r) = self.item_rec(id) else { continue };
+                let fits = r.slots & (1 << slot) != 0 && r.jobs & (1 << job) != 0 && r.level <= level as u16;
+                if fits && self.equip[slot as usize] != Some((c, i)) {
+                    v.push((r.name.clone(), Item::Equip(slot, c, i)));
+                }
+            }
+        }
+        if v.is_empty() {
+            v.push(("(nothing to wear here)".into(), Item::Line));
+        }
+        v
+    }
+
+    fn has_key_item(&self, id: u16) -> bool {
+        self.key_items.get(id as usize >> 5).is_some_and(|w| w >> (id & 31) & 1 != 0)
+    }
+
+    fn has_seen(&self, id: u16) -> bool {
+        self.ki_seen.get(id as usize >> 5).is_some_and(|w| w >> (id & 31) & 1 != 0)
+    }
+
+    fn key_name(&self, id: u16) -> String {
+        self.names
+            .as_ref()
+            .and_then(|n| dat::names::NameSource::key_item(&**n, id as u32))
+            .map_or(format!("key item {id}"), |k| k.bare)
+    }
+
+    /// The ten categories with how many of each we hold (and how many are new); empty ones greyed.
+    fn key_cat_rows(&self) -> Vec<(String, Item)> {
+        self.ki_cats
+            .iter()
+            .enumerate()
+            .map(|(k, (title, list))| {
+                let held: Vec<u16> = list.iter().map(|e| e.0).filter(|&id| self.has_key_item(id)).collect();
+                let new = held.iter().filter(|&&id| !self.has_seen(id)).count();
+                let label = match (held.len(), new) {
+                    (0, _) => title.clone(),
+                    (n, 0) => format!("{title}  ({n})"),
+                    (n, m) => format!("{title}  ({n}, {m} new)"),
+                };
+                (label, if held.is_empty() { Item::NotYet("That category") } else { Item::Page(Page::KeyCat(k as u8)) })
+            })
+            .collect()
+    }
+
+    /// A category's key items we hold, in the table's order; new ones (not yet examined) marked.
+    fn key_item_rows(&self, cat: u8) -> Vec<(String, Item)> {
+        let Some((_, list)) = self.ki_cats.get(cat as usize) else { return Vec::new() };
+        list.iter()
+            .filter(|e| self.has_key_item(e.0))
+            .map(|(id, name)| {
+                let label = if self.has_seen(*id) { name.clone() } else { format!("{name}  (new)") };
+                (label, Item::KeyItem(*id as u32))
+            })
+            .collect()
+    }
+
+    /// The description panel: the name, then the text wrapped to the box.
+    fn key_desc_rows(&self, id: u16) -> Vec<(String, Item)> {
+        let text = self.names.as_ref().and_then(|n| n.key_item_description(id as u32)).unwrap_or_default();
+        let mut v = vec![(self.key_name(id), Item::Line), (String::new(), Item::Line)];
+        for para in text.split('\n') {
+            let mut line = String::new();
+            for word in para.split_whitespace() {
+                if !line.is_empty() && line.len() + 1 + word.len() > 34 {
+                    v.push((std::mem::take(&mut line), Item::Line));
+                }
+                if !line.is_empty() {
+                    line.push(' ');
+                }
+                line.push_str(word);
+            }
+            v.push((line, Item::Line));
+        }
+        v
+    }
+
+    /// c2s 0x064 (keyitems.rs mark_seen, FUN_10097f10): our id, the table's 16 seen words, our index, the table.
+    fn mark_seen(&mut self, id: u16) {
+        let word = id as usize >> 5;
+        let Some(me) = &self.me else { return };
+        if word >= self.ki_seen.len() {
+            return;
+        }
+        self.ki_seen[word] |= 1 << (id & 31);
+        let table = word >> 4;
+        let mut b = vec![0u8; 0x48];
+        b[0..4].copy_from_slice(&me.id.to_le_bytes());
+        for k in 0..16 {
+            b[4 + 4 * k..8 + 4 * k].copy_from_slice(&self.ki_seen[table * 16 + k].to_le_bytes());
+        }
+        b[0x44..0x46].copy_from_slice(&me.index.to_le_bytes());
+        b[0x46..0x48].copy_from_slice(&(table as u16).to_le_bytes());
+        log::info!("key item {id} examined (c2s 0x064, table {table})");
+        let _ = self.net.commands.send(NetCommand::Packet { id: 0x064, body: b });
+    }
+
+    /// Uses an item (client/items.rs use_slot, c2s 0x037): on the target when the record allows others and one is
+    /// set, else on us when it allows us.
+    fn use_item(&mut self, c: u8, i: u8) {
+        let Some(&(id, ..)) = self.inv.get(&(c, i)) else { return };
+        let Some(r) = self.item_rec(id) else { return };
+        let Some(me) = &self.me else { return };
+        let (my_id, my_index) = (me.id, me.index);
+        let target = match self.target.filter(|&t| t != my_id) {
+            Some(t) if r.targets & 0xfe != 0 => t,
+            _ if r.targets & 1 != 0 => my_id,
+            _ => {
+                self.print("Choose a target for that first.", [0x80; 4]);
+                return;
+            }
+        };
+        let tindex = if target == my_id { my_index } else { self.actors.get(&target).map_or(0, |a| a.index) };
+        log::info!("use item {id:#x} ({}) from {c}/{i} on {target:#x}", r.name);
+        let mut b = vec![0u8; 16];
+        b[0..4].copy_from_slice(&target.to_le_bytes());
+        b[8..10].copy_from_slice(&tindex.to_le_bytes());
+        b[10] = i;
+        b[12..16].copy_from_slice(&(c as u32).to_le_bytes());
+        let _ = self.net.commands.send(NetCommand::Packet { id: 0x037, body: b });
+    }
+
+    /// Current Time (textcmd.rs clock, FUN_1007cba0): "Vana'diel: date, weekday, time / moon (percent)" and "Earth:
+    /// date time" in mode 0x8c.
+    fn clock_lines(&mut self) {
+        use crate::dat::msgfmt;
+        let Some(bt) = self.battle.as_ref() else { return };
+        let g = |id: u16| bt.group10_raw(id as usize);
+        let (date_key, h12) = ((self.cfg.get(0x95) & 3) as usize, self.cfg.get(0x96) & 1 != 0);
+        let t = self.clock.map_or(0, |(t, at)| t as u64 + at.elapsed().as_secs());
+        let p = msgfmt::VanaParts::of(t);
+        let dec = |b: Vec<u8>| dat::font::decode_sjis(&b);
+        let date = dec(msgfmt::vana_datetime(&g, t, 2, date_key));
+        let time =
+            dec(g(0x46).map(|s| msgfmt::format(&s[..], &[], &[p.hour, p.minute], &|_, _, _| None)).unwrap_or_default());
+        let vana = printf(
+            &bt.group10(0x42).unwrap_or_default(),
+            &[
+                date,
+                bt.day_name(p.weekday).unwrap_or_default(),
+                time,
+                bt.moon_name(p.phase).unwrap_or_default(),
+                p.moon.to_string(),
+            ],
+        );
+        // The console's local time (its own time zone setting; the C library's clock is UTC).
+        let unix = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+            + sys::local_offset();
+        let earth =
+            printf(&bt.group10(0x3a).unwrap_or_default(), &[dec(msgfmt::earth_datetime(&g, unix, 1, date_key, h12))]);
+        let colour = bt.colour_in(0x8c, &self.cfg);
+        let _ = bt;
+        self.print(&vana, colour);
+        self.print(&earth, colour);
     }
 
     /// Our cast's bar (magic.rs draw_cast_bar: the fraction done), centred above the log; it goes at the finish
@@ -3159,8 +4661,19 @@ impl World {
 
     /// Right stick: x turns, y raises / lowers; D-pad up / down zoom.
     fn turn_camera(&mut self, pad: &Pad, dt: f32) {
-        self.cam.yaw -= pad.right[0] * 2.5 * dt;
         let y = if self.invert_y { -pad.right[1] } else { pad.right[1] };
+        if self.first_person {
+            // client/camera.rs first_person: the stick's look (up to 1.41 rad pitch, 1.88 yaw) eased 0.25 of the gap
+            // every 2 ticks, back to straight ahead when let go; moves go the way we look.
+            let k = 1.0 - 0.75f32.powf(dt * 30.0);
+            self.fp_look.0 += (y * 1.413675 - self.fp_look.0) * k;
+            self.fp_look.1 += (-pad.right[0] * 1.8849 - self.fp_look.1) * k;
+            if let Some(me) = &self.me {
+                self.cam.yaw = -me.face + self.fp_look.1;
+            }
+            return;
+        }
+        self.cam.yaw -= pad.right[0] * 2.5 * dt;
         self.cam.pitch = (self.cam.pitch + y * 1.5 * dt).clamp(-0.5, 1.3);
         // The D-pad moves a choice's or a menu's cursor instead.
         if self.event.as_ref().is_some_and(|e| e.choice().is_some())
@@ -3178,12 +4691,95 @@ impl World {
         }
     }
 
-    /// (eye, target): behind and above us, pulled in where the zone's camera collision is hit.
+    /// A test spot (vita/spots.rs): there by `!pos` (with the zone when it is another), first person on; its facing
+    /// and measurement follow when the server places us (spot_arrived).
+    fn go_to_spot(&mut self, i: usize) {
+        let Some(&(label, zone, x, y, z, face)) = super::spots::SPOTS.get(i) else { return };
+        let here = self.zone.as_ref().map(|z| z.id as u16) == Some(zone);
+        let line = if here { format!("!pos {x} {y} {z}") } else { format!("!pos {x} {y} {z} {zone}") };
+        log::info!("spot {i} picked: {label} (zone {zone}, facing {face})");
+        (self.spot_face, self.spot_label, self.spot_measure) = (Some(face), label.to_string(), None);
+        if !self.first_person {
+            self.set_first_person(true);
+        }
+        self.send_line(&line);
+    }
+
+    /// The server put us at a picked spot: its facing on us (sent with our next position), the measurement started.
+    fn spot_arrived(&mut self) {
+        let Some(face) = self.spot_face.take() else { return };
+        self.turn_to(face);
+        self.spot_measure = Some((Instant::now(), 0));
+    }
+
+    /// Our facing set (LSB rot, 0..255), sent with our next position; first person looks straight ahead again.
+    fn turn_to(&mut self, dir: u8) {
+        if let Some(me) = &mut self.me {
+            me.dir = dir;
+            me.face = face_of(dir);
+        }
+        if let Ok(mut me) = self.net.me.lock() {
+            me.dir = dir;
+        }
+        self.fp_look = (0.0, 0.0);
+        log::info!("facing set to {dir}");
+    }
+
+    /// A spot's measurement: 3 s to settle (the window restarted then), the window logged 8 s later.
+    /// Settling waits for 3 s with nothing loading (models, sub-areas) and no frame over 100 ms (a zone-in's or
+    /// an effect file's load), so the window holds the view alone (user, run 086: a first window caught loading).
+    fn spot_tick(&mut self, frame: Duration) {
+        let Some((at, stage)) = self.spot_measure else { return };
+        let busy = frame > Duration::from_millis(100) || self.models.values().any(|m| matches!(m, Slot::Loading));
+        if stage == 0 && busy {
+            self.spot_measure = Some((Instant::now(), 0));
+            return;
+        }
+        let t = at.elapsed();
+        if stage == 0 && t >= Duration::from_secs(3) {
+            log::info!("spot measuring: {}", self.spot_label);
+            self.stats_now = true;
+            self.spot_measure = Some((Instant::now(), 1));
+        } else if stage == 1 && t >= Duration::from_secs(8) {
+            log::info!("spot measured: {} (the status lines below)", self.spot_label);
+            self.stats_now = true;
+            self.spot_measure = None;
+            let line = format!("Measured: {}", self.spot_label);
+            self.print(&line, [0x40, 0x80, 0x80, 0x80]);
+            self.ready_call();
+        }
+    }
+
+    /// First person on / off (client/camera.rs toggle_first: the look offsets reset; SE 0014).
+    fn set_first_person(&mut self, on: bool) {
+        self.first_person = on;
+        self.fp_look = (0.0, 0.0);
+        if let Some(a) = self.audio.as_mut() {
+            a.ui(crate::audio::Ui::Open);
+        }
+        log::info!("first-person view {}", if on { "on" } else { "off" });
+    }
+
+    /// The vertical field of view in degrees: the settings', or first person's focal 280.
+    fn fov(&self, settings: f32) -> f32 {
+        if self.first_person { crate::dat::title::fov_y(FIRST_FOCAL).to_degrees() } else { settings }
+    }
+
+    /// (eye, target): behind and above us, pulled in where the zone's camera collision is hit. First person
+    /// (client/camera.rs first_person): 0.5 behind the head at fp_height, looking along our facing turned by the
+    /// look offsets, 0.25 down over 5 ahead.
     fn camera(&self) -> (Vec3, Vec3) {
         let me = self.me.as_ref().unwrap();
-        let target = me.drawn + Vec3::new(0.0, -1.5, 0.0);
+        if self.first_person {
+            let f = Vec3::new(me.face.cos(), 0.0, -me.face.sin());
+            let eye = me.drawn - f * 0.5 - Vec3::new(0.0, self.fp_height, 0.0);
+            let (p, y) = (self.fp_look.0, -me.face + self.fp_look.1);
+            let fwd = Vec3::new(y.cos(), 0.0, y.sin());
+            return (eye, eye + fwd * 5.0 * p.cos() + Vec3::new(0.0, 5.0 * p.sin() + 0.25, 0.0));
+        }
         let (p, y) = (self.cam.pitch, self.cam.yaw);
         let dir = Vec3::new(p.cos() * y.cos(), p.sin(), p.cos() * y.sin());
+        let target = me.drawn + Vec3::new(0.0, -1.5, 0.0);
         let mut eye = target - dir * self.cam.dist;
         if let Some(z) = &self.zone
             && let Some(hit) = z.ground.cam_ray(target, eye)
@@ -3234,6 +4830,7 @@ impl World {
         }
         let planes = render::frustum(vp);
         let (mut draws, mut n) = (0, 0);
+        let mut feet_at: Vec<Foot> = Vec::new();
         // The budget pass's split of this part: motions stepped (all), posing and GL (those drawn).
         let mut t = [Duration::ZERO; 3];
         let mut seen = std::mem::take(&mut self.drawn_looks);
@@ -3260,6 +4857,8 @@ impl World {
                     .filter_map(|k| points.get(k)),
             )
         };
+        let (fp, my_id) = (self.first_person, self.my_id());
+        let mut my_eye = None;
         let mut draw = |m: &Model,
                         set: Option<&MotionSet>,
                         anim: &mut Anim,
@@ -3267,7 +4866,8 @@ impl World {
                         pos: Vec3,
                         face: f32,
                         moved: f32,
-                        salt: u32| {
+                        salt: u32,
+                        feet: bool| {
             // The motion runs whether or not it is drawn, so it is where it should be when it comes into view.
             let t0 = Instant::now();
             let anims = anim.step(m, set, motion, moved, dt);
@@ -3291,6 +4891,35 @@ impl World {
             } else {
                 skipped += 1;
             }
+            // Footsteps (client/footsteps.rs wanted / POINTS): the foot points of a stepping actor near the eye, from
+            // the pose (the desktop reads them back from the GPU).
+            if feet
+                && m.ch.cib[1] >= 1
+                && matches!(motion.status, 0 | 1 | 4 | 0x1c | 0x1f | 5 | 0x55)
+                && pos.distance_squared(eye) < 900.0
+            {
+                let n = if m.ch.cib[0] == 2 { 4 } else { 2 };
+                for (slot, &k) in FOOT_POINTS.iter().enumerate().take(n) {
+                    if let Some(&(bone, off)) = m.ch.skeleton.points.get(k)
+                        && let Some(b) = anim.posed.get(bone as usize)
+                    {
+                        feet_at.push(Foot { id: salt, slot, y: b.at(off).y, pos, ratio: anim.ratio, cib: m.ch.cib });
+                    }
+                }
+            }
+            // First person: our eye's height (client/camera.rs first_person: point 6 resting or seated, else 0.91 x
+            // point 12, at most 2), and we aren't drawn (the desktop fades us out).
+            if salt == my_id && fp {
+                let k = if matches!(motion.status, 7 | 0x21 | 0x2c | 0x2f | 0x30 | 0x3f..=0x53) { 6 } else { 12 };
+                if let Some(&(bone, off)) = m.ch.skeleton.points.get(k)
+                    && let Some(b) = anim.posed.get(bone as usize)
+                {
+                    let h = -b.at(off).y * scale;
+                    my_eye = Some(if k == 12 { (h * 0.91).min(2.0) } else { h });
+                }
+                t[1] += t1.elapsed();
+                return false;
+            }
             let t2 = Instant::now();
             let lamp = if points.is_empty() { None } else { lamp_at(pos, pos - Vec3::Y * scale) };
             let (d, _) = prog.draw(&m.gpu, vp, &actor_matrix(pos, face, scale), &anim.posed, rows, lamp);
@@ -3308,10 +4937,11 @@ impl World {
             let Some(m) = rider.or_else(|| self.model(&a.look)) else { continue };
             let a = self.actors.get_mut(&id).unwrap();
             let moved = a.moved;
+            let rider = bird.is_some();
             if let Some(b) = bird {
-                let _ = draw(&b, None, &mut a.ride_anim, &a.motion, a.drawn, a.face, moved, id);
+                let _ = draw(&b, None, &mut a.ride_anim, &a.motion, a.drawn, a.face, moved, id, true);
             }
-            let _ = draw(&m, sets.get(&id).map(|s| &**s), &mut a.anim, &a.motion, a.drawn, a.face, moved, id);
+            let _ = draw(&m, sets.get(&id).map(|s| &**s), &mut a.anim, &a.motion, a.drawn, a.face, moved, id, !rider);
         }
         let my_id = self.my_id();
         let (rider, bird) = rides.remove(&my_id).unwrap_or_default();
@@ -3319,25 +4949,110 @@ impl World {
             let me = self.me.as_mut().unwrap();
             let moved =
                 if me.moving { Vec3::new(me.pos.x - me.prev.x, 0.0, me.pos.z - me.prev.z).length() / 2.0 } else { 0.0 };
+            let rider = bird.is_some();
             if let Some(b) = bird {
-                let _ = draw(&b, None, &mut me.ride_anim, &me.motion, me.drawn, me.face, moved, my_id);
+                let _ = draw(&b, None, &mut me.ride_anim, &me.motion, me.drawn, me.face, moved, my_id, true);
             }
-            if draw(&m, sets.get(&my_id).map(|s| &**s), &mut me.anim, &me.motion, me.drawn, me.face, moved, my_id) {
+            let set = sets.get(&my_id).map(|s| &**s);
+            if draw(&m, set, &mut me.anim, &me.motion, me.drawn, me.face, moved, my_id, !rider) {
                 self.me_drawn += 1;
             }
         }
         prog.end();
+        if let Some(h) = my_eye {
+            self.fp_height = h;
+        }
         for (k, d) in t.into_iter().enumerate() {
             self.actor_parts[k] += d;
         }
         self.hitch.first_drawn += first;
         self.pose_skipped += skipped as u64;
         self.drawn_looks = seen;
+        // The schedulers the motions started, through the effects for their sounds (motions dropped there).
+        let mut calls = Vec::new();
+        for (&id, a) in self.actors.iter_mut() {
+            calls.extend(a.anim.fx.drain(..).map(|n| (id, n)));
+        }
+        if let Some(me) = self.me.as_mut() {
+            calls.extend(me.anim.fx.drain(..).map(|n| (my_id, n)));
+        }
+        for (id, n) in calls {
+            self.effects.on_scheduler_quiet(id, u32::from_le_bytes(n));
+        }
+        self.footsteps(feet_at);
         (draws, n)
     }
 
-    /// This frame's button presses: targeting, /check, the chat log.
+    /// client/footsteps.rs steps: a foot point that came down to the root's level (height < 0 -> >= 0) on a moving
+    /// actor plays the step of the floor's surface from the zone's footstep folder (`fses`, `fser` in the rain).
+    /// Not here yet: the model file's own folder when the zone's lacks the sound, dust, footprints, the wading
+    /// ripple, event op 0x61 and Sneak silencing.
+    fn footsteps(&mut self, at: Vec<Foot>) {
+        let my_id = self.my_id();
+        let actors = &self.actors;
+        self.feet.retain(|id, _| *id == my_id || actors.contains_key(id));
+        let mut hits: HashMap<u32, Foot> = HashMap::new();
+        for f in at {
+            let prev = self.feet.entry(f.id).or_insert([0.0; 4]);
+            let down = prev[f.slot.min(3)] < 0.0 && f.y >= 0.0;
+            prev[f.slot.min(3)] = f.y;
+            if down {
+                hits.insert(f.id, f);
+            }
+        }
+        let Some(z) = &self.zone else { return };
+        let rain = matches!(dat::weather::weather_tag(self.weather), "rain" | "squl" | "bolt");
+        for (id, f) in hits {
+            if f.ratio <= 1e-4 && f.cib[0] != 3 {
+                continue;
+            }
+            let (surface, covered) = z.ground.surface(f.pos);
+            let kind = f.cib[1] as i32;
+            if surface == 0 || kind < 1 {
+                continue;
+            }
+            let c = if kind < 10 { b'0' + kind as u8 } else { b'a' + (kind - 10) as u8 };
+            // Scene +0x1cf: in areas 704..706 surface 3 sounds as 2 (footsteps.rs step_sound).
+            let sound = if (704..=706).contains(&z.id) && surface == 3 { 2 } else { surface };
+            let name = [b'0', b'0' + sound, c, b'1' + f.cib[2].max(0) as u8];
+            // Walking (ratio < 0.5) a little softer than running.
+            let level = if f.ratio < 0.5 { 101 } else { 127 };
+            self.effects.footstep(id, None, f.pos, Some(name), None, false, rain && !covered, level);
+            self.step_count += 1;
+        }
+    }
+
+    /// This frame's button presses, then the interface sound for what they changed (client/mod.rs's ui_snap rule:
+    /// the menus, cursors and target before and after).
     fn buttons(&mut self, pad: &Pad, vp: &Mat4, eye: Vec3) {
+        let before = self.ui_snap();
+        let pressed = pad.buttons & !self.pad_was;
+        self.press(pad, vp, eye);
+        let after = self.ui_snap();
+        let sound = if std::mem::take(&mut self.refused) {
+            Some(crate::audio::Ui::Error)
+        } else {
+            ui_sound(&before, &after, pressed)
+        };
+        if let Some(s) = sound
+            && let Some(a) = self.audio.as_mut()
+        {
+            a.ui(s);
+        }
+    }
+
+    fn ui_snap(&self) -> UiSnap {
+        UiSnap {
+            menu: self.menu.as_ref().map(|m| (m.depth(), m.cursor + if m.page == Page::Social { 1000 } else { 0 })),
+            act: self.actmenu.as_ref().map(|m| (m.stack.len() - 1, m.top().1)),
+            door: self.mogdoor.as_ref().map(|m| (m.list as usize, m.sel)),
+            choice: self.event.as_ref().and_then(|e| e.choice()).map(|c| c.cursor),
+            target: self.target,
+        }
+    }
+
+    /// This frame's button presses: targeting, /check, the chat log.
+    fn press(&mut self, pad: &Pad, vp: &Mat4, eye: Vec3) {
         let pressed = pad.buttons & !self.pad_was;
         self.pad_was = pad.buttons;
         let tap = |b: u32| pressed & b != 0;
@@ -3351,12 +5066,14 @@ impl World {
         if self.logout_at.is_some() || self.ime.is_some() {
             return;
         }
-        // START opens and closes the menu; while it is up it has the D-pad, CROSS and CIRCLE.
-        if tap(button::START) {
-            self.menu = match self.menu.take() {
-                Some(_) => None,
-                None => Some(Menu::new(Page::Main)),
-            };
+        // L3: first person on / off (retail's key function 0x10; the desktop's toggle_first).
+        if tap(button::L3) {
+            self.set_first_person(!self.first_person);
+        }
+        // START opens and closes the menu; while it is up it has the D-pad, CROSS and CIRCLE. The debug menu is its
+        // first row (user: the START + SELECT combo was easy to miss and took screenshots).
+        if tap(button::START) && self.menu.take().is_none() {
+            self.menu = Some(Menu::new(Page::Commands));
         }
         if self.menu.is_some() {
             self.menu_buttons(&tap);
@@ -3403,11 +5120,32 @@ impl World {
             }
             return;
         }
-        if !self.log.big && tap(button::RIGHT) {
-            self.cycle_target(vp, eye, 1);
-        }
-        if !self.log.big && tap(button::LEFT) {
-            self.cycle_target(vp, eye, -1);
+        // L2 + D-pad left / right: a quarter turn (user, for first-person checks: exactly 90 degrees each).
+        if pad.held(button::L2) {
+            let dir = self.me.as_ref().map_or(0, |m| m.dir);
+            // A larger rot turns right (as the right stick pushed right: cam.yaw = -face falls).
+            let turn = if tap(button::RIGHT) {
+                Some(dir.wrapping_add(64))
+            } else if tap(button::LEFT) {
+                Some(dir.wrapping_sub(64))
+            } else {
+                None
+            };
+            if let Some(d) = turn {
+                self.turn_to(d);
+                // A measurement of the new view, as a test spot's (3 s, then 8 s; a call when logged).
+                let (id, name) = self.zone.as_ref().map_or((0, String::new()), |z| (z.id, self.area(z.id as u16)));
+                let at = self.me.as_ref().map_or(Vec3::ZERO, |m| m.pos);
+                self.spot_label = format!("{name} ({id}) at ({:.1}, {:.1}, {:.1}) facing {d}", at.x, at.y, at.z);
+                self.spot_measure = Some((Instant::now(), 0));
+            }
+        } else {
+            if !self.log.big && tap(button::RIGHT) {
+                self.cycle_target(vp, eye, 1);
+            }
+            if !self.log.big && tap(button::LEFT) {
+                self.cycle_target(vp, eye, -1);
+            }
         }
         if tap(button::CIRCLE) && self.target.is_some() {
             self.set_target(None);
@@ -4024,10 +5762,15 @@ impl World {
                     );
                     return;
                 }
-                Err(e) => log::warn!("sub-area {id}: {e:#}"),
+                Err(e) => {
+                    // Not tried again until we leave its trigger (sub_refused), as a refusal for room.
+                    log::warn!("sub-area {id}: {e:#}; {}", super::heap_line());
+                    z.sub_refused = Some(id);
+                    self.reapply_doors();
+                    self.print("Not enough memory to load this area.", [0x80, 0x80, 0x40, 0x80]);
+                    return;
+                }
             }
-            self.reapply_doors();
-            return;
         }
         let Some(want) = dat::zone::sub_area_at(&z.subs, feet.to_array()) else {
             z.sub_refused = None;
@@ -4486,7 +6229,45 @@ impl World {
             ),
             None => (line, [0x80; 4]),
         };
+        self.chat_call(&line, mode);
         self.print(&line, colour);
+    }
+
+    /// FUN_10127990 (client/mod.rs call_sound): a party line (log modes 5 / 0x0d) with a call tag outside quotes
+    /// plays that tag's sound (the first that matches), one call at a time (FUN_100380f0's task: 120 ticks).
+    fn chat_call(&mut self, line: &str, mode: u8) {
+        if !matches!(mode, 5 | 0x0d) || self.call_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+            return;
+        }
+        let Some(bt) = self.battle.as_ref() else { return };
+        let b = line.as_bytes();
+        let mut i = 0;
+        while let Some(open) = b[i..].iter().position(|&c| c == b'<').map(|p| p + i) {
+            let Some(close) = b[open..].iter().position(|&c| c == b'>').map(|p| p + open) else { break };
+            let quoted = open > 0 && b[open - 1] == b'"' && b.get(close + 1) == Some(&b'"');
+            if !quoted && let Some(&(_, n, _)) = bt.calls.iter().find(|(t, ..)| line[open..].starts_with(t.as_str())) {
+                log::info!("chat call: sound {n}");
+                self.play_call(n);
+                return;
+            }
+            i = open + 1;
+        }
+    }
+
+    /// A call's sound (Audio::play_call: the call level, not the interface sounds').
+    fn play_call(&mut self, n: u32) {
+        self.call_at = Some(Instant::now());
+        if let Some(a) = self.audio.as_mut() {
+            a.play_call(n);
+        }
+    }
+
+    /// The test measurement's done signal: `<call14>`'s sound, here only (nothing sent).
+    fn ready_call(&mut self) {
+        let n = self.battle.as_ref().and_then(|bt| bt.calls.iter().find(|(t, ..)| t == "<call14>").map(|c| c.1));
+        if let Some(n) = n {
+            self.play_call(n);
+        }
     }
 
     /// 0x029 / 0x02D, printed at once (combat.rs print / render, without the queue, filters and effects).
@@ -4498,10 +6279,32 @@ impl World {
     /// effect's and reaction's, printed at once. The desktop holds a melee line until the swing lands and lets the
     /// effect files print the rest; the Vita runs no effects yet.
     fn on_action(&mut self, a: &crate::net::action::Action) {
+        let t = Instant::now();
+        self.act_ms.clear();
+        self.on_action_steps(a, t);
+        let ms = t.elapsed().as_secs_f32() * 1000.0;
+        if ms >= 50.0 {
+            let steps: Vec<String> = self.act_ms.iter().map(|(n, ms)| format!("{n} {ms:.1}")).collect();
+            log::info!(
+                "slow action: category {} from {:#x}, {ms:.1} ms (cumulative: {})",
+                a.category,
+                a.actor,
+                steps.join(", ")
+            );
+        }
+    }
+
+    fn act_step(&mut self, name: &'static str, t: Instant) {
+        self.act_ms.push((name, t.elapsed().as_secs_f32() * 1000.0));
+    }
+
+    fn on_action_steps(&mut self, a: &crate::net::action::Action, t0: Instant) {
         let records = a.records();
         log::info!("action: category {} from {:#x}, {} records", a.category, a.actor, records.len());
         self.track_cast(a);
-        self.action_motion(a);
+        self.act_step("cast state", t0);
+        self.action_motion(a, false);
+        self.act_step("motions", t0);
         let mut hits = std::collections::VecDeque::new();
         for &(target, r) in &records {
             if r.scale >> 2 != 0 {
@@ -4530,6 +6333,10 @@ impl World {
             for (id, actor, target, work) in hits.into_iter().flat_map(|h| h.lines) {
                 self.print_battle(id, actor, target, work);
             }
+            self.act_step("lines", t0);
+            // The action's schedulers in the effects (fx/tasks.rs on_action): its sounds and particles.
+            self.effects.on_action(a, None);
+            self.act_step("effects", t0);
             return;
         }
         if a.actor == self.my_id() {
@@ -4542,12 +6349,26 @@ impl World {
             }
         }
         // A melee round: a swing per hit, each after the last ends, its lines at its hit (combat.rs one_action).
+        let mut swing = None;
         if let Some(first) = hits.pop_front() {
             let len = self.play_hit(a.actor, first);
+            if len > 0 {
+                swing = self.last_swing(a.actor);
+            }
             if !hits.is_empty() {
                 self.rounds.insert(a.actor, (Instant::now() + ticks(len), hits));
             }
         }
+        self.act_step("swings", t0);
+        // The round's schedulers in the effects with the swing picked (op 0x24): its sounds and particles.
+        self.effects.on_action(a, swing);
+        self.act_step("effects", t0);
+    }
+
+    /// The swing scheduler an actor last started (Anim::swing).
+    fn last_swing(&self, id: u32) -> Option<String> {
+        let anim = if id == self.my_id() { &self.me.as_ref()?.anim } else { &self.actors.get(&id)?.anim };
+        Some(anim.last_swing.clone()).filter(|s| !s.is_empty())
     }
 
     /// combat.rs one_action / magic.rs: our cast starts (category 8 "ca": the cast bar for the spell in the result's
@@ -4600,7 +6421,8 @@ impl World {
     /// runs its cmd_arg scheduler (`ca??` a cast: its pose held until the finish); a finish (3..6, 0xb, 0xd..0xf)
     /// or any other start ends a held cast pose. The finishes' effect files play no motions on the caster (magic
     /// files checked: particles and op 0x03 `mdam`, the targets' reactions).
-    fn action_motion(&mut self, a: &crate::net::action::Action) {
+    /// `replay`: a finish that waited for its file (World::pump_fx_plans): its cast pose was ended already.
+    fn action_motion(&mut self, a: &crate::net::action::Action, replay: bool) {
         let start = matches!(a.category, 7..=0xa | 0xc);
         let finish = matches!(a.category, 3..=6 | 0xb | 0xd..=0xf);
         if !start && !finish {
@@ -4620,15 +6442,55 @@ impl World {
             let Some(x) = self.actors.get_mut(&a.actor) else { return };
             &mut x.anim
         };
-        if anim.end_cast() {
+        if !replay && anim.end_cast() {
             log::info!("cast pose on {:#x} ends (category {})", a.actor, a.category);
         }
         // A finish (a spell's release, a TP move): its effect file's motions on the caster (fx on_action: file
         // base + animation, "main"), with the caster's own schedulers it calls (op 0x3c); the cast pose ended above.
         if finish {
             let anim = a.targets.first().and_then(|t| t.results.first()).map_or(0, |r| r.animation as u32);
-            let Some(file) = effect_file(a.category, anim) else { return };
-            let Some(plan) = self.fx_motions(file) else { return };
+            // A weapon skill, dance or rune on a PC skeleton: retail's per-race file (fx skill_files, FUN_100d25e0),
+            // with the skirt's when the look has one; the generic 0xd48 file is a monster's (console run 075: Hexa
+            // Strike from it called `shbl`, a Blue Magic release, on our character).
+            let race = m.ch.pc.as_ref().map(|pc| (pc.race, pc.skirt));
+            let skill = match (a.category, race) {
+                (3 | 0xe | 0xf, Some((race, skirt))) => {
+                    crate::fx::skill_files(a.category, anim.min(0xffff) as u16, race, skirt)
+                }
+                _ => None,
+            };
+            let (file, skirt_file) = match skill {
+                Some(f) => f,
+                None => match effect_file(a.category, anim) {
+                    Some(f) => (f, None),
+                    None => return,
+                },
+            };
+            // Its files' plans come from the fx-plans thread; until they have, the finish waits (pump_fx_plans).
+            let need: Vec<u32> =
+                [Some(file), skirt_file].into_iter().flatten().filter(|f| !self.fx_plans.contains_key(f)).collect();
+            if !need.is_empty() {
+                for f in need {
+                    if self.fx_plan_asked.insert(f) {
+                        let _ = self.fx_plan_jobs.0.send(f);
+                    }
+                }
+                if !replay {
+                    self.fx_waiting.push((Instant::now(), a.clone()));
+                }
+                return;
+            }
+            let Some(mut plan) = self.fx_plans[&file].clone() else { return };
+            if let Some(sf) = skirt_file {
+                // Both files' chunks, as one list kept for the run (beside each file's own).
+                let key = file | 0x8000_0000;
+                if !self.fx_anims.contains_key(&key) {
+                    let extra = self.fx_plans[&sf].as_ref().map_or(&[][..], |p| p.fx);
+                    let v: Vec<Animation> = plan.fx.iter().chain(extra).cloned().collect();
+                    self.fx_anims.insert(key, Box::leak(v.into_boxed_slice()));
+                }
+                plan.fx = self.fx_anims[&key];
+            }
             let mut motions = plan.motions;
             for (call, at) in &plan.calls {
                 motions.extend(
@@ -4641,7 +6503,7 @@ impl World {
             let names: Vec<&str> = motions.iter().map(|x| x.name.as_str()).collect();
             let calls: Vec<&str> = plan.calls.iter().map(|(c, _)| c.as_str()).collect();
             log::info!(
-                "finish (category {}) file {file} on {:#x}: calls {calls:?}, motions {names:?} ({} own chunks)",
+                "finish (category {}) file {file} (skirt file {skirt_file:?}) on {:#x}: calls {calls:?}, motions {names:?} ({} own chunks)",
                 a.category,
                 a.actor,
                 plan.fx.len()
@@ -4677,52 +6539,26 @@ impl World {
         }
     }
 
-    /// An effect file's motions on the caster: its `main` scheduler's op 0x05 motions, op 0x03 calls into the file's
-    /// own schedulers followed (they keep the actors: fx tasks op 0x03); calls the file doesn't have (`stnm`, `mdam`,
-    /// `proc`: the hit and its lines) and ops on actor 2 (0x09) are left out. Its own motion chunks come too, and
-    /// the op 0x3c calls (fx tasks: the caster's own scheduler, call-and-wait; a spell's `shwh` / `shbk`, whose
-    /// `sswh`... play the release `mw1?` and the recovery `mw2?`) with their ticks.
-    fn fx_motions(&mut self, file: u32) -> Option<FxPlan> {
-        let data = self.index.read(file).ok()?;
-        let chunks = dat::chunks(&data).ok()?;
-        let fx: &'static [Animation] = self.fx_anims.entry(file).or_insert_with(|| {
-            let v: Vec<Animation> = chunks
-                .iter()
-                .filter(|c| c.kind == dat::generator::kind::MOTION)
-                .filter_map(|c| dat::character::parse_animation(c.name(), c.data).ok())
-                .collect();
-            Box::leak(v.into_boxed_slice())
-        });
-        let find = |n: &str| {
-            chunks.iter().find(|c| c.kind == dat::generator::kind::SCHEDULER && c.name() == n).map(|c| c.data)
-        };
-        let mut motions: Vec<dat::sched::Motion> = Vec::new();
-        let mut calls: Vec<(String, u32)> = Vec::new();
-        let mut todo = vec![("main".to_string(), 0u32, 0)];
-        while let Some((n, at, depth)) = todo.pop() {
-            let Some(d) = find(&n) else { continue };
-            let mut t = 0u32;
-            for op in dat::sched::ops(d) {
-                if let (0x3c, Some(call)) = (op.code, op.name()) {
-                    calls.push((call.to_string(), at + t));
-                }
-                t += op.wait as u32;
-            }
-            motions.extend(
-                dat::sched::plan(d, &[]).motions.into_iter().map(|x| dat::sched::Motion { at: x.at + at, ..x }),
-            );
-            if depth < 3 {
-                let mut t = 0u32;
-                for op in dat::sched::ops(d) {
-                    if let (0x03, Some(call)) = (op.code, op.name()) {
-                        todo.push((call.to_string(), at + t, depth + 1));
-                    }
-                    t += op.wait as u32;
-                }
+    /// Finishes' effect plans read on the fx-plans thread: kept, and the finishes waiting for them played (when
+    /// they came within FX_WAIT_MAX: later, the motion would be out of step with its lines and sounds).
+    fn pump_fx_plans(&mut self) {
+        while let Ok((file, plan, ms)) = self.fx_plan_jobs.1.try_recv() {
+            log::info!("effect file {file} read for its motions in {ms:.1} ms (off the main thread)");
+            self.fx_plans.insert(file, plan);
+        }
+        if self.fx_waiting.is_empty() {
+            return;
+        }
+        let waiting = std::mem::take(&mut self.fx_waiting);
+        for (at, a) in waiting {
+            if at.elapsed() > FX_WAIT_MAX {
+                log::info!("finish motion of {:#x} dropped: its file came too late", a.actor);
+            } else if self.fx_plan_asked.iter().any(|f| !self.fx_plans.contains_key(f)) {
+                self.fx_waiting.push((at, a));
+            } else {
+                self.action_motion(&a, true);
             }
         }
-        motions.sort_by_key(|x| x.at);
-        (!motions.is_empty() || !calls.is_empty()).then_some(FxPlan { fx, motions, calls })
     }
 
     /// The target's reaction to a hit at its time (combat.rs react_op: facing the attacker or not decides front /
@@ -4953,6 +6789,7 @@ impl World {
         if let Some(me) = &self.me
             && let Some(m) = self.model(&me.look)
             && !self.my_name.is_empty()
+            && !self.first_person
         {
             let head = head_of(&m, me.drawn, me.motion.graph_size);
             plates.push(((head - eye).length(), &self.my_name, head, WHITE));
@@ -5047,7 +6884,7 @@ impl World {
         if let Some((a, _)) = &target {
             let th = if a.mob || a.kind == EntityKind::Player { 34.0 } else { 22.0 };
             let ty = py - th - 6.0;
-            hud.rect(px, ty, pw, th, [0, 0, 0, 150]);
+            hud.panel(px, ty, pw, th, 1.0);
             hud.say(self.shown_name(a), px + 8.0, ty + 3.0, self.name_colour(a));
             if th > 22.0 {
                 let (bx, bw) = (px + 8.0, pw - 60.0);
@@ -5060,7 +6897,7 @@ impl World {
         }
         // The chat log, bottom left beside the panel.
         self.log.draw(&mut hud, 8.0, sh - 8.0, px - 16.0);
-        hud.rect(px, py, pw, ph, [0, 0, 0, 150]);
+        hud.panel(px, py, pw, ph, 1.0);
         hud.say(&self.my_name, px + 8.0, py + 4.0, WHITE);
         if let Some(((mj, ml), (sj, sl))) = self.jobs {
             let job = |j: u8| JOBS.get(j as usize).copied().unwrap_or("?");
@@ -5087,7 +6924,6 @@ impl World {
             }
         }
         self.draw_event(&mut hud);
-        self.draw_menu(&mut hud);
         self.draw_cast_bar(&mut hud);
         if self.ko() && self.logout_at.is_none() {
             let msg = if self.home_at.is_some() {
@@ -5149,6 +6985,10 @@ impl World {
         let build = dat::font::encode_sjis(&format!("build {}", super::BUILD));
         let w = hud.width(&build) as f32;
         hud.text(&build, sw - w - 8.0, 22.0, [200, 200, 200, 255]);
+        hud.draw();
+        // The menus as a second layer: the HUD draws its rectangles before its text, so name plates and the log
+        // would show through the boxes.
+        self.draw_menu(&mut hud);
         hud.draw();
         self.hud = Some(hud);
     }
@@ -5279,8 +7119,15 @@ impl World {
             PARTS.iter().zip(&s.parts).map(|(k, t)| format!("{k} {:.1}", t.as_secs_f64() * 1000.0 / n)).collect();
         let (chunks, free) = sys::heap_free();
         log::info!(
-            "frame ms: {} (actors: motions {:.1}, posing {:.1} ({:.1} poses a frame reused), GL {:.1}); heap {free:.1} MiB free inside in {chunks} pieces; zone placements in view {:.0} ({:.0} at lower detail, {:.0} beyond the draw distance {:.0}; fog {:.0}-{:.0}, weather {}; {:.0} lamp-lit, {} lamps lit), camera list left out {:.0} (a list in {:.0}% of frames, now {:#x})",
+            "frame ms: {} (zone: select {:.2}, GL passes {:.2}, of which draw calls ~{:.2}; clocks MHz {:?}; input: effects' actors {:.1}, effects {:.1}, audio {:.1}; actors: motions {:.1}, posing {:.1} ({:.1} poses a frame reused), GL {:.1}); heap {free:.1} MiB free inside in {chunks} pieces; zone placements in view {:.0} ({:.0} at lower detail, {:.0} beyond the draw distance {:.0}; fog {:.0}-{:.0}, weather {}; {:.0} lamp-lit, {} lamps lit), camera list left out {:.0} (a list in {:.0}% of frames, now {:#x})",
             split.join(", "),
+            s.zone_us[0] as f64 / 1000.0 / n,
+            s.zone_us[1] as f64 / 1000.0 / n,
+            s.zone_us[2] as f64 / 1000.0 / n,
+            super::sys::clocks(),
+            self.input_parts[0].as_secs_f64() * 1000.0 / n,
+            self.input_parts[1].as_secs_f64() * 1000.0 / n,
+            self.input_parts[2].as_secs_f64() * 1000.0 / n,
             self.actor_parts[0].as_secs_f64() * 1000.0 / n,
             self.actor_parts[1].as_secs_f64() * 1000.0 / n,
             self.pose_skipped as f64 / n,
@@ -5298,8 +7145,85 @@ impl World {
             s.listed_frames as f64 * 100.0 / n,
             self.cam_list
         );
+        let [up, dr, drawn, parts, frames] = self.fx_sum;
+        let k = frames.max(1) as f64;
+        let [t, g, e] = self.effects.counts();
+        log::info!(
+            "effects: update {:.2} ms, draw {:.2} ms, {:.0} elements drawn (last frame: {} GL draws, {} of them sprite batches; draw ms: sort {:.2}, {} meshes {:.2}, sprites {:.2}, batch flushes {:.2}, other {:.2}), {:.0} particles, {} invisible left out, {} hidden not updated, {} far not updated, {} in the weather layer, not drawn yet (morph, distortion, ring, flare, other) {:?}; drawn most (last frame): {}; tasks {}/{}, generators {}/{}, elements {}/{}; textures {:.1} MiB; most: {}",
+            up as f64 / k / 1000.0,
+            dr as f64 / k / 1000.0,
+            drawn as f64 / k,
+            self.fx_gl.stats.draws,
+            self.fx_gl.stats.batches,
+            self.fx_gl.stats.split[0] as f64 / 1000.0,
+            self.fx_gl.stats.meshes,
+            self.fx_gl.stats.split[1] as f64 / 1000.0,
+            self.fx_gl.stats.split[2] as f64 / 1000.0,
+            self.fx_gl.stats.split[3] as f64 / 1000.0,
+            self.fx_gl.stats.split[4] as f64 / 1000.0,
+            parts as f64 / k,
+            self.fx_gl.stats.clear,
+            self.fx_gl.stats.hidden_skipped,
+            self.fx_gl.stats.far_skipped,
+            self.fx_gl.stats.layered,
+            self.fx_gl.stats.skipped,
+            self.fx_gl
+                .drawn_by(&self.effects, 6)
+                .into_iter()
+                .map(|(n, c)| format!("{n} x{c}"))
+                .collect::<Vec<_>>()
+                .join(", "),
+            t.0,
+            t.1,
+            g.0,
+            g.1,
+            e.0,
+            e.1,
+            self.fx_gl.stats.tex_bytes as f64 / 1048576.0,
+            self.effects.census().into_iter().take(6).map(|(n, c)| format!("{n} x{c}")).collect::<Vec<_>>().join(", ")
+        );
+        // The effects' libraries (each a whole DAT kept until the zone changes): how many, their size, and the chunk
+        // kinds that take the most.
+        let mut kinds: HashMap<u8, usize> = HashMap::new();
+        let mut total = 0usize;
+        for l in &self.effects.reg.libs {
+            total += l.tree.nodes.iter().map(|n| n.data.end).max().unwrap_or(0);
+            for n in &l.tree.nodes {
+                *kinds.entry(n.kind).or_default() += n.data.len();
+            }
+        }
+        let mut kinds: Vec<(u8, usize)> = kinds.into_iter().collect();
+        kinds.sort_by_key(|k| std::cmp::Reverse(k.1));
+        log::info!(
+            "effect libraries: {}, {:.1} MiB (kinds: {})",
+            self.effects.reg.libs.len(),
+            total as f64 / 1048576.0,
+            kinds
+                .iter()
+                .take(6)
+                .map(|(k, b)| format!("{k:#x} {:.1}", *b as f64 / 1048576.0))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let eye = self.me.as_ref().map_or(Vec3::ZERO, |m| m.drawn);
+        for line in self.ships.status(&self.effects, eye) {
+            log::info!("{line}");
+        }
+        if let Some(a) = &self.audio {
+            let st = &a.status;
+            log::info!(
+                "sound: music {}, {} voices playing ({:?}), {} footsteps, started {:?}",
+                st.bgm.load(std::sync::atomic::Ordering::Relaxed) as i64 - 1,
+                st.voices.load(std::sync::atomic::Ordering::Relaxed),
+                a.alive(),
+                std::mem::take(&mut self.step_count),
+                std::mem::take(&mut self.se_started)
+            );
+        }
+        self.fx_sum = [0; 5];
         self.me_drawn = 0;
         self.actor_parts = Default::default();
+        self.input_parts = Default::default();
         self.pose_skipped = 0;
     }
 }

@@ -3,9 +3,14 @@
 //! out; the payloads net.rs hands them live in wire.rs, reached here by the paths the windows re-export them at.
 
 pub mod actmenu;
+// The item info window's text (the Vita draws it its own way): augments and the builder.
+#[allow(dead_code)]
+pub mod augment;
 pub mod chatline;
 pub mod gm;
 pub mod ground;
+#[allow(dead_code)]
+pub mod iteminfo;
 pub mod myroom;
 pub mod net;
 pub mod party;
@@ -29,6 +34,14 @@ pub mod fishing {
 }
 pub mod items {
     pub use super::wire::CharStats;
+    /// The job abbreviations by job number (client/items.rs JOBS).
+    pub const JOBS: [&str; 23] = [
+        "", "WAR", "MNK", "WHM", "BLM", "RDM", "THF", "PLD", "DRK", "BST", "BRD", "RNG", "SAM", "NIN", "DRG", "SMN",
+        "BLU", "COR", "PUP", "DNC", "SCH", "GEO", "RUN",
+    ];
+}
+pub mod linkshell {
+    pub use super::wire::ls_name;
 }
 pub mod moogle {
     pub use super::wire::JobInfo;

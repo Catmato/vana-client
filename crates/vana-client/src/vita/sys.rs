@@ -52,6 +52,8 @@ struct CtrlData {
 unsafe extern "C" {
     fn sceCtrlSetSamplingMode(mode: c_int) -> c_int;
     fn sceCtrlPeekBufferPositive(port: c_int, data: *mut CtrlData, count: c_int) -> c_int;
+    fn sceCtrlPeekBufferPositive2(port: c_int, data: *mut CtrlData, count: c_int) -> c_int;
+    fn sceCtrlGetControllerPortInfo(info: *mut [u8; 16]) -> c_int;
     fn mallinfo() -> MallInfo;
 }
 
@@ -65,12 +67,15 @@ pub mod button {
     pub const RIGHT: u32 = 0x0020;
     pub const DOWN: u32 = 0x0040;
     pub const LEFT: u32 = 0x0080;
-    /// The handheld's L / R, and L2 / R2 on a PS TV pad.
+    /// The handheld's L / R; L1 / R1 on a PS TV's DualShock (pad_read maps them here).
     pub const L_TRIGGER: u32 = 0x0100;
     pub const R_TRIGGER: u32 = 0x0200;
-    /// L1 / R1 on a PS TV pad.
-    pub const L1: u32 = 0x0400;
-    pub const R1: u32 = 0x0800;
+    /// A PS TV DualShock's L2 / R2 (the wireless read's 0x100 / 0x200, moved by pad_read) and L3 / R3 (stick
+    /// clicks, as read). The handheld has none of these.
+    pub const L2: u32 = 0x0100_0000;
+    pub const R2: u32 = 0x0200_0000;
+    pub const L3: u32 = 0x0002;
+    pub const R3: u32 = 0x0004;
     pub const TRIANGLE: u32 = 0x1000;
     pub const CIRCLE: u32 = 0x2000;
     pub const CROSS: u32 = 0x4000;
@@ -91,13 +96,84 @@ impl Pad {
     }
 }
 
+unsafe extern "C" {
+    fn scePowerSetArmClockFrequency(freq: i32) -> i32;
+    fn scePowerSetBusClockFrequency(freq: i32) -> i32;
+    fn scePowerSetGpuClockFrequency(freq: i32) -> i32;
+    fn scePowerSetGpuXbarClockFrequency(freq: i32) -> i32;
+    fn scePowerGetArmClockFrequency() -> i32;
+    fn scePowerGetBusClockFrequency() -> i32;
+    fn scePowerGetGpuClockFrequency() -> i32;
+    fn scePowerGetGpuXbarClockFrequency() -> i32;
+}
+
+/// The clocks every homebrew on vitaGL raises (user-mode power API): an app starts at the system's defaults (CPU 333
+/// MHz, GPU 111), and console run 077's Sea Serpent Grotto spent ~28 ms a frame of CPU at those. Logs before -> after.
+pub fn clocks_up() {
+    let get = || unsafe {
+        [
+            scePowerGetArmClockFrequency(),
+            scePowerGetBusClockFrequency(),
+            scePowerGetGpuClockFrequency(),
+            scePowerGetGpuXbarClockFrequency(),
+        ]
+    };
+    let before = get();
+    let rc = unsafe {
+        [
+            scePowerSetArmClockFrequency(444),
+            scePowerSetBusClockFrequency(222),
+            scePowerSetGpuClockFrequency(222),
+            scePowerSetGpuXbarClockFrequency(166),
+        ]
+    };
+    log::info!("clocks (MHz: CPU, bus, GPU, GPU crossbar): {before:?} -> {:?} (results {rc:x?})", get());
+}
+
+/// The clocks now (MHz: CPU, bus, GPU, GPU crossbar), for the status lines: a plugin can set them behind our back.
+pub fn clocks() -> [i32; 4] {
+    unsafe {
+        [
+            scePowerGetArmClockFrequency(),
+            scePowerGetBusClockFrequency(),
+            scePowerGetGpuClockFrequency(),
+            scePowerGetGpuXbarClockFrequency(),
+        ]
+    }
+}
+
 pub fn pad_init() {
     unsafe { sceCtrlSetSamplingMode(MODE_ANALOG) };
+    // What is plugged in (SceCtrlPortInfo: per port 0 none, 1 the Vita's own, 2 PS TV virtual, 4 DS3, 8 DS4).
+    let mut info = [0u8; 16];
+    let r = unsafe { sceCtrlGetControllerPortInfo(&mut info) };
+    log::info!("pad: controller ports {:?} (0 none, 1 Vita, 2 PS TV virtual, 4 DS3, 8 DS4; result {r:#x})", &info[..5]);
+    // Port 0 too: on a PS TV the wireless read's port 0 may be the pads merged.
+    WIRELESS.store(info[0] == 2, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A PS TV (port 0 is its virtual pad): read the DualShock with sceCtrlPeekBufferPositive2, which reports L2 / R2 /
+/// L3 / R3 (console run 073's probe: the handheld read showed only L1 / R1, as L / R, and nothing for the others;
+/// the touchpad click shows nowhere).
+static WIRELESS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The wireless read's bits as the handheld's: L1 / R1 (0x400 / 0x800) -> L / R (0x100 / 0x200), L2 / R2 (0x100 /
+/// 0x200) -> button::L2 / R2; the rest (L3 / R3 0x2 / 0x4 included) as they are.
+fn from_wireless(b: u32) -> u32 {
+    let keep = b & !0x0f00;
+    let l1r1 = (b >> 2) & 0x0300;
+    let l2r2 = (b & 0x0300) << 16;
+    keep | l1r1 | l2r2
 }
 
 pub fn pad_read() -> Pad {
     let mut d = CtrlData::default();
-    if unsafe { sceCtrlPeekBufferPositive(0, &mut d, 1) } < 0 {
+    if WIRELESS.load(std::sync::atomic::Ordering::Relaxed) {
+        if unsafe { sceCtrlPeekBufferPositive2(0, &mut d, 1) } < 0 {
+            return Pad::default();
+        }
+        d.buttons = from_wireless(d.buttons);
+    } else if unsafe { sceCtrlPeekBufferPositive(0, &mut d, 1) } < 0 {
         return Pad::default();
     }
     Pad { buttons: d.buttons, left: stick(d.lx, d.ly), right: stick(d.rx, d.ry) }
@@ -163,6 +239,46 @@ pub fn free_mib() -> (f64, f64, f64) {
     }
     let mib = |v: i32| v as f64 / 1048576.0;
     (mib(m.user), mib(m.cdram), mib(m.phycont))
+}
+
+/// SceDateTime (psp2/rtc.h).
+#[repr(C)]
+#[derive(Default)]
+struct DateTime {
+    year: u16,
+    month: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    microsecond: u32,
+}
+
+unsafe extern "C" {
+    fn sceRtcGetCurrentClockLocalTime(time: *mut DateTime) -> i32;
+}
+
+/// The console's time zone offset in seconds (its local clock minus UTC), 0 when it can't be read.
+pub fn local_offset() -> i64 {
+    let mut t = DateTime::default();
+    if unsafe { sceRtcGetCurrentClockLocalTime(&mut t) } < 0 {
+        return 0;
+    }
+    let Ok(local) = jiff::civil::DateTime::new(
+        t.year as i16,
+        t.month as i8,
+        t.day as i8,
+        t.hour as i8,
+        t.minute as i8,
+        t.second as i8,
+        0,
+    ) else {
+        return 0;
+    };
+    let Ok(as_utc) = local.to_zoned(jiff::tz::TimeZone::UTC) else { return 0 };
+    let offset = as_utc.timestamp().as_second() - jiff::Timestamp::now().as_second();
+    // Rounded to whole minutes: the two reads are a moment apart.
+    (offset as f64 / 60.0).round() as i64 * 60
 }
 
 unsafe extern "C" {

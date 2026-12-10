@@ -223,6 +223,27 @@ pub fn tex_name(raw: &str) -> String {
     raw.trim_end_matches(['\0', ' ']).to_string()
 }
 
+/// The file with the chunks of `kinds` emptied: each keeps its 16-byte header (name, kind, its place in the folders)
+/// with its size set to the header alone, so lookups by name and kind still find it, but its payload is gone.
+/// Folders are never emptied. A file that does not parse as chunks comes back whole.
+pub fn hollow(file: &[u8], kinds: &[u8]) -> Vec<u8> {
+    let Ok(chunks) = crate::dat::chunks(file) else { return file.to_vec() };
+    let mut out = Vec::with_capacity(file.len());
+    for c in chunks {
+        let header = &file[c.offset..c.offset + 16];
+        if c.kind != kind::FOLDER && kinds.contains(&c.kind) {
+            let word = u32::from_le_bytes(header[4..8].try_into().unwrap());
+            let word = (word & !(0x7ffff << 7)) | 1 << 7;
+            out.extend_from_slice(&header[..4]);
+            out.extend_from_slice(&word.to_le_bytes());
+            out.extend_from_slice(&header[8..]);
+        } else {
+            out.extend_from_slice(&file[c.offset..c.offset + 16 + c.data.len()]);
+        }
+    }
+    out
+}
+
 impl Library {
     pub fn load(file_id: u32, file: Vec<u8>) -> Result<Self> {
         let tree = Tree::build(&file)?;
@@ -541,4 +562,39 @@ fn strip_to_list(strip: &[u16]) -> Vec<u16> {
         if i % 2 == 0 { out.extend([a, b, c]) } else { out.extend([b, a, c]) }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A chunk: name, kind, payload (a multiple of 16 bytes).
+    fn chunk(name: &[u8; 4], k: u8, data: &[u8]) -> Vec<u8> {
+        let word = k as u32 | (((16 + data.len()) / 16) as u32) << 7;
+        let mut c = name.to_vec();
+        c.extend_from_slice(&word.to_le_bytes());
+        c.extend_from_slice(&[0; 8]);
+        c.extend_from_slice(data);
+        c
+    }
+
+    /// Hollowed chunks keep their place, name and kind with no payload; the others and the folders stay whole.
+    #[test]
+    fn hollow_keeps_the_tree() {
+        let file: Vec<u8> = [
+            chunk(b"ab\0\0", kind::FOLDER, &[]),
+            chunk(b"idl0", kind::MOTION, &[7; 48]),
+            chunk(b"g000", kind::GENERATOR, &[9; 16]),
+            chunk(b"end\0", kind::END, &[]),
+        ]
+        .concat();
+        let out = hollow(&file, &[kind::MOTION]);
+        assert_eq!(out.len(), file.len() - 48);
+        let (a, b) = (Tree::build(&file).unwrap(), Tree::build(&out).unwrap());
+        let shape = |t: &Tree| t.nodes.iter().map(|n| (n.name, n.kind, n.parent)).collect::<Vec<_>>();
+        assert_eq!(shape(&a), shape(&b));
+        assert!(b.nodes[1].data.is_empty());
+        assert_eq!(&out[b.nodes[2].data.clone()], &[9; 16]);
+        assert_eq!(b.find(0, kind::MOTION, *b"idl0"), Some(1));
+    }
 }

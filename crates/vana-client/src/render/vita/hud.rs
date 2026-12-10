@@ -142,6 +142,14 @@ impl Hud {
         Self::quad(&mut self.rects, x, y, w, h, [0.0, 0.0, 1.0, 1.0], half(rgba));
     }
 
+    /// A window's background, the menus' style: dark blue with a light line along its top; `fade` 0..1 scales both
+    /// (the chat log fades out with its lines).
+    pub fn panel(&mut self, x: f32, y: f32, w: f32, h: f32, fade: f32) {
+        let a = |v: f32| (v * fade.clamp(0.0, 1.0)) as u8;
+        self.rect(x, y, w, h, [10, 10, 30, a(225.0)]);
+        self.rect(x, y, w, 1.0, [200, 200, 220, a(160.0)]);
+    }
+
     /// Shift-JIS text's width in pixels.
     pub fn width(&self, sjis: &[u8]) -> i32 {
         self.font.text_width(sjis)
@@ -189,6 +197,23 @@ impl Hud {
             self.icon_px[at..at + w * 4].copy_from_slice(src);
         }
         self.icon_ids.push(id);
+        self.icon_dirty = true;
+    }
+
+    /// An icon that changes (the item info window's): replaced in its cell when it is there, else added.
+    pub fn set_icon(&mut self, id: u16, w: u32, h: u32, rgba: &[u8]) {
+        let Some(cell) = self.icon_ids.iter().position(|&i| i == id) else {
+            return self.add_icon(id, w, h, rgba);
+        };
+        let (cx, cy) = (cell % ICON_GRID * ICON_CELL, cell / ICON_GRID * ICON_CELL);
+        let (w, h) = ((w as usize).min(ICON_CELL), (h as usize).min(ICON_CELL));
+        for y in 0..ICON_CELL {
+            let at = ((cy + y) * ICON_SIZE + cx) * 4;
+            self.icon_px[at..at + ICON_CELL * 4].fill(0);
+            if y < h {
+                self.icon_px[at..at + w * 4].copy_from_slice(&rgba[y * w * 4..(y + 1) * w * 4]);
+            }
+        }
         self.icon_dirty = true;
     }
 

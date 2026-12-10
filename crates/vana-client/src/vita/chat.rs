@@ -81,7 +81,7 @@ impl Log {
         let h = rows as f32 * LINE_H + 8.0;
         let top = bottom - h;
         let box_fade = shown.iter().map(|s| s.1).fold(if self.big { 1.0 } else { 0.0 }, f32::max);
-        hud.rect(x, top, w, h, [0, 0, 0, (130.0 * box_fade) as u8]);
+        hud.panel(x, top, w, h, box_fade);
         let first_row = rows - shown.len();
         for (i, (l, fade)) in shown.iter().enumerate() {
             let mut c = l.bgra;

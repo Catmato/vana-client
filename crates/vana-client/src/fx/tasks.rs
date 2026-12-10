@@ -103,7 +103,7 @@ pub fn is_skill_file(file: u32) -> bool {
 
 /// FUN_100d25e0's files for a skill on a PC skeleton (tables 0x1035f484..0x1035f550, indexed by race code 0..8):
 /// the motion and effect file, and the skirt file when body info byte 9 > 0 (the pair's first when it is 1).
-fn skill_files(category: u8, anim: u16, race: u8, skirt: i8) -> Option<(u32, Option<u32>)> {
+pub fn skill_files(category: u8, anim: u16, race: u8, skirt: i8) -> Option<(u32, Option<u32>)> {
     const WS: [u32; 9] = [33227, 33227, 33995, 34763, 35531, 36299, 36299, 37067, 37835];
     const WS2: [[u32; 2]; 9] = [
         [33483, 33739],
@@ -253,15 +253,24 @@ impl Effects {
         if let Some(index) = self.index.clone()
             && self.loading.insert(file)
         {
-            let tx = self.load_tx.clone();
-            std::thread::spawn(move || {
+            let (tx, hollow) = (self.load_tx.clone(), self.hollow_kinds.clone());
+            let job = move || {
                 let lib = index
                     .read(file)
+                    .map(|f| if hollow.is_empty() { f } else { super::lib::hollow(&f, &hollow) })
                     .and_then(|f| Library::load(file, f))
                     .map_err(|e| log::warn!("effects: DAT {file}: {e:#}"))
                     .ok();
                 let _ = tx.send((file, lib));
-            });
+            };
+            match &self.load_jobs {
+                Some(q) => {
+                    let _ = q.send(Box::new(job));
+                }
+                None => {
+                    std::thread::spawn(job);
+                }
+            }
         }
         None
     }

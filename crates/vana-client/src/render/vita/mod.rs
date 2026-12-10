@@ -4,6 +4,8 @@
 //! and 4 measured them on the console.
 
 pub mod actor;
+pub mod effects;
+pub mod fxupdate;
 pub mod gl;
 pub mod hud;
 pub mod sky;
@@ -81,7 +83,8 @@ impl SkinMesh {
         // `wepN` meshes the model starts with hidden (the range slot's wep2: render/mod.rs hidden_weps) are left
         // out: nothing here shows them yet (retail's shot / song op 0x75), and drawn at rest a bow lay at the feet.
         let hidden = ch.init_hidden_mask();
-        let wep = |name: &str| name.trim_end_matches(['\0', ' ']).strip_prefix("wep").and_then(|d| d.parse::<u8>().ok());
+        let wep =
+            |name: &str| name.trim_end_matches(['\0', ' ']).strip_prefix("wep").and_then(|d| d.parse::<u8>().ok());
         for mesh in ch.parts.iter().filter(|m| wep(&m.name).is_none_or(|n| n >= 16 || hidden & 1 << n == 0)) {
             let mut corner_of: HashMap<(u16, u32, u32), u16> = HashMap::new();
             let mut verts: Vec<SkinVertex> = Vec::new();
@@ -219,6 +222,56 @@ pub fn buffer(target: GLenum, bytes: &[u8]) -> GLuint {
     b
 }
 
+/// One texture on the GPU (linear, repeat): DXT1 / DXT3 as stored, the rest as RGBA8. Its id and bytes.
+pub fn upload_texture(t: &crate::dat::zone::Texture) -> (GLuint, usize) {
+    let mut id = 0;
+    let mut bytes = 0;
+    unsafe {
+        glGenTextures(1, &mut id);
+        glBindTexture(GL_TEXTURE_2D, id);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_REPEAT);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
+        match &t.dxt {
+            Some((dxt3, blocks)) => {
+                let fmt = if *dxt3 { GL_COMPRESSED_RGBA_S3TC_DXT3_EXT } else { GL_COMPRESSED_RGBA_S3TC_DXT1_EXT };
+                glCompressedTexImage2D(
+                    GL_TEXTURE_2D,
+                    0,
+                    fmt,
+                    t.width as GLsizei,
+                    t.height as GLsizei,
+                    0,
+                    blocks.len() as GLsizei,
+                    blocks.as_ptr().cast(),
+                );
+                bytes += blocks.len();
+            }
+            None => {
+                let p = t.rgba();
+                glTexImage2D(
+                    GL_TEXTURE_2D,
+                    0,
+                    GL_RGBA as GLint,
+                    t.width as GLsizei,
+                    t.height as GLsizei,
+                    0,
+                    GL_RGBA,
+                    GL_UNSIGNED_BYTE,
+                    p.as_ptr().cast(),
+                );
+                bytes += p.len();
+            }
+        }
+        let e = glGetError();
+        if e != 0 {
+            log::warn!("texture {} ({}x{}): GL error {e:#x}", t.name, t.width, t.height);
+        }
+    }
+    (id, bytes)
+}
+
 /// Textures on the GPU by name, with a white 4 x 4 for names not found; freed on drop.
 pub struct TextureSet {
     pub names: HashMap<String, GLuint>,
@@ -252,45 +305,8 @@ impl TextureSet {
             if names.contains_key(&t.name) {
                 continue;
             }
-            let id = new_texture();
-            unsafe {
-                match &t.dxt {
-                    Some((dxt3, blocks)) => {
-                        let fmt =
-                            if *dxt3 { GL_COMPRESSED_RGBA_S3TC_DXT3_EXT } else { GL_COMPRESSED_RGBA_S3TC_DXT1_EXT };
-                        glCompressedTexImage2D(
-                            GL_TEXTURE_2D,
-                            0,
-                            fmt,
-                            t.width as GLsizei,
-                            t.height as GLsizei,
-                            0,
-                            blocks.len() as GLsizei,
-                            blocks.as_ptr().cast(),
-                        );
-                        bytes += blocks.len();
-                    }
-                    None => {
-                        let p = t.rgba();
-                        glTexImage2D(
-                            GL_TEXTURE_2D,
-                            0,
-                            GL_RGBA as GLint,
-                            t.width as GLsizei,
-                            t.height as GLsizei,
-                            0,
-                            GL_RGBA,
-                            GL_UNSIGNED_BYTE,
-                            p.as_ptr().cast(),
-                        );
-                        bytes += p.len();
-                    }
-                }
-                let e = glGetError();
-                if e != 0 {
-                    log::warn!("texture {} ({}x{}): GL error {e:#x}", t.name, t.width, t.height);
-                }
-            }
+            let (id, n) = upload_texture(t);
+            bytes += n;
             names.insert(t.name.clone(), id);
         }
         TextureSet { names, white, bytes }

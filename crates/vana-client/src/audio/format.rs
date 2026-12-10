@@ -4,7 +4,7 @@
 use super::atrac3::{self, Atrac3};
 use anyhow::{Result, bail};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// ADPCM predictor pairs (prev1, prev2) / 64, FFXiMain .data 0x1037c538.
 const COEF: [[i32; 2]; 5] = [[0, 0], [60, 0], [115, -52], [98, -55], [122, -60]];
@@ -157,9 +157,85 @@ impl Header {
 
 /// Streams one file's samples, looping as the client does (ADPCM history and the ATRAC3 state carry
 /// across the loop; ATRAC3 re-primes with the frame before the loop frame).
+/// Where a decoder's bytes come from: the whole file, or (music on the PS Vita) the file a window at a time.
+enum Source {
+    Mem(Arc<[u8]>),
+    Stream(Box<Stream>),
+}
+
+impl Source {
+    fn get(&mut self, at: usize, n: usize) -> Option<&[u8]> {
+        match self {
+            Source::Mem(b) => b.get(at..at + n),
+            Source::Stream(s) => s.get(at, n),
+        }
+    }
+}
+
+/// A window of a streamed file (its start and bytes), filled off the audio thread.
+pub type Window = Arc<Mutex<Option<(usize, Vec<u8>)>>>;
+
+/// A streamed file's window size: ~4 s of ATRAC3 music, so a read the audio thread must make itself (a miss: only
+/// after a resume jump) stays short.
+pub const STREAM_WINDOW: usize = 64 << 10;
+/// The next window starts this far before the current one ends, so no unit (at most an ATRAC3 frame, 0x180 bytes)
+/// straddles two.
+const STREAM_OVERLAP: usize = 4 << 10;
+
+/// The window of `path` at `at` (to the file's `len` at most).
+pub fn read_window(path: &Path, at: usize, len: usize) -> Option<(usize, Vec<u8>)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    f.seek(SeekFrom::Start(at as u64)).ok()?;
+    let mut v = vec![0; STREAM_WINDOW.min(len.saturating_sub(at))];
+    f.read_exact(&mut v).ok()?;
+    Some((at, v))
+}
+
+/// Music read a window at a time (PS Vita: a 16.8 MB track read whole ran the heap out in Ru'Hmet, emulator run
+/// 135): the window in use, the next one read ahead (`ask` hands the request to the loader thread), and the loop
+/// start's window, kept.
+pub struct Stream {
+    path: PathBuf,
+    len: usize,
+    win: (usize, Vec<u8>),
+    keep: (usize, Vec<u8>),
+    ahead: Window,
+    asked: Option<usize>,
+    ask: Box<dyn Fn(usize, &Window) + Send>,
+}
+
+impl Stream {
+    fn get(&mut self, at: usize, n: usize) -> Option<&[u8]> {
+        if at + n > self.len {
+            return None;
+        }
+        let covers = |w: &(usize, Vec<u8>)| at >= w.0 && at + n <= w.0 + w.1.len();
+        if !covers(&self.win) {
+            if covers(&self.keep) {
+                let o = at - self.keep.0;
+                return self.keep.1.get(o..o + n);
+            }
+            let ready = self.ahead.try_lock().ok().and_then(|mut a| a.take_if(|w| covers(w)));
+            self.win = match ready {
+                Some(w) => w,
+                None => read_window(&self.path, at, self.len)?,
+            };
+        }
+        let end = self.win.0 + self.win.1.len();
+        let next = end - STREAM_OVERLAP.min(self.win.1.len());
+        if end < self.len && self.asked != Some(next) {
+            self.asked = Some(next);
+            (self.ask)(next, &self.ahead);
+        }
+        let o = at - self.win.0;
+        self.win.1.get(o..o + n)
+    }
+}
+
 pub struct Decoder {
     pub header: Header,
-    bytes: Arc<[u8]>,
+    bytes: Source,
     /// Next unit (ADPCM block / PCM frame) or, for ATRAC3, the next sample frame.
     unit: u64,
     hist: [[i32; 2]; 2],
@@ -177,6 +253,42 @@ pub struct Decoder {
 impl Decoder {
     pub fn new(bytes: Arc<[u8]>) -> Result<Self> {
         let header = Header::parse(&bytes)?;
+        Self::with(header, Source::Mem(bytes))
+    }
+
+    /// A BGMStream / SeWave read from `path` a window at a time (Stream); a WAV (its header scan reads the whole
+    /// file) is read whole.
+    pub fn streamed(path: &Path, ask: Box<dyn Fn(usize, &Window) + Send>) -> Result<Self> {
+        let len = std::fs::metadata(path)?.len() as usize;
+        let Some(win) = read_window(path, 0, len) else { bail!("can't read {}", path.display()) };
+        if win.1.starts_with(b"RIFF") {
+            return Self::new(std::fs::read(path)?.into());
+        }
+        let header = Header::parse(&win.1)?;
+        // The loop's first unit (an ATRAC3 jump primes with the frame before it).
+        let keep = header.loop_start.and_then(|l| {
+            let (l, ch) = (l as usize, header.channels as usize);
+            let at = header.data
+                + match header.codec {
+                    Codec::Adpcm { block } => l * (block as usize / 2 + 1) * ch,
+                    Codec::Pcm16 { .. } => l * 2 * ch,
+                    Codec::Atrac3 { .. } => (l >> 10).saturating_sub(1) * header.atrac_frame_bytes(),
+                };
+            read_window(path, at, len)
+        });
+        let stream = Stream {
+            path: path.to_path_buf(),
+            len,
+            win,
+            keep: keep.unwrap_or_default(),
+            ahead: Window::default(),
+            asked: None,
+            ask,
+        };
+        Self::with(header, Source::Stream(Box::new(stream)))
+    }
+
+    fn with(header: Header, bytes: Source) -> Result<Self> {
         let at3 = match header.codec {
             Codec::Atrac3 { mode, key } => {
                 Some((Box::new(Atrac3::new(header.channels, mode)), Box::new(atrac3::key_stream(key))))
@@ -264,7 +376,7 @@ impl Decoder {
                 let bs = block as usize;
                 let per = bs / 2 + 1;
                 let at = h.data + self.unit as usize * per * ch;
-                let Some(src) = self.bytes.get(at..at + per * ch) else { return false };
+                let Some(src) = self.bytes.get(at, per * ch) else { return false };
                 self.pending.resize(bs * ch, 0);
                 for c in 0..ch {
                     decode_block(&src[c * per..(c + 1) * per], &mut self.hist[c], &mut self.pending, c, ch);
@@ -272,7 +384,7 @@ impl Decoder {
             }
             Codec::Pcm16 { big_endian } => {
                 let at = h.data + self.unit as usize * 2 * ch;
-                let Some(src) = self.bytes.get(at..at + 2 * ch) else { return false };
+                let Some(src) = self.bytes.get(at, 2 * ch) else { return false };
                 for s in src.as_chunks::<2>().0 {
                     let b = [s[0], s[1]];
                     self.pending.push(if big_endian { i16::from_be_bytes(b) } else { i16::from_le_bytes(b) });
@@ -298,7 +410,7 @@ impl Decoder {
         let (dec, key) = self.at3.as_mut().unwrap();
         let mut feed = |k: i64, out: &mut Vec<i16>| -> bool {
             let at = h.data + k as usize * fb;
-            let Some(src) = self.bytes.get(at..at + fb) else { return false };
+            let Some(src) = self.bytes.get(at, fb) else { return false };
             let mut buf = [0u8; 0x180];
             for (i, b) in src.iter().enumerate() {
                 buf[i] = b ^ key[i];
@@ -475,6 +587,39 @@ mod tests {
             }
         }
         assert!(bad.is_empty(), "{} of {} failed: {:?}", bad.len(), files.len(), &bad[..bad.len().min(10)]);
+    }
+
+    /// A streamed track (Decoder::streamed) decodes the same samples as the whole file, through its loop, with the
+    /// read-ahead answered at once or never (every window a miss) (needs the game files).
+    #[test]
+    #[ignore]
+    fn streamed_matches_whole() {
+        let dir = crate::config::Config::load().ffxi_dir();
+        let roots = sound_dirs(&dir);
+        let mut tried = 0;
+        for id in [228, 101, 115, 222, 900] {
+            let Some(p) = music_in(&dir, &roots, id) else { continue };
+            let len = std::fs::metadata(&p).unwrap().len() as usize;
+            let mut whole = Decoder::new(std::fs::read(&p).unwrap().into()).unwrap();
+            let frames = whole.header.frames() as usize + 100_000;
+            let ch = whole.channels();
+            let mut want = vec![0i16; frames * ch];
+            let n = whole.read(&mut want);
+            for answer in [true, false] {
+                let q = p.clone();
+                let ask = Box::new(move |at: usize, slot: &Window| {
+                    if answer {
+                        *slot.lock().unwrap() = read_window(&q, at, len);
+                    }
+                });
+                let mut s = Decoder::streamed(&p, ask).unwrap();
+                let mut got = vec![0i16; frames * ch];
+                assert_eq!(s.read(&mut got), n, "music {id}");
+                assert!(got == want, "music {id} (read-ahead answered: {answer}) differs");
+            }
+            tried += 1;
+        }
+        assert!(tried > 0);
     }
 
     #[test]

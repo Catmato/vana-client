@@ -1,6 +1,7 @@
 //! The item info window ("menu    iteminfo", CTkItemInfo): strings FUN_1013d790, rows FUN_1013c500 (en / de / fr),
 //! draw FUN_1013d760. Opened by event ops 0x93 / 0xcc and, for the item under the cursor, by the item lists.
 
+#[cfg(not(target_os = "vita"))]
 use super::game_ui::GameUi;
 use crate::dat::items::Item;
 
@@ -447,6 +448,7 @@ pub fn rows(info: &Info, page: usize) -> usize {
     info.pages.get(page).map_or(3, Vec::len).clamp(3, 12)
 }
 
+#[cfg(not(target_os = "vita"))]
 /// FUN_1013d760 at frame origin (x, y): the header, then each row's line at y + 4 + 16 k.
 pub fn draw(gu: &mut GameUi, info: &Info, page: usize, icon: Option<&str>, x: f32, y: f32) {
     let col = |c: u32| c.to_le_bytes();

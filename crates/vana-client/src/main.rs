@@ -1,10 +1,9 @@
 // Windows release builds open no console window; main() attaches to the parent one when started from a terminal.
 // The modules every build shares, then the desktop's own (desktop.rs, and its tools) and the PS Vita's (vita/).
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-// The Vita build uses a part of the shared modules (milestone 1: no UI, sound or effects).
+// The Vita build uses a part of the shared modules (no desktop UI).
 #![cfg_attr(target_os = "vita", allow(dead_code))]
 
-#[cfg(not(target_os = "vita"))]
 mod audio;
 #[cfg(not(target_os = "vita"))]
 mod cabx;
@@ -25,7 +24,6 @@ mod event_vm;
 mod eventdump;
 #[cfg(not(target_os = "vita"))]
 mod flashshot;
-#[cfg(not(target_os = "vita"))]
 mod fx;
 mod gamecfg;
 #[cfg(not(target_os = "vita"))]

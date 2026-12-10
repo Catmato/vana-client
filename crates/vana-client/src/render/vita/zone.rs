@@ -279,9 +279,19 @@ impl Programs {
     }
 }
 
+/// Scenery draws with shared buffers (the default): each model's vertices and indices live in one of the zone's
+/// chunk buffers (up to 65,536 vertices, u16 indices rebased), and the buffers and attribute pointers are set only
+/// when a draw's chunk differs from the last one's. Off: set before every draw, as before build 130 (console A/B:
+/// the debug menu's "Scenery buffers" row; Al'Taieu run 081: 18 ms of CPU for 1121 scenery draws).
+pub static SHARED_BUFFERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Vertices a chunk buffer holds at most (u16 indices).
+const CHUNK_VERTS: usize = 65536;
+
 struct ModelGpu {
-    vbo: GLuint,
-    ibo: GLuint,
+    /// Its chunk (ZoneGpu.chunks), the byte offset of its first index there, and its index count.
+    chunk: usize,
+    first: usize,
     count: i32,
     tex: GLuint,
     pass: Pass,
@@ -293,8 +303,11 @@ struct Placed {
     /// Its level-of-detail bands (FUN_1017c9c0, as render/mod.rs): each mesh's models and the squared distances from
     /// the eye to the placement's origin it draws between (high, medium, low; one band at any distance for a door
     /// part or a mesh without siblings).
-    bands: Vec<(std::ops::Range<usize>, f32, f32)>,
+    /// With the passes its models are in (Pass::bit).
+    bands: Vec<(std::ops::Range<usize>, f32, f32, u8)>,
     matrix: Mat4,
+    /// The normals' matrix (the inverse transpose of `matrix`), made once: placements don't move.
+    nmat: Mat4,
     mirrored: bool,
     /// World-space bounding sphere.
     center: Vec3,
@@ -314,10 +327,62 @@ struct Placed {
     lights: [u32; 4],
 }
 
+/// The normals' matrix: the inverse transpose of the placement's (D3D8 fixed function), scale and all: N.L / s on a
+/// placement scaled by s, as retail.
+fn normal_matrix(m: Mat4) -> Mat4 {
+    Mat4::from_mat3(glam::Mat3::from_mat4(m).inverse().transpose())
+}
+
+impl Pass {
+    fn bit(self) -> u8 {
+        match self {
+            Pass::Opaque => 1,
+            Pass::Cutout => 2,
+            Pass::Blend => 4,
+        }
+    }
+}
+
+/// A placement shown this frame: its models, lights, matrices and the passes its models are in.
+/// Kept small (console run 082: selection 15.8 ms in Al'Taieu, the copies and sorts of 200-byte entries a part):
+/// lights and a moved placement's matrices live in side lists.
+struct Shown<'a> {
+    /// Its index (file order: the blend pass keeps it).
+    i: u32,
+    p: &'a Placed,
+    models: std::ops::Range<usize>,
+    /// Its lights (an index into the frame's lit list), u16::MAX none.
+    lit: u16,
+    /// A moved placement's (door part, ship) world and normal matrices (an index into the frame's list), u16::MAX:
+    /// its own.
+    moved: u16,
+    passes: u8,
+    mvp: Mat4,
+}
+
+/// A square of the placement grid: the sphere around its members' spheres, the box around their origins, the
+/// farthest draw distance any of them can have (None: the zone's D), its members in file order.
+struct Cell {
+    center: Vec3,
+    radius: f32,
+    origins: (Vec3, Vec3),
+    own_max: f32,
+    any_zone_reach: bool,
+    members: Vec<u32>,
+}
+
+/// The placement grid's square (units).
+const CELL: f32 = 48.0;
+
 /// A zone on the GPU.
 pub struct ZoneGpu {
     textures: TextureSet,
     models: Vec<ModelGpu>,
+    /// The shared vertex and index buffers (vbo, ibo) the models are in.
+    chunks: Vec<(GLuint, GLuint)>,
+    /// The placements by CELL-unit squares (x, z) of their sphere centres: a square out of the view or beyond its
+    /// members' farthest draw distance skips them all (console run 082: Al'Taieu tested all 7384 a frame).
+    cells: Vec<Cell>,
     placed: Vec<Placed>,
     /// The MZB's camera lists by offset (dat/zone.rs camera_lists): placement records.
     lists: HashMap<u32, Vec<u32>>,
@@ -339,6 +404,11 @@ pub struct Drawn {
     pub beyond: u32,
     /// Placements drawn with point lights.
     pub lamplit: u32,
+    /// Microseconds: picking the placements (culling, bands, lights, matrices), the GL passes, and of those the
+    /// glDrawElements calls (every 8th timed, x 8: an estimate).
+    pub select_us: u32,
+    pub passes_us: u32,
+    pub calls_us: u32,
 }
 
 impl ZoneGpu {
@@ -353,6 +423,15 @@ impl ZoneGpu {
             textures.names.get(name).or_else(|| zone.and_then(|z| z.names.get(name))).copied().unwrap_or(textures.white)
         };
         let mut models = Vec::new();
+        let mut chunks: Vec<(GLuint, GLuint)> = Vec::new();
+        let (mut cv, mut ci): (Vec<Vert>, Vec<u16>) = (Vec::new(), Vec::new());
+        let flush = |cv: &mut Vec<Vert>, ci: &mut Vec<u16>, chunks: &mut Vec<(GLuint, GLuint)>| {
+            if !cv.is_empty() {
+                chunks.push((buffer(GL_ARRAY_BUFFER, as_bytes(cv)), buffer(GL_ELEMENT_ARRAY_BUFFER, as_bytes(ci))));
+                cv.clear();
+                ci.clear();
+            }
+        };
         let mut mesh_models: Vec<std::ops::Range<usize>> = Vec::new();
         let mut mesh_bounds: Vec<(Vec3, f32)> = Vec::new();
         for mesh in &scene.meshes {
@@ -373,11 +452,17 @@ impl ZoneGpu {
                     lo = lo.min(Vec3::from(v.pos));
                     hi = hi.max(Vec3::from(v.pos));
                 }
-                let vs: Vec<Vert> = model.vertices.iter().map(vert).collect();
+                if cv.len() + model.vertices.len() > CHUNK_VERTS {
+                    flush(&mut cv, &mut ci, &mut chunks);
+                }
+                let base = cv.len() as u16;
+                let first = ci.len() * 2;
+                cv.extend(model.vertices.iter().map(vert));
+                ci.extend(idx.iter().map(|&i| base + i));
                 let (pass, alpha_ref) = pass_of(&mesh.name, model.blending);
                 models.push(ModelGpu {
-                    vbo: buffer(GL_ARRAY_BUFFER, as_bytes(&vs)),
-                    ibo: buffer(GL_ELEMENT_ARRAY_BUFFER, as_bytes(&idx)),
+                    chunk: chunks.len(),
+                    first,
                     count: idx.len() as i32,
                     tex: tex_of(&model.texture),
                     pass,
@@ -392,6 +477,8 @@ impl ZoneGpu {
                 (Vec3::ZERO, 0.0)
             });
         }
+        flush(&mut cv, &mut ci, &mut chunks);
+        drop((cv, ci));
         // The placements drawn, each with its level-of-detail bands (before the budget pass: the high mesh at any
         // distance).
         let by_name: HashMap<&str, usize> =
@@ -436,8 +523,16 @@ impl ZoneGpu {
             };
             let k = m.x_axis.truncate().length().max(m.y_axis.truncate().length()).max(m.z_axis.truncate().length());
             placed.push(Placed {
-                bands: bands.iter().map(|&(i, a, b)| (mesh_models[i].clone(), a, b)).collect(),
+                bands: bands
+                    .iter()
+                    .map(|&(i, a, b)| {
+                        let r = mesh_models[i].clone();
+                        let passes = models[r.clone()].iter().fold(0, |a, m: &ModelGpu| a | m.pass.bit());
+                        (r, a, b, passes)
+                    })
+                    .collect(),
                 matrix: m,
+                nmat: normal_matrix(m),
                 mirrored: m.determinant() < 0.0,
                 center: m.transform_point3(c),
                 radius: r * k,
@@ -450,7 +545,40 @@ impl ZoneGpu {
             });
         }
         let lists = scene.camera_lists.clone();
-        ZoneGpu { textures, models, placed, lists, shown_by: Default::default() }
+        let mut grid: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
+        for (i, p) in placed.iter().enumerate() {
+            let key = ((p.center.x / CELL).floor() as i32, (p.center.z / CELL).floor() as i32);
+            grid.entry(key).or_default().push(i as u32);
+        }
+        let mut cells: Vec<Cell> = grid
+            .into_values()
+            .map(|members| {
+                let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+                let (mut olo, mut ohi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+                let (mut own_max, mut any_zone_reach) = (0.0f32, false);
+                for &i in &members {
+                    let p: &Placed = &placed[i as usize];
+                    lo = lo.min(p.center - Vec3::splat(p.radius));
+                    hi = hi.max(p.center + Vec3::splat(p.radius));
+                    let o = p.matrix.w_axis.truncate();
+                    (olo, ohi) = (olo.min(o), ohi.max(o));
+                    match p.own_dist {
+                        Some(d) => own_max = own_max.max(d),
+                        None => any_zone_reach = true,
+                    }
+                }
+                Cell {
+                    center: (lo + hi) / 2.0,
+                    radius: (hi - lo).length() / 2.0,
+                    origins: (olo, ohi),
+                    own_max,
+                    any_zone_reach,
+                    members,
+                }
+            })
+            .collect();
+        cells.sort_by_key(|c| c.members[0]);
+        ZoneGpu { textures, models, chunks, cells, placed, lists, shown_by: Default::default() }
     }
 
     /// The placements a camera list lets draw (FUN_1017b510: retail's potentially visible sets, picked by the
@@ -492,7 +620,10 @@ impl ZoneGpu {
     /// The placements in the view (and in the camera list), each model with its own matrix, opaque then cut-out then
     /// blended; those standing in for sub-area `hide` (the interior loaded) left out.
     /// `pose`: a door part's move in its placement's space (vita/doors.rs), None while it rests.
-    /// `list`: the camera list in force (0: none, all draw). `points`: the lit point lights by key.
+    /// `list`: the camera list in force (0: none, all draw). `points`: the lit point lights by key. `world`: a model
+    /// actor's matrix (a ship, client/ships.rs) put before every placement's; such a model has no draw distance
+    /// (retail's XiModelActor has no distance test) and no lamps.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &self,
         progs: &Programs,
@@ -503,48 +634,113 @@ impl ZoneGpu {
         pose: &dyn Fn(u32, usize) -> Option<Mat4>,
         atmos: &Atmos,
         points: &HashMap<u32, PointLight>,
+        world: Option<Mat4>,
     ) -> Drawn {
         let mut out = Drawn::default();
+        let t_select = std::time::Instant::now();
         let planes = frustum(vp);
         let allowed = self.allowed(list);
-        let mut shown: Vec<(&Placed, std::ops::Range<usize>, Option<[Option<PointLight>; 4]>)> = self
-            .placed
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| (p.link == 0 || Some(p.link) != hide) && visible(&planes, p.center, p.radius))
-            .filter(|(i, _)| {
-                out.placed += 1;
-                let listed = allowed.as_ref().is_none_or(|a| a[*i]);
-                out.unlisted += !listed as u32;
-                listed
-            })
-            .filter_map(|(_, p)| {
-                // Its band for the eye's distance to its origin (the low mesh far away; none in a gap).
-                let d2 = p.matrix.w_axis.truncate().distance_squared(eye);
-                // Retail's draw distance to the placement's origin (FUN_1017c9c0, as render/zone.wgsl cull_visible): its
-                // own times K, a door group's within both that and the zone's D, else D (0: none).
-                let reach = match p.own_dist {
-                    Some(o) if p.door != 0 && atmos.reach > 0.0 => (o * atmos.k).min(atmos.reach),
-                    Some(o) => o * atmos.k,
-                    None => atmos.reach,
-                };
-                if reach > 0.0 && d2 > reach * reach {
-                    out.beyond += 1;
-                    return None;
+        // The candidates: members of the grid squares in view and within reach (every placement for a moved model, a
+        // ship: its spheres are in its own space), in file order.
+        let mut cand: Vec<u32> = Vec::with_capacity(self.placed.len() / 2);
+        if world.is_some() {
+            cand.extend(0..self.placed.len() as u32);
+        } else {
+            for c in &self.cells {
+                if !visible(&planes, c.center, c.radius) {
+                    continue;
                 }
-                let (k, b) = p.bands.iter().enumerate().find(|(_, b)| d2 >= b.1 && d2 < b.2)?;
-                out.lowered += (k > 0) as u32;
-                // Its lit lights that reach its bounding sphere.
-                let lit = p
-                    .lights
-                    .map(|k| points.get(&k).filter(|l| l.pos.distance(p.center) <= p.radius + l.range).copied());
-                Some((p, b.0.clone(), lit.iter().any(|l| l.is_some()).then_some(lit)))
-            })
-            .collect();
+                // The farthest any member may draw (as below): own distances x K, the zone's D for the rest (D 0:
+                // no limit).
+                let zone_reach = if atmos.reach > 0.0 { atmos.reach } else { f32::INFINITY };
+                let reach = (c.own_max * atmos.k).max(if c.any_zone_reach { zone_reach } else { 0.0 });
+                let near = eye.clamp(c.origins.0, c.origins.1);
+                if near.distance_squared(eye) > reach * reach {
+                    out.beyond += c.members.len() as u32;
+                    continue;
+                }
+                cand.extend_from_slice(&c.members);
+            }
+            cand.sort_unstable();
+        }
+        let mut lits: Vec<[Option<PointLight>; 4]> = Vec::new();
+        let mut moves: Vec<(Mat4, Mat4)> = Vec::new();
+        let mut shown: Vec<Shown> = Vec::with_capacity(cand.len());
+        for &i in &cand {
+            let p = &self.placed[i as usize];
+            if p.link != 0 && Some(p.link) == hide {
+                continue;
+            }
+            let center = world.map_or(p.center, |w| w.transform_point3(p.center));
+            if !visible(&planes, center, p.radius) {
+                continue;
+            }
+            out.placed += 1;
+            if allowed.as_ref().is_some_and(|a| !a[i as usize]) {
+                out.unlisted += 1;
+                continue;
+            }
+            // Its band for the eye's distance to its origin (the low mesh far away; none in a gap).
+            let origin = p.matrix.w_axis.truncate();
+            let d2 = world.map_or(origin, |w| w.transform_point3(origin)).distance_squared(eye);
+            // Retail's draw distance to the placement's origin (FUN_1017c9c0, as render/zone.wgsl cull_visible): its
+            // own times K, a door group's within both that and the zone's D, else D (0: none).
+            let reach = match p.own_dist {
+                Some(o) if p.door != 0 && atmos.reach > 0.0 => (o * atmos.k).min(atmos.reach),
+                Some(o) => o * atmos.k,
+                None => atmos.reach,
+            };
+            if world.is_none() && reach > 0.0 && d2 > reach * reach {
+                out.beyond += 1;
+                continue;
+            }
+            let Some((k, b)) = p.bands.iter().enumerate().find(|(_, b)| d2 >= b.1 && d2 < b.2) else { continue };
+            out.lowered += (k > 0) as u32;
+            // Its lit lights that reach its bounding sphere (no lookups without lights).
+            let mut lit = u16::MAX;
+            if !points.is_empty() && world.is_none() && p.lights != [0; 4] {
+                let l = p.lights.map(|k| {
+                    (k != 0)
+                        .then(|| points.get(&k))
+                        .flatten()
+                        .filter(|l| l.pos.distance(p.center) <= p.radius + l.range)
+                        .copied()
+                });
+                if l.iter().any(|l| l.is_some()) {
+                    lit = lits.len() as u16;
+                    lits.push(l);
+                }
+            }
+            // Its matrices once a frame; a moved one's (door part, ship) world and normal matrices made here, the
+            // rest use their own.
+            let m = match pose(p.door, p.part).filter(|_| p.door != 0) {
+                Some(local) => p.matrix * local,
+                None => p.matrix,
+            };
+            let m = world.map_or(m, |w| w * m);
+            let moved = if p.door != 0 || world.is_some() {
+                moves.push((m, normal_matrix(m)));
+                (moves.len() - 1) as u16
+            } else {
+                u16::MAX
+            };
+            shown.push(Shown { i, p, models: b.0.clone(), lit, moved, passes: b.3, mvp: *vp * m });
+        }
         drop(allowed);
-        // The lamp-lit ones last in each pass: one program switch.
-        shown.sort_by_key(|s| s.2.is_some());
-        out.lamplit = shown.iter().filter(|s| s.2.is_some()).count() as u32;
+        // Draw order (indices into shown, not the entries moved): lamp-lit last in each pass (one program switch), by
+        // chunk within (fewer buffer switches); the blend pass in file order, lamp-lit last.
+        let mut order: Vec<u32> = (0..shown.len() as u32).collect();
+        order.sort_unstable_by_key(|&k| {
+            let s = &shown[k as usize];
+            ((s.lit != u16::MAX) as u32, self.models.get(s.models.start).map_or(0, |m| m.chunk) as u32, k)
+        });
+        let mut blend_order: Vec<u32> =
+            (0..shown.len() as u32).filter(|&k| shown[k as usize].passes & Pass::Blend.bit() != 0).collect();
+        blend_order.sort_unstable_by_key(|&k| ((shown[k as usize].lit != u16::MAX) as u32, k));
+        let shared = SHARED_BUFFERS.load(std::sync::atomic::Ordering::Relaxed);
+        out.select_us = t_select.elapsed().as_micros() as u32;
+        let t_passes = std::time::Instant::now();
+        out.lamplit = lits.len() as u32;
         unsafe {
             for i in 0..4 {
                 glEnableVertexAttribArray(i);
@@ -556,17 +752,16 @@ impl ZoneGpu {
             let mut prog = plain;
             // GL state already set this pass (the budget pass: vitaGL's calls cost CPU): culling, alpha reference,
             // texture.
-            let (mut cull_on, mut aref, mut bound) = (None, f32::NAN, None);
-            for (p, models, lit) in &shown {
-                let m = match pose(p.door, p.part).filter(|_| p.door != 0) {
-                    Some(local) => p.matrix * local,
-                    None => p.matrix,
-                };
-                let mvp = *vp * m;
-                let world = m;
-                // The normals' matrix: the inverse transpose of the placement's (D3D8 fixed function), scale and
-                // all: N.L / s on a placement scaled by s, as retail.
-                let nmat = Mat4::from_mat3(glam::Mat3::from_mat4(m).inverse().transpose());
+            let (mut cull_on, mut aref, mut bound, mut front, mut chunk) = (None, f32::NAN, None, None, None);
+            let ord = if pass == Pass::Blend { &blend_order } else { &order };
+            for &k in ord {
+                let s = &shown[k as usize];
+                if s.passes & pass.bit() == 0 {
+                    continue;
+                }
+                let (p, models, mvp) = (s.p, &s.models, s.mvp);
+                let lit = (s.lit != u16::MAX).then(|| &lits[s.lit as usize]);
+                let (world, nmat) = if s.moved != u16::MAX { moves[s.moved as usize] } else { (p.matrix, p.nmat) };
                 let mut set = false;
                 for m in &self.models[models.clone()] {
                     if m.pass != pass {
@@ -591,7 +786,10 @@ impl ZoneGpu {
                                 }
                             }
                             // Front faces are clockwise; a mirrored placement flips them.
-                            glFrontFace(if p.mirrored { GL_CCW } else { GL_CW });
+                            if front != Some(p.mirrored) {
+                                glFrontFace(if p.mirrored { GL_CCW } else { GL_CW });
+                                front = Some(p.mirrored);
+                            }
                             set = true;
                         }
                         if cull_on != Some(m.cull) {
@@ -610,13 +808,23 @@ impl ZoneGpu {
                             glBindTexture(GL_TEXTURE_2D, m.tex);
                             bound = Some(m.tex);
                         }
-                        glBindBuffer(GL_ARRAY_BUFFER, m.vbo);
-                        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, m.ibo);
-                        glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, STRIDE, std::ptr::null());
-                        glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, STRIDE, 12 as *const c_void);
-                        glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, STRIDE, 16 as *const c_void);
-                        glVertexAttribPointer(3, 4, GL_BYTE, GL_TRUE, STRIDE, 24 as *const c_void);
-                        glDrawElements(GL_TRIANGLES, m.count, GL_UNSIGNED_SHORT, std::ptr::null());
+                        if !shared || chunk != Some(m.chunk) {
+                            let (vbo, ibo) = self.chunks[m.chunk];
+                            glBindBuffer(GL_ARRAY_BUFFER, vbo);
+                            glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ibo);
+                            glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, STRIDE, std::ptr::null());
+                            glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, STRIDE, 12 as *const c_void);
+                            glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, STRIDE, 16 as *const c_void);
+                            glVertexAttribPointer(3, 4, GL_BYTE, GL_TRUE, STRIDE, 24 as *const c_void);
+                            chunk = Some(m.chunk);
+                        }
+                        if out.draws & 7 == 0 {
+                            let t = std::time::Instant::now();
+                            glDrawElements(GL_TRIANGLES, m.count, GL_UNSIGNED_SHORT, m.first as *const c_void);
+                            out.calls_us += t.elapsed().as_micros() as u32 * 8;
+                        } else {
+                            glDrawElements(GL_TRIANGLES, m.count, GL_UNSIGNED_SHORT, m.first as *const c_void);
+                        }
                     }
                     out.draws += 1;
                     out.tris += m.count as u32 / 3;
@@ -628,13 +836,14 @@ impl ZoneGpu {
             glDisable(GL_BLEND);
             glDepthMask(GL_TRUE);
         }
+        out.passes_us = t_passes.elapsed().as_micros() as u32;
         out
     }
 }
 
 impl Drop for ZoneGpu {
     fn drop(&mut self) {
-        let bufs: Vec<GLuint> = self.models.iter().flat_map(|m| [m.vbo, m.ibo]).collect();
+        let bufs: Vec<GLuint> = self.chunks.iter().flat_map(|&(v, i)| [v, i]).collect();
         unsafe { glDeleteBuffers(bufs.len() as GLsizei, bufs.as_ptr()) };
     }
 }

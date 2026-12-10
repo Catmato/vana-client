@@ -133,26 +133,7 @@ fn worn_elsewhere(w: &World, slot: u8, bag: u8, g: u32) -> bool {
     [1, 2].into_iter().any(|n| equipped(w, n).is_some_and(|(s, b, e)| (s, b) != (slot, bag) && group(&e) == g))
 }
 
-/// FUN_100ed650: the 6-bit name (MSB first): 0x3f or past 0x34 ends it, 0x3e is a space, 0..26 '`'..'z', 27..52
-/// 'A'..'Z'; 20 characters at most.
-pub fn ls_name(b: &[u8]) -> String {
-    let at = |i: usize| b.get(i).copied().unwrap_or(0) as u16;
-    let mut out = String::new();
-    if at(0) == 0 {
-        return out;
-    }
-    for k in 0..20 {
-        let bit = k * 6;
-        let v = ((at(bit / 8) << 8 | at(bit / 8 + 1)) >> (10 - bit % 8)) & 0x3f;
-        out.push(match v {
-            0x3e => ' ',
-            0..=0x1a => (v as u8 + 0x60) as char,
-            0x1b..=0x34 => (v as u8 + 0x26) as char,
-            _ => break,
-        });
-    }
-    out
-}
+pub use super::wire::ls_name;
 
 /// FUN_100ed590(16): letters to 1..52, anything else a space (0x3e), the end 0x3f, packed MSB first.
 pub fn ls_encode(name: &str) -> [u8; 16] {

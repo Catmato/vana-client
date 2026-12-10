@@ -11,6 +11,13 @@
 //! +5    shot                 # a screenshot (run_NNN_shot_N.png)
 //! +1    target Lucia         # target the nearest actor of that name (no view or wall test; "none" clears)
 //! +1    weather 12           # force our weather to that number (the menu's Weather page; "server" ends it)
+//! +1    weatherfx 60         # weather effects off / 25 / 50 / 60 / 75 / on / auto (the menu's Weather effects row)
+//! +1    weatherlayer on      # weather at quarter resolution on / off
+//! +1    scenery perdraw      # scenery buffers set per draw / `shared` (the debug menu's Scenery buffers row)
+//! +1    spot 3               # go to test spot 3 (vita/spots.rs; the debug menu's Test spots)
+//! +1    stats                # the status lines now, and their window starts again (a measurement per view)
+//! +1    firstperson on       # first-person view on / off (level, along our facing: with !pos, facing 0, a view
+//!                            # that repeats exactly)
 //! +1    time 18              # set our clock to that hour, running on (the menu's Time page; "server" ends it)
 //! +1    note engaged now     # a marker in the run log
 //! +40   quit                 # /logout; the app exits when the server lets us go (about 30 s)
@@ -28,6 +35,12 @@ enum Act {
     Shot,
     Target(String),
     Weather(Option<u16>),
+    WeatherFx(u8),
+    WeatherLayer(bool),
+    FirstPerson(bool),
+    Stats,
+    Scenery(bool),
+    Spot(usize),
     Time(Option<u16>),
     Note(String),
     Quit,
@@ -45,6 +58,11 @@ pub enum Out {
     Shot,
     Target(String),
     Weather(Option<u16>),
+    WeatherFx(u8),
+    WeatherLayer(bool),
+    FirstPerson(bool),
+    Stats,
+    Spot(usize),
     Time(Option<u16>),
     Quit,
 }
@@ -66,10 +84,12 @@ fn button_of(name: &str) -> Option<u32> {
         "RIGHT" => button::RIGHT,
         "DOWN" => button::DOWN,
         "LEFT" => button::LEFT,
-        "L" | "L2" | "LTRIGGER" => button::L_TRIGGER,
-        "R" | "R2" | "RTRIGGER" => button::R_TRIGGER,
-        "L1" => button::L1,
-        "R1" => button::R1,
+        "L" | "L1" | "LTRIGGER" => button::L_TRIGGER,
+        "R" | "R1" | "RTRIGGER" => button::R_TRIGGER,
+        "L2" => button::L2,
+        "R2" => button::R2,
+        "L3" => button::L3,
+        "R3" => button::R3,
         "TRIANGLE" => button::TRIANGLE,
         "CIRCLE" => button::CIRCLE,
         "CROSS" => button::CROSS,
@@ -118,6 +138,20 @@ impl Script {
                 "shot" => Some(Act::Shot),
                 "target" if !args.is_empty() => Some(Act::Target(args.to_string())),
                 "weather" if !args.is_empty() => Some(Act::Weather(args.trim().parse().ok())),
+                "weatherfx" => Some(Act::WeatherFx(match args.trim() {
+                    "off" => 0,
+                    "25" => 1,
+                    "50" => 2,
+                    "60" => 3,
+                    "75" => 4,
+                    "auto" => 6,
+                    _ => 5,
+                })),
+                "weatherlayer" => Some(Act::WeatherLayer(args.trim() != "off")),
+                "firstperson" => Some(Act::FirstPerson(args.trim() != "off")),
+                "stats" => Some(Act::Stats),
+                "spot" => args.trim().parse().ok().map(Act::Spot),
+                "scenery" => Some(Act::Scenery(args.trim() != "perdraw")),
                 "time" if !args.is_empty() => Some(Act::Time(args.trim().parse().ok())),
                 "note" => Some(Act::Note(args.to_string())),
                 "quit" => Some(Act::Quit),
@@ -147,6 +181,15 @@ impl Script {
                 Act::Shot => out.push(Out::Shot),
                 Act::Target(n) => out.push(Out::Target(n.clone())),
                 Act::Weather(w) => out.push(Out::Weather(*w)),
+                Act::WeatherFx(l) => out.push(Out::WeatherFx(*l)),
+                Act::WeatherLayer(on) => out.push(Out::WeatherLayer(*on)),
+                Act::FirstPerson(on) => out.push(Out::FirstPerson(*on)),
+                Act::Stats => out.push(Out::Stats),
+                Act::Spot(i) => out.push(Out::Spot(*i)),
+                Act::Scenery(on) => {
+                    crate::render::zone::SHARED_BUFFERS.store(*on, std::sync::atomic::Ordering::Relaxed);
+                    log::info!("scenery buffers {}", if *on { "shared" } else { "per draw" });
+                }
                 Act::Time(h) => out.push(Out::Time(*h)),
                 Act::Note(_) => {}
                 Act::Quit => out.push(Out::Quit),

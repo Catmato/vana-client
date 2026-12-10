@@ -42,10 +42,32 @@ pub const HISTORY: usize = 15;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
-    Main,
+    /// Retail's main menu (START): page 1 the commands, page 2 the rest (FUN_10140400 / FUN_1014e7b0's children).
+    Commands,
+    Social,
+    /// Status (persona / statcom2): drawn as a panel, its rows are lines (World::draw_status).
+    Status,
+    /// Config: the Vita's own settings (weather effects, quarter resolution, volumes).
+    Config,
+    /// Items (the inventory), Equipment (the 16 slots), what can go in one slot, Key Items: rows built by the world.
+    Items,
+    Equipment,
+    EquipFor(u8),
+    /// Key Items (retail's evitem, client/keyitems.rs): the categories, one category's key items, "Examine?" on a new
+    /// one, a description.
+    KeyItems,
+    KeyCat(u8),
+    KeyAsk(u16),
+    KeyDesc(u16),
+    /// Communication: the keyboard, lines sent before, and the emotes.
+    Communication,
+    /// The debug menu (the main menu's first row): the keyboard, GM commands, warps, forced weather and time, settings.
+    Debug,
     Recent,
     Gm,
     Warp,
+    /// Test spots (vita/spots.rs: the sweep's slow views).
+    Spots,
     /// Forcing the zone's weather on our side only (user request, for testing the weather's looks).
     Weather,
     /// Setting the time of day on our side only (user request, for testing the light).
@@ -80,6 +102,263 @@ pub enum Item {
     Weather(Option<u16>),
     /// Our clock set to this hour (and running on from it), None: the server's again.
     Time(Option<u16>),
+    /// Weather effects level, an index into WEATHER_LEVELS (retail's Misc. setting 0x3b is on / off: density 1 / 0;
+    /// the Vita adds 25 / 50 / 60 / 75% and Auto (by weather) for fill rate). The weather generators' particles only; the sky stays.
+    WeatherFx(u8),
+    /// The weather drawn at quarter resolution (on / off).
+    WeatherLayer(bool),
+    /// First-person view on / off (a test view: level, along our facing when turned on or placed by the server).
+    FirstPerson(bool),
+    /// A test spot (vita/spots.rs SPOTS index).
+    Spot(usize),
+    /// Scenery draws with shared buffers (render/vita/zone.rs SHARED_BUFFERS) or buffers set per draw (A/B test).
+    SceneryShared(bool),
+    /// Music (true) or sound effects volume set to this percent (VOLUMES; the game's config 10 / 9).
+    Volume(bool, u8),
+    /// Main menu rows that open what the action menu has: Magic (true) or Abilities (false) categories.
+    Cats(bool),
+    /// Current Time: the /clock line.
+    Clock,
+    /// Shutdown (retail /shutdown): out of the game, the app closes.
+    Shutdown,
+    /// A row of retail's menu not on the Vita yet (greyed; picking it says so).
+    NotYet(&'static str),
+    /// A line of a panel (Status), not a choice.
+    Line,
+    /// Use the item in (container, index).
+    UseItem(u8, u8),
+    /// An item in (container, index) that is not used here (its description shows beside the list).
+    Describe(u8, u8),
+    /// A key item: its description (after "Examine?" when it is new).
+    KeyItem(u32),
+    /// "Examine?" answered yes: marked seen (c2s 0x064), then its description.
+    MarkSeen(u16),
+    /// Equipment slot `0` gets (container, index); index 0: take it off.
+    Equip(u8, u8, u8),
+}
+
+/// The equipment slots' names (0x050 slot numbers).
+pub const SLOTS: [&str; 16] = [
+    "Main", "Sub", "Range", "Ammo", "Head", "Body", "Hands", "Legs", "Feet", "Neck", "Waist", "Ear 1", "Ear 2",
+    "Ring 1", "Ring 2", "Back",
+];
+
+/// The main menu's rows (retail's order, English labels; the client reads them from its layout files): page 1 then
+/// page 2.
+pub const COMMANDS: [&str; 12] = [
+    "Status",
+    "Equipment",
+    "Magic",
+    "Items",
+    "Abilities",
+    "Party",
+    "Trade",
+    "Search",
+    "Linkshell",
+    "Synthesis",
+    "Region Info",
+    "Map",
+];
+pub const SOCIAL: [&str; 12] = [
+    "Missions",
+    "Quests",
+    "Key Items",
+    "View House",
+    "Set Bazaar",
+    "Macro Palette",
+    "Config",
+    "Help Desk",
+    "Communication",
+    "Current Time",
+    "Shutdown",
+    "Log out",
+];
+
+/// Whether a row can be picked (the greyed rows are not).
+pub fn usable(item: &Item) -> bool {
+    !matches!(item, Item::NotYet(_) | Item::Line)
+}
+
+/// The rows Config and the debug menu share: weather effects, quarter resolution, volumes.
+fn setting_rows(c: &Ctx, v: &mut Vec<(String, Item)>) {
+    let lvl = (c.weather_fx as usize).min(WEATHER_LEVELS.len() - 1);
+    v.push((
+        format!("Weather effects: {}", level_name(lvl as u8, c.weather_auto)),
+        Item::WeatherFx(((lvl + WEATHER_LEVELS.len() - 1) % WEATHER_LEVELS.len()) as u8),
+    ));
+    v.push((
+        format!("Weather at quarter resolution: {}", if c.weather_layer { "On" } else { "Off" }),
+        Item::WeatherLayer(!c.weather_layer),
+    ));
+    if let Some((m, e)) = c.volumes {
+        v.push((format!("Music volume: {}", volume_name(m)), Item::Volume(true, next_volume(m))));
+        v.push((format!("Sound effects volume: {}", volume_name(e)), Item::Volume(false, next_volume(e))));
+    }
+}
+
+/// The volume rows' steps, cycled downward from 100.
+pub const VOLUMES: [u8; 5] = [100, 75, 50, 25, 0];
+
+/// The step after `now` (down, Off wrapping to 100).
+fn next_volume(now: u8) -> u8 {
+    let k = VOLUMES.iter().position(|&v| v <= now).unwrap_or(0);
+    VOLUMES[(k + 1) % VOLUMES.len()]
+}
+
+fn volume_name(v: u8) -> String {
+    if v == 0 { "Off".into() } else { format!("{v}%") }
+}
+
+/// The weather effects levels: label, weather density (fx Effects::weather_density; negative = Auto: by weather,
+/// `auto_density`). The last is the default.
+pub const WEATHER_LEVELS: [(&str, f32); 7] =
+    [("Off", 0.0), ("25%", 0.25), ("50%", 0.5), ("60%", 0.6), ("75%", 0.75), ("Full", 1.0), ("Auto", -1.0)];
+
+/// The Auto level's density for a weather (LSB's xi.weather number), from the user's console tests at quarter
+/// resolution (runs 063-065, 2026-12-09): rain / squall (and thunder, which rains) 75%, dust / sand storm 60%, the
+/// rest (snow and blizzards held 60 fps at Full) Full.
+pub fn auto_density(weather: u16) -> f32 {
+    match weather {
+        6 | 7 | 14 | 15 => 0.75,
+        8 | 9 => 0.6,
+        _ => 1.0,
+    }
+}
+
+/// The highest density Auto climbs to for a weather (user, console run 068: dust / sand storm at most 66%).
+pub fn auto_max(weather: u16) -> f32 {
+    match weather {
+        8 | 9 => 0.66,
+        _ => 1.0,
+    }
+}
+
+/// A level's fixed density, None for Auto.
+pub fn level_fixed(level: u8) -> Option<f32> {
+    let d = WEATHER_LEVELS[(level as usize).min(WEATHER_LEVELS.len() - 1)].1;
+    (d >= 0.0).then_some(d)
+}
+
+/// A level's name, Auto with the density it is at now.
+pub fn level_name(level: u8, auto_now: f32) -> String {
+    let (name, d) = WEATHER_LEVELS[(level as usize).min(WEATHER_LEVELS.len() - 1)];
+    if d < 0.0 { format!("{name} ({:.0}%)", auto_now * 100.0) } else { name.to_string() }
+}
+
+/// The Auto level follows the frame rate (user request, 2026-12-09): it starts at `auto_density` for the weather,
+/// and once a second, while precipitation is drawn, drops 15% when over a tenth of the frames missed 60 fps, and
+/// climbs 5% (to `auto_max`) after 5 seconds without one slow frame (console run 068 on build 096: 10% at a fifth sat
+/// at 54-57 fps; user: "more aggressive when lowering"). After a drop it waits 2 s for the fewer drops to show (old
+/// particles live on), and the climb is capped just under the level that dropped for 60 s, doubled (to 4 minutes)
+/// each time the retry after a cap fails again, so it does not climb back into the same stutter every few seconds.
+/// Frames over 250 ms (loading, hitches) are not counted, and a slow frame counts only when the GPU made it late (its
+/// end-of-frame wait over 15 ms): console run 069 cut Jugner's rain 90% -> 35% on CPU-side slow frames (combat
+/// events, a screenshot save) while the GPU wait stayed ~9 ms.
+pub struct AutoWeather {
+    pub density: f32,
+    weather: Option<u16>,
+    cap: f32,
+    cap_secs: f32,
+    /// The next cap's length, and seconds since the last cap ended (a drop soon after = a failed retry).
+    hold: f32,
+    since_cap: f32,
+    /// Windows to wait after a drop.
+    settle: u32,
+    window: f32,
+    frames: u32,
+    slow: u32,
+    good: u32,
+}
+
+impl AutoWeather {
+    const FLOOR: f32 = 0.35;
+    const DOWN: f32 = 0.15;
+    const UP: f32 = 0.05;
+    /// A frame slower than this missed vsync at 60 (16.7 ms, with slack for timer jitter).
+    const SLOW: f32 = 1.0 / 50.0;
+    /// ... and was the GPU's when its end-of-frame wait (GPU finish + vsync) was longer than this: the CPU's own
+    /// ~8 ms leaves ~9 ms of wait at 60 fps, ~25 when the GPU misses the vblank; a CPU hitch leaves little.
+    const GPU_WAIT: f32 = 0.015;
+
+    pub fn new() -> Self {
+        AutoWeather {
+            density: 1.0,
+            weather: None,
+            cap: 1.0,
+            cap_secs: 0.0,
+            hold: 60.0,
+            since_cap: f32::MAX,
+            settle: 0,
+            window: 0.0,
+            frames: 0,
+            slow: 0,
+            good: 0,
+        }
+    }
+
+    /// One frame: `dt` seconds, the last frame's end-of-frame wait `swap` (seconds), the weather shown, whether
+    /// precipitation was drawn last frame. Returns a log line when the density changed for the frame rate.
+    pub fn step(&mut self, dt: f32, swap: f32, weather: u16, precip: bool) -> Option<String> {
+        if self.weather != Some(weather) {
+            *self = AutoWeather { density: auto_density(weather), weather: Some(weather), ..AutoWeather::new() };
+        }
+        if dt > 0.25 {
+            return None;
+        }
+        self.window += dt;
+        self.frames += 1;
+        self.slow += (dt > Self::SLOW && swap > Self::GPU_WAIT) as u32;
+        if self.window < 1.0 {
+            return None;
+        }
+        let (frames, slow, secs) = (self.frames, self.slow, self.window);
+        (self.window, self.frames, self.slow) = (0.0, 0, 0);
+        if self.cap_secs > 0.0 {
+            self.cap_secs = (self.cap_secs - secs).max(0.0);
+            if self.cap_secs == 0.0 {
+                self.cap = 1.0;
+                self.since_cap = 0.0;
+            }
+        } else if self.since_cap < f32::MAX {
+            self.since_cap += secs;
+        }
+        if !precip {
+            self.good = 0;
+            return None;
+        }
+        if self.settle > 0 {
+            self.settle -= 1;
+            return None;
+        }
+        let before = self.density;
+        if slow * 10 > frames {
+            self.hold = if self.since_cap < 20.0 { (self.hold * 2.0).min(240.0) } else { 60.0 };
+            self.cap = (before - Self::UP).max(Self::FLOOR);
+            self.cap_secs = self.hold;
+            self.since_cap = f32::MAX;
+            self.density = (before - Self::DOWN).max(Self::FLOOR);
+            self.settle = 2;
+            self.good = 0;
+        } else if slow == 0 {
+            self.good += 1;
+            if self.good >= 5 {
+                self.good = 0;
+                let top = self.cap.min(auto_max(weather));
+                self.density = (before + Self::UP).min(top).max(before.min(top));
+            }
+        } else {
+            self.good = 0;
+        }
+        ((self.density - before).abs() > 1e-4).then(|| {
+            format!(
+                "weather auto: {:.0}% -> {:.0}% ({slow} of {frames} frames slow; climb capped at {:.0}% for {:.0} s)",
+                before * 100.0,
+                self.density * 100.0,
+                self.cap * 100.0,
+                self.cap_secs
+            )
+        })
+    }
 }
 
 /// LSB's xi.weather names by number (client/gm.rs WEATHER).
@@ -127,6 +406,17 @@ pub struct Ctx<'a> {
     pub weathers: &'a [u16],
     /// Our clock is set (not the server's).
     pub time_set: bool,
+    /// Weather effects level (WEATHER_LEVELS) and the quarter-resolution layer; Auto's density now.
+    pub weather_fx: u8,
+    pub weather_auto: f32,
+    pub weather_layer: bool,
+    pub first_person: bool,
+    /// Music and sound effects volumes, percent (None: no sound output, the rows are left out).
+    pub volumes: Option<(u8, u8)>,
+    /// The emote names (text command table), sorted.
+    pub emotes: &'a [String],
+    /// The Status panel's lines.
+    pub status: &'a [String],
 }
 
 impl Menu {
@@ -136,10 +426,21 @@ impl Menu {
 
     pub fn title(&self) -> &'static str {
         match self.page {
-            Page::Main => "Menu",
+            Page::Commands => "Main Menu  < 1/2 >",
+            Page::Social => "Main Menu  < 2/2 >",
+            Page::Status => "Status",
+            Page::Config => "Config",
+            Page::Items => "Items",
+            Page::Equipment => "Equipment",
+            Page::EquipFor(_) => "Equip",
+            Page::KeyItems | Page::KeyCat(_) | Page::KeyDesc(_) => "Key Items",
+            Page::KeyAsk(_) => "Examine?",
+            Page::Communication => "Communication",
+            Page::Debug => "Debug menu",
             Page::Recent => "Lines sent before",
             Page::Gm => "GM commands",
             Page::Warp => "Warp (!zone)",
+            Page::Spots => "Test spots",
             Page::Weather => "Weather (this client only)",
             Page::Time => "Time of day (this client only)",
             Page::Raise => "You are offered a raise.",
@@ -152,7 +453,66 @@ impl Menu {
     pub fn items(&self, c: &Ctx) -> Vec<(String, Item)> {
         let send = |label: &str, line: String| (label.to_string(), Item::Send(line));
         match self.page {
-            Page::Main => {
+            Page::Commands => {
+                let mut v = Vec::new();
+                // Not retail's: the debug menu, first (user; was START + SELECT).
+                v.push(("Debug menu".into(), Item::Page(Page::Debug)));
+                // Not retail's (a K.O. window there): the way home when KO'd.
+                if c.ko {
+                    v.push(("Return to home point".into(), Item::HomePoint));
+                }
+                for (k, &name) in COMMANDS.iter().enumerate() {
+                    let item = match k {
+                        0 => Item::Page(Page::Status),
+                        1 => Item::Page(Page::Equipment),
+                        3 => Item::Page(Page::Items),
+                        2 => Item::Cats(true),
+                        4 => Item::Cats(false),
+                        _ => Item::NotYet(name),
+                    };
+                    v.push((name.into(), item));
+                }
+                v
+            }
+            Page::Social => SOCIAL
+                .iter()
+                .enumerate()
+                .map(|(k, &name)| {
+                    let item = match k {
+                        2 => Item::Page(Page::KeyItems),
+                        6 => Item::Page(Page::Config),
+                        8 => Item::Page(Page::Communication),
+                        9 => Item::Clock,
+                        10 => Item::Shutdown,
+                        11 => Item::Logout,
+                        _ => Item::NotYet(name),
+                    };
+                    (name.into(), item)
+                })
+                .collect(),
+            Page::Status => c.status.iter().map(|l| (l.clone(), Item::Line)).collect(),
+            // The world builds these (World::menu_rows).
+            Page::Items
+            | Page::Equipment
+            | Page::EquipFor(_)
+            | Page::KeyItems
+            | Page::KeyCat(_)
+            | Page::KeyAsk(_)
+            | Page::KeyDesc(_) => Vec::new(),
+            Page::Config => {
+                let mut v = Vec::new();
+                setting_rows(c, &mut v);
+                v
+            }
+            Page::Communication => {
+                let mut v = vec![("Type a line...".to_string(), Item::Type)];
+                if !c.history.is_empty() {
+                    v.push(("Lines sent before".into(), Item::Page(Page::Recent)));
+                }
+                v.extend(c.emotes.iter().map(|e| (format!("/{e}"), Item::Send(format!("/{e}")))));
+                v
+            }
+            Page::Debug => {
                 let mut v = vec![("Type a line...".to_string(), Item::Type)];
                 if c.engaged {
                     v.push(("Disengage".into(), Item::Disengage));
@@ -165,8 +525,19 @@ impl Menu {
                 }
                 v.push(("GM commands".into(), Item::Page(Page::Gm)));
                 v.push(("Warp (!zone)".into(), Item::Page(Page::Warp)));
+                v.push(("Test spots (first person)".into(), Item::Page(Page::Spots)));
                 v.push(("Weather (this client only)".into(), Item::Page(Page::Weather)));
                 v.push(("Time of day (this client only)".into(), Item::Page(Page::Time)));
+                v.push((
+                    format!("First-person view: {}", if c.first_person { "On" } else { "Off" }),
+                    Item::FirstPerson(!c.first_person),
+                ));
+                let shared = crate::render::zone::SHARED_BUFFERS.load(std::sync::atomic::Ordering::Relaxed);
+                v.push((
+                    format!("Scenery buffers: {}", if shared { "Shared" } else { "Per draw" }),
+                    Item::SceneryShared(!shared),
+                ));
+                setting_rows(c, &mut v);
                 if c.ko {
                     v.push(("Return to home point".into(), Item::HomePoint));
                 } else {
@@ -194,6 +565,11 @@ impl Menu {
                 send("!time", "!time".into()),
                 send("!gmhome  (GM Home)", "!gmhome".into()),
             ],
+            Page::Spots => super::spots::SPOTS
+                .iter()
+                .enumerate()
+                .map(|(i, s)| (format!("{}  ({}, facing {})", s.0, s.1, s.5), Item::Spot(i)))
+                .collect(),
             Page::Warp => {
                 WARPS.iter().map(|&z| (format!("{}  ({z})", (c.area)(z)), Item::Send(format!("!zone {z}")))).collect()
             }
@@ -227,6 +603,25 @@ impl Menu {
     pub fn open(&mut self, page: Page) {
         self.back.push((self.page, self.cursor));
         (self.page, self.cursor) = (page, 0);
+    }
+
+    /// The main menu's other page (D-pad left / right on either), the cursor kept within its rows.
+    pub fn flip(&mut self) {
+        self.page = match self.page {
+            Page::Commands => Page::Social,
+            Page::Social => Page::Commands,
+            p => p,
+        };
+    }
+
+    /// The main menu's own pages (drawn at the right edge, as retail's).
+    pub fn is_main(&self) -> bool {
+        matches!(self.page, Page::Commands | Page::Social)
+    }
+
+    /// How many pages deep (0 = the first).
+    pub fn depth(&self) -> usize {
+        self.back.len()
     }
 
     /// CIRCLE: the page before; false when this is the first (the menu closes).

@@ -26,6 +26,7 @@ default = ["pipewire"]
 pipewire = ["cpal/pipewire"]
 
 [dependencies]
+bytemuck = { version = "1.25.2", features = ["derive"] }
 anyhow = "1.0.104"
 dirs = "7.0.0"
 encoding_rs = "0.8.42"
@@ -48,7 +49,6 @@ webpki-roots = "1.0.10"
 # The desktop's window, GPU, audio, input and UI, its tools and its mod layer: none of them builds for the PS Vita,
 # whose build (vita/build.sh) has its own platform layer (src/vita, render/vita) over vitaGL and the SCE libraries.
 [target.'cfg(not(target_os = "vita"))'.dependencies]
-bytemuck = { version = "1.25.2", features = ["derive"] }
 clap = { version = "4.6.7", features = ["derive"] }
 cpal = { version = "0.18.2", features = ["pulseaudio"] }
 # Voice chat's noise suppression (RNNoise in Rust; BSD-3-Clause).

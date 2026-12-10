@@ -230,3 +230,24 @@ pub fn emote_body(target: u32, index: u16, number: u8, mode: u8, param: u16) -> 
     b[8..10].copy_from_slice(&param.to_le_bytes());
     b
 }
+
+/// FUN_100ed650: the 6-bit name (MSB first): 0x3f or past 0x34 ends it, 0x3e is a space, 0..26 '`'..'z', 27..52
+/// 'A'..'Z'; 20 characters at most.
+pub fn ls_name(b: &[u8]) -> String {
+    let at = |i: usize| b.get(i).copied().unwrap_or(0) as u16;
+    let mut out = String::new();
+    if at(0) == 0 {
+        return out;
+    }
+    for k in 0..20 {
+        let bit = k * 6;
+        let v = ((at(bit / 8) << 8 | at(bit / 8 + 1)) >> (10 - bit % 8)) & 0x3f;
+        out.push(match v {
+            0x3e => ' ',
+            0..=0x1a => (v as u8 + 0x60) as char,
+            0x1b..=0x34 => (v as u8 + 0x26) as char,
+            _ => break,
+        });
+    }
+    out
+}

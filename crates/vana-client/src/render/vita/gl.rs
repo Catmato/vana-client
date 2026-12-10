@@ -21,6 +21,11 @@ pub const GL_COLOR_BUFFER_BIT: GLbitfield = 0x4000;
 
 pub const GL_TRIANGLES: GLenum = 0x0004;
 pub const GL_LEQUAL: GLenum = 0x0203;
+pub const GL_ZERO: GLenum = 0;
+pub const GL_ONE: GLenum = 1;
+pub const GL_DST_COLOR: GLenum = 0x0306;
+pub const GL_FUNC_ADD: GLenum = 0x8006;
+pub const GL_FUNC_REVERSE_SUBTRACT: GLenum = 0x800B;
 pub const GL_SRC_ALPHA: GLenum = 0x0302;
 pub const GL_ONE_MINUS_SRC_ALPHA: GLenum = 0x0303;
 pub const GL_CW: GLenum = 0x0900;
@@ -37,6 +42,10 @@ pub const GL_FLOAT: GLenum = 0x1406;
 pub const GL_RGBA: GLenum = 0x1908;
 pub const GL_LINEAR: GLint = 0x2601;
 pub const GL_REPEAT: GLint = 0x2901;
+pub const GL_CLAMP_TO_EDGE: GLint = 0x812F;
+pub const GL_FRAMEBUFFER: GLenum = 0x8D40;
+pub const GL_COLOR_ATTACHMENT0: GLenum = 0x8CE0;
+pub const GL_FRAMEBUFFER_COMPLETE: GLenum = 0x8CD5;
 pub const GL_TEXTURE_MAG_FILTER: GLenum = 0x2800;
 pub const GL_TEXTURE_MIN_FILTER: GLenum = 0x2801;
 pub const GL_TEXTURE_WRAP_S: GLenum = 0x2802;
@@ -90,6 +99,12 @@ unsafe extern "C" {
     pub fn glDepthFunc(func: GLenum);
     pub fn glDepthMask(flag: GLboolean);
     pub fn glBlendFunc(s: GLenum, d: GLenum);
+    pub fn glBlendFuncSeparate(s_rgb: GLenum, d_rgb: GLenum, s_a: GLenum, d_a: GLenum);
+    pub fn glGenFramebuffers(n: GLsizei, fbs: *mut GLuint);
+    pub fn glDeleteFramebuffers(n: GLsizei, fbs: *const GLuint);
+    pub fn glBindFramebuffer(target: GLenum, fb: GLuint);
+    pub fn glFramebufferTexture2D(target: GLenum, attachment: GLenum, textarget: GLenum, tex: GLuint, level: GLint);
+    pub fn glCheckFramebufferStatus(target: GLenum) -> GLenum;
     pub fn glCullFace(mode: GLenum);
     pub fn glFrontFace(mode: GLenum);
 
@@ -156,4 +171,6 @@ unsafe extern "C" {
         offset: *const c_void,
     );
     pub fn glDrawElements(mode: GLenum, count: GLsizei, kind: GLenum, offset: *const c_void);
+    pub fn glDrawArrays(mode: GLenum, first: GLint, count: GLsizei);
+    pub fn glBlendEquation(mode: GLenum);
 }
