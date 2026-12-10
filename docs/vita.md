@@ -24,7 +24,7 @@ to NPCs and enter towns' interiors, with music, sound and most effects.
    [releases page](https://github.com/Catmato/vana-client/releases) and install it with VitaShell (copy it to the
    console, open it, confirm). The app's title id is `VANACLI01`.
 2. Copy the whole `FINAL FANTASY XI` folder from the PC to `ux0:data/vana-client/FINAL FANTASY XI` (VitaShell's
-   FTP server or a USB connection; it is ~13.6 GB with the sound folders, so FTP takes several hours). The client looks for
+   FTP server or a USB connection; it is ~13.6 GB, so FTP takes several hours). The client looks for
    `ux0:data/vana-client/FINAL FANTASY XI/VTABLE.DAT`.
 3. Create `ux0:data/vana-client/vita.txt` with your server and login, one `key=value` a line:
 
