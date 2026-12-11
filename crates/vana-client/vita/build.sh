@@ -38,6 +38,27 @@ if [ ! -f "$ring_vita/.patched" ]; then
     touch "$ring_vita/.patched"
 fi
 
+# Lua 5.4 for mlua (Cargo.toml's Vita mlua has no "vendored": lua-src refuses targets it doesn't know). The sources
+# are lua-src's own copy, compiled as it would for any other target (LUA_COMPAT_5_3, LUA_UCID, no OS defines: ANSI C
+# only), into a static library mlua-sys links through LUA_LIB / LUA_LIB_NAME / LUA_LINK.
+lua_src=$(ls -d "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/lua-src-*/lua-5.4.* 2>/dev/null | sort -V | tail -1 || true)
+if [ -z "$lua_src" ]; then
+    (cd "$workspace" && cargo fetch)
+    lua_src=$(ls -d "${CARGO_HOME:-$HOME/.cargo}"/registry/src/*/lua-src-*/lua-5.4.* | sort -V | tail -1)
+fi
+lua_vita=$(dirname "$CARGO_TARGET_DIR")/$(basename "$lua_src")-vita
+if [ ! -f "$lua_vita/liblua54.a" ]; then
+    rm -rf "$lua_vita.tmp"
+    mkdir -p "$lua_vita.tmp"
+    for c in "$lua_src"/*.c; do
+        arm-vita-eabi-gcc -O2 -fno-common -DLUA_COMPAT_5_3 -DLUA_UCID -I"$lua_src" -c "$c"             -o "$lua_vita.tmp/$(basename "${c%.c}").o"
+    done
+    arm-vita-eabi-ar rcs "$lua_vita.tmp/liblua54.a" "$lua_vita.tmp"/*.o
+    rm -rf "$lua_vita"
+    mv "$lua_vita.tmp" "$lua_vita"
+fi
+export LUA_LIB=$lua_vita LUA_LIB_NAME=lua54 LUA_LINK=static
+
 cp "$workspace/Cargo.lock" "$CARGO_TARGET_DIR.Cargo.lock"
 trap 'cp "$CARGO_TARGET_DIR.Cargo.lock" "$workspace/Cargo.lock"' EXIT
 cd "$crate"

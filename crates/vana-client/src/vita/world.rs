@@ -27,6 +27,7 @@ use super::chat::Log;
 use super::event::{self, Event};
 use super::lamps::{self, Lamp};
 use super::menu::{self, Item, Menu, Page};
+use super::script;
 use super::sys::{self, Ime, Pad, button};
 use crate::client::ground::{self, Ground};
 use crate::client::myroom;
@@ -45,7 +46,7 @@ use crate::render::{self, SkinMesh};
 use anyhow::{Context, Result, bail};
 use glam::{Mat4, Vec3};
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -60,6 +61,15 @@ fn ambient_rs(a: Vec3) -> [f32; 3] {
 const LOADING: [f32; 3] = [0.08, 0.08, 0.12];
 /// Characters further than this are not posed or drawn.
 const CHAR_FAR: f32 = 80.0;
+/// The most other characters drawn (debug menu "Characters drawn"; 0 = all): the nearest in view, our target and
+/// battle target always. Their motions run whether drawn or not. Characters cost ~0.5-0.8 ms each on the console
+/// (Norg, 20 drawn: 13.4 ms, run 086); the XI on Anything 3DS client draws the 60 nearest, as retail leaves out
+/// some of a crowd.
+pub static CHAR_CAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(30);
+/// Point lights (lamps) on scenery and characters; off only to measure their cost (script `test.set("lamps", "off")`).
+pub static LAMPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// The cap's choices, cycled by the menu row (0 = all).
+pub const CHAR_CAPS: [usize; 5] = [0, 40, 30, 20, 15];
 
 /// How often a character drawn at distance `d` is posed again (frames): every frame near, every 2nd beyond
 /// POSE_MID, every 3rd beyond POSE_FAR (anyone engaged and our targets: every frame, draw_actors). The budget
@@ -67,7 +77,7 @@ const CHAR_FAR: f32 = 80.0;
 /// run 045 with 073's 12 / 25: 1.6). The motion still advances every frame and the body still moves and turns
 /// every frame; only the limbs update less often. User, run 046 (073): a Damselfly's wings beat near the frame
 /// rate, so posing every 2nd / 3rd frame slowed the flutter (aliasing: expected, an observation); 12 yalms was too close for players
-/// fighting near us: now 25 / 40.
+/// fighting near us: then 25 / 40 (see POSE_MID).
 fn pose_every(d: f32) -> u32 {
     if d < POSE_MID {
         1
@@ -77,7 +87,10 @@ fn pose_every(d: f32) -> u32 {
         3
     }
 }
-const POSE_MID: f32 = 25.0;
+/// 12 again since build 143 (25 from 074 to 142): anyone engaged and our targets are posed every frame at any
+/// distance (074 added that with the 25 / 40), which covers the fighting players of run 046; the XI on Anything 3DS
+/// client poses past 10 every second frame. Norg's 16 characters: posing ~4 ms on the console (run 091).
+const POSE_MID: f32 = 12.0;
 const POSE_FAR: f32 = 40.0;
 /// A remote actor this far from where it is drawn jumps there.
 const SNAP: f32 = 20.0;
@@ -99,6 +112,21 @@ const NPC_GREEN: [u8; 4] = [150, 240, 150, 255];
 
 /// Job abbreviations by job id (the 0x061 main / sub job).
 use crate::client::items::JOBS;
+
+/// How long after the first frame in the world autotest.lua starts (World::run_script).
+const AUTO_LUA_DELAY: Duration = Duration::from_secs(5);
+/// What a script sends the server, one at a time SEND_GAP apart: a typed line, or a test spot (its `!pos`).
+enum ScriptSend {
+    Line(String),
+    Spot(usize),
+}
+
+/// The least time between a script's typed lines (World.script_sends).
+const SEND_GAP: Duration = Duration::from_millis(1000);
+
+/// The game side of the Lua API (vita/script.rs runs the scripts).
+#[path = "script_api.rs"]
+mod script_api;
 
 /// A look, loaded: what posing needs, its GPU side, and its region chunks by motion name.
 struct Model {
@@ -272,6 +300,51 @@ fn load_set(index: &DatIndex, ids: &[u32]) -> Result<MotionSet> {
         set.schedulers.extend(f.schedulers);
     }
     Ok(set)
+}
+
+/// The main loop's step (watchdog): set as each part of a frame starts; FRAMES counts finished frames.
+static PHASE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+const PHASES: [&str; 11] = [
+    "starting",
+    "network events",
+    "update and input",
+    "effects tick",
+    "effects element update",
+    "weather / near layer",
+    "scenery draw",
+    "characters",
+    "effects draw",
+    "HUD",
+    "frame end (swap)",
+];
+fn phase(p: usize) {
+    PHASE.store(p, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// A thread (cores 1-2) that logs where the main thread is when it has not finished a frame for 3 s, again at 10 and
+/// 30 s (console run 093: build 146 froze a few frames after zone-in with nothing in the log to say where). Zone
+/// loads take that long too: those name "network events".
+fn spawn_watchdog() {
+    let _ = std::thread::Builder::new().name("watchdog".into()).stack_size(32 << 10).spawn(|| {
+        super::sys::pin("watchdog", 0b110);
+        let (mut last, mut since, mut told) = (u32::MAX, Instant::now(), 0usize);
+        loop {
+            std::thread::sleep(Duration::from_millis(500));
+            let f = FRAMES.load(std::sync::atomic::Ordering::Relaxed);
+            if f != last {
+                (last, since, told) = (f, Instant::now(), 0);
+                continue;
+            }
+            let secs = since.elapsed().as_secs();
+            let marks = [3u64, 10, 30];
+            if told < marks.len() && secs >= marks[told] {
+                told += 1;
+                let p = PHASES.get(PHASE.load(std::sync::atomic::Ordering::Relaxed)).copied().unwrap_or("?");
+                log::warn!("watchdog: no frame finished for {secs} s (frame {f}); the main thread is in: {p}");
+            }
+        }
+    });
 }
 
 /// A thread that drops what it is sent (cores 1-2): big frees off the main thread.
@@ -1076,6 +1149,17 @@ struct Actor {
     remain: f32,
     counter: u16,
     moved: f32,
+    /// 0x00E's look kind (@0x30 & 7): 2..4 doors, lifts, ships (no `init`).
+    look_kind: u8,
+    /// client/mod.rs Entity.sub: the sub-animation wanted (0x00E), applied (8 = none yet) and the model's (+0x8a5);
+    /// the applied one before its last change; the server's sub-animation flag (+0x130 bit 2).
+    sub: [u8; 3],
+    sub_prev: u8,
+    sub_flag: bool,
+    /// The model's `init` ran (+0x128 bit 29), and its file's 0x1000 generators are off (+0x130 bit 1, op 0x9a; the
+    /// Synergy Furnaces' `ids0` sets it while idle: console run 099 shot 11, their glows always on before).
+    init_done: bool,
+    gens_off: bool,
 }
 
 /// Our own character: the physics position (30 Hz steps), the one before, the time into the next step.
@@ -1151,6 +1235,11 @@ fn draw_list(hud: &mut Hud, title: &str, rows: &[(String, [u8; 4])], cursor: usi
 /// A character as the effects see it (client/mod.rs FxActors' actor branches): its model and battle set, where it
 /// stands, and this frame's pose (`posed`, model space; empty before its first draw).
 struct FxChar<'a> {
+    /// The model's sub-animation and the applied one before its last change (Actor.sub[2] / sub_prev), and its
+    /// file's 0x1000 generators off (Actor.gens_off).
+    sub: u8,
+    sub_prev: Option<u8>,
+    gens_off: bool,
     model: Rc<Model>,
     set: Option<Rc<MotionSet>>,
     pos: Vec3,
@@ -1304,7 +1393,16 @@ impl crate::fx::Actors for FxWorld<'_> {
     }
 
     fn model_gens_off(&self, id: u32) -> bool {
-        self.ship(id).is_some_and(|s| s.5)
+        self.ship(id).is_some_and(|s| s.5) || self.chars.get(&id).is_some_and(|c| c.gens_off)
+    }
+
+    fn sub_anim(&self, id: u32) -> u8 {
+        self.chars.get(&id).map_or(0, |c| c.sub)
+    }
+
+    // We are an entity in retail too; ours never has a sub-animation change, so its previous stays 8.
+    fn sub_prev(&self, id: u32) -> Option<u8> {
+        if id == self.me { Some(8) } else { self.chars.get(&id).and_then(|c| c.sub_prev) }
     }
 
     /// Anim::swing's pool (combat.rs swing_patterns without the strafe quarters).
@@ -1638,6 +1736,51 @@ fn short_debug(v: &impl std::fmt::Debug, max: usize) -> String {
 /// A frame this long or longer is logged as a hitch.
 const HITCH: Duration = Duration::from_millis(50);
 
+/// Which frames the hitch line is written for: HITCH or more AND over HITCH_JUMP x the median of the last HITCH_SPAN
+/// frames (a frame out of step with its neighbours, not every frame of a slow view: console run 109 wrote 1,660 lines
+/// for 16-20 fps views, every frame over 50 ms), at most one each HITCH_GAP; the frames passed over since are counted.
+const HITCH_JUMP: f32 = 2.0;
+const HITCH_SPAN: usize = 31;
+const HITCH_GAP: Duration = Duration::from_millis(500);
+
+/// Frames a shot line averages (the ones before the shot).
+const SHOT_SPAN: usize = 30;
+
+#[derive(Default)]
+struct HitchLog {
+    recent: std::collections::VecDeque<f32>,
+    last: Option<Instant>,
+    passed: u32,
+}
+
+impl HitchLog {
+    /// Takes the frame's time; Some(text to append to the line) when this frame gets a hitch line.
+    fn frame(&mut self, took: Duration) -> Option<String> {
+        let ms = took.as_secs_f32() * 1000.0;
+        let mut sorted: Vec<f32> = self.recent.iter().copied().collect();
+        sorted.sort_by(f32::total_cmp);
+        let median = sorted.get(sorted.len() / 2).copied().unwrap_or(0.0);
+        if self.recent.len() == HITCH_SPAN {
+            self.recent.pop_front();
+        }
+        self.recent.push_back(ms);
+        if took < HITCH || ms < median * HITCH_JUMP {
+            return None;
+        }
+        if self.last.is_some_and(|t| t.elapsed() < HITCH_GAP) {
+            self.passed += 1;
+            return None;
+        }
+        self.last = Some(Instant::now());
+        let quiet = std::mem::take(&mut self.passed);
+        Some(if quiet > 0 {
+            format!(" ({quiet} more over {HITCH_JUMP} x the median {median:.1} ms not written since)")
+        } else {
+            format!(" (median of the last frames {median:.1} ms)")
+        })
+    }
+}
+
 #[derive(Default)]
 struct Stats {
     frames: u32,
@@ -1794,11 +1937,23 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         drawn_looks: Default::default(),
         pose_frame: 0,
         pose_skipped: 0,
+        chars_capped: 0,
         plate_sight: HashMap::new(),
         plate_frame: 0,
         places,
         areas,
         my_name: String::new(),
+        script: None,
+        remote: super::remote::Server::start()
+            .and_then(|srv| script::Host::remote(script_api::install).map(|h| (srv, h))),
+        script_start: None,
+        script_chat: Vec::new(),
+        script_zone: None,
+        script_list: Vec::new(),
+        auto_lua_tried: false,
+        auto_lua_at: None,
+        script_sends: VecDeque::new(),
+        script_sent: None,
         vitals: None,
         jobs: None,
         stats: None,
@@ -1844,7 +1999,6 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         fx_gl,
         fx_sum: [0; 5],
         weather_fx: 6,
-        weather_layer: true,
         first_person: false,
         fp_look: (0.0, 0.0),
         fp_height: 1.5,
@@ -1891,8 +2045,13 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
     let mut last = Instant::now();
     let mut stats = Stats::default();
     let mut stats_at = Instant::now();
-    let mut shots = 0;
+    spawn_watchdog();
     let mut select_was = false;
+    // The hitch log's view of the recent frames (HitchLog).
+    let mut hitch_log = HitchLog::default();
+    // The last SHOT_SPAN frames (time, then the six parts in ms), for the shot lines: a shot's own frame waits on its
+    // read-back (swap 65-110 ms on the console, run 111), so it says nothing about the view.
+    let mut before_shot: std::collections::VecDeque<[f32; 7]> = std::collections::VecDeque::new();
     // An unattended run's script (vita/autotest.rs), if its file is there.
     let mut script = super::autotest::Script::load(&Path::new(super::ROOT).join("autotest.txt"));
     let mut script_out = Vec::new();
@@ -1903,6 +2062,8 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         last = now;
         w.hitch = Hitch::default();
         let t = Instant::now();
+        FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        phase(1);
         // The network's news.
         loop {
             match w.net.events.try_recv() {
@@ -1938,31 +2099,8 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
             w.draw_waiting();
             continue;
         }
-        let mut shot_now = false;
-        let pad = match script.as_mut() {
-            Some(s) => {
-                let pad = s.frame(pad, &mut script_out);
-                for o in script_out.drain(..) {
-                    match o {
-                        super::autotest::Out::Type(l) => w.send_line(&l),
-                        super::autotest::Out::Shot => shot_now = true,
-                        super::autotest::Out::Target(n) => w.target_named(&n),
-                        super::autotest::Out::Weather(x) => w.force_weather(x),
-                        super::autotest::Out::WeatherFx(l) => w.set_weather_fx(Some(l), None),
-                        super::autotest::Out::WeatherLayer(on) => w.set_weather_fx(None, Some(on)),
-                        super::autotest::Out::FirstPerson(on) => w.set_first_person(on),
-                        super::autotest::Out::Stats => w.stats_now = true,
-                        super::autotest::Out::Spot(i) => w.go_to_spot(i),
-                        super::autotest::Out::Time(h) => w.set_time(h),
-                        // A real /logout, so the server lets the character go (closing at once left it logged
-                        // in for minutes); the app ends when the logout completes, as for the menu's.
-                        super::autotest::Out::Quit => w.send_line("/logout"),
-                    }
-                }
-                pad
-            }
-            None => pad,
-        };
+        let mut shot_now: Vec<u32> = Vec::new();
+        let pad = w.run_script(pad, &mut script, &mut script_out, &mut shot_now);
         w.move_me(&pad, dt);
         let t = Instant::now();
         w.update_sub_area();
@@ -1982,7 +2120,9 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         let fov = w.fov(s.fov);
         let vp = proj(far, fov) * view;
         w.update_points(&view);
+        phase(3);
         w.tick_effects(&view, eye, dt, fov);
+        phase(2);
         let t_audio = Instant::now();
         w.update_audio(dt);
         w.input_parts[2] += t_audio.elapsed();
@@ -1990,8 +2130,31 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         w.buttons(&pad, &vp, eye);
         w.run_event(dt);
         let t_input = Instant::now();
-        let layer = w.weather_layer && w.fx_gl.draw_layer(&w.effects, &proj(far, fov), w.atmos.fog, w.atmos.fog_range);
+        phase(5);
+        let near = crate::render::effects::NEAR_LAYER.load(std::sync::atomic::Ordering::Relaxed);
+        // The weather always goes to the layer in weathers that fall or blow (user, 2026-12-11: the toggle removed).
+        let layer = {
+            // A point of a glow (view space) in sight: the zone's collision meets nothing on the way nearer than
+            // `near` (EffectsGl::pick_glows).
+            let to_world = view.inverse();
+            let ground = w.zone.as_ref().map(|z| &z.ground);
+            let seen = |at: Vec3, near: f32| {
+                let p = to_world.transform_point3(at);
+                let mut none = u32::MAX;
+                ground.is_none_or(|g| !g.sight_blocked(eye, p, (p - eye).length() - near, &mut none))
+            };
+            w.fx_gl.draw_layer(
+                &w.effects,
+                &proj(far, fov),
+                w.atmos.fog,
+                w.atmos.fog_range,
+                super::menu::layer_weather(w.shown_weather()),
+                near,
+                &seen,
+            )
+        };
         render::begin_frame(w.atmos.clear);
+        phase(6);
         if let Some(rings) = &w.atmos.sky {
             sky.draw(&vp, eye, far * 0.9, rings);
         }
@@ -2034,24 +2197,34 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         }
         w.ships.draw(&progs, &vp, eye, &w.atmos, &w.points, &mut drawn);
         let t_zone = Instant::now();
+        if layer {
+            w.fx_gl.composite_early();
+        }
+        phase(7);
         let (d, n) = w.draw_actors(&chars, &vp, eye, dt, &mut rows);
+        phase(8);
         w.fx_gl.draw(&w.effects, &proj(far, fov), w.atmos.fog, w.atmos.fog_range, layer);
         let fs = w.fx_gl.stats;
         for (k, v) in [fs.update_us, fs.draw_us, fs.drawn as u64, fs.particles as u64, 1].into_iter().enumerate() {
             w.fx_sum[k] += v;
         }
         let t_actors = Instant::now();
+        phase(9);
         w.draw_hud(&vp, eye);
         let t_hud = Instant::now();
         let cpu = cpu_start.elapsed();
         let select = pad.held(button::SELECT);
         // SELECT: a screenshot at its release.
-        if (!select && select_was) || shot_now {
-            shots += 1;
-            render::screenshot(&super::run_file(&format!("shot_{shots}.png")));
+        if !select && select_was {
+            shot_now.push(super::next_shot());
+        }
+        // Each number asked for this frame gets this frame.
+        for &n in &shot_now {
+            render::screenshot(&super::run_file(&format!("shot_{n}.png")));
         }
         select_was = select;
         let t_swap = Instant::now();
+        phase(10);
         render::end_frame(w.ime.is_some());
         let marks = [now, cpu_start, t_input, t_zone, t_actors, t_hud, t_swap, Instant::now()];
         w.last_swap = (marks[7] - marks[6]).as_secs_f32();
@@ -2062,7 +2235,66 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         }
 
         let took = now.elapsed();
-        if took >= HITCH {
+        w.fx_gl.glow_frame(took.as_secs_f32() * 1000.0);
+        // The frames before a shot, for reading a screenshot later (user: the 10 s status lines only bracket it).
+        let ms = |a: Instant, b: Instant| (b - a).as_secs_f32() * 1000.0;
+        for &n in &shot_now {
+            let k = before_shot.len().max(1) as f32;
+            let mut sum = [0.0f32; 7];
+            for f in &before_shot {
+                for (s, v) in sum.iter_mut().zip(f) {
+                    *s += v;
+                }
+            }
+            let p: Vec<String> = (0..6).map(|i| format!("{} {:.1}", PARTS[i], sum[i + 1] / k)).collect();
+            let worst = before_shot.iter().map(|f| f[0]).fold(0.0, f32::max);
+            log::info!(
+                "shot {n}: the {} frames before it {:.1} ms a frame ({:.0} fps; worst {:.1}; {}); {}",
+                before_shot.len(),
+                sum[0] / k,
+                1000.0 * k / sum[0].max(1e-3),
+                worst,
+                p.join(", "),
+                w.shot_state()
+            );
+        }
+        if w.script.is_some() || w.remote.is_some() {
+            let ms = |a: Instant, b: Instant| (b - a).as_secs_f32() * 1000.0;
+            let mut parts = [0.0; 6];
+            for (k, p) in parts.iter_mut().enumerate() {
+                *p = if k == 5 { ms(marks[6], marks[7]) } else { ms(marks[k], marks[k + 1]) };
+            }
+            let sample = script::Sample {
+                ms: took.as_secs_f32() * 1000.0,
+                parts,
+                cpu: cpu.as_secs_f32() * 1000.0,
+                fx_update: fs.update_us as f32 / 1000.0,
+                fx_draw: fs.draw_us as f32 / 1000.0,
+                fx_drawn: fs.drawn as u32,
+                particles: fs.particles as u32,
+                draws: (drawn.draws + d) as u32,
+                chars: n as u32,
+                placed: drawn.placed as u32,
+            };
+            let busy = w.models.values().any(|m| matches!(m, Slot::Loading));
+            if let Some(h) = w.script.as_mut() {
+                h.sample(sample, busy);
+            }
+            if let Some((_, h)) = w.remote.as_mut() {
+                h.sample(sample, busy);
+            }
+        }
+        if shot_now.is_empty() {
+            let mut f = [took.as_secs_f32() * 1000.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+            for k in 0..6 {
+                f[k + 1] = ms(marks[k], marks[if k == 5 { 7 } else { k + 1 }]);
+            }
+            if before_shot.len() == SHOT_SPAN {
+                before_shot.pop_front();
+            }
+            before_shot.push_back(f);
+        }
+        if let Some(quiet) = hitch_log.frame(took) {
             let ms = |d: Duration| d.as_secs_f64() * 1000.0;
             let h = &w.hitch;
             let up = h.upload.as_ref().map_or("none".to_string(), |(k, d, n, px)| {
@@ -2075,7 +2307,7 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
                 })
                 .collect();
             log::info!(
-                "hitch: {:.1} ms: {}; net {} events {:.1} ms (slowest {:.1} ms: {}), loaded {:.1} ms (sets {}, upload {up}), sub-area {:.1} ms, others {:.1} ms, {} looks drawn first time; {} actors",
+                "hitch: {:.1} ms: {}; net {} events {:.1} ms (slowest {:.1} ms: {}), loaded {:.1} ms (sets {}, upload {up}), sub-area {:.1} ms, others {:.1} ms, {} looks drawn first time; {} actors{quiet}",
                 ms(took),
                 p.join(", "),
                 h.net.0,
@@ -2156,6 +2388,22 @@ fn new_effects(index: &Arc<DatIndex>, keys: &Arc<Keys>) -> crate::fx::Effects {
 }
 
 struct World {
+    /// The Lua script running (vita/script.rs), one asked for by the menu or `/lua run` (started by the loop), the
+    /// chat lines since its last slice (its chat_message events), the zone it last saw (zone_change), the scripts
+    /// folder as the menu lists it, and whether autotest.lua was looked for.
+    script: Option<script::Host>,
+    /// The remote control (vita/remote.rs; only with remote.txt) and its own script host.
+    remote: Option<(super::remote::Server, script::Host)>,
+    script_start: Option<String>,
+    script_chat: Vec<String>,
+    script_zone: Option<u16>,
+    script_list: Vec<String>,
+    auto_lua_tried: bool,
+    auto_lua_at: Option<Instant>,
+    /// A script's typed lines wait here and go out SEND_GAP apart: two GM commands in one outgoing packet ran only the
+    /// first on LSB (emulator runs 224-225: `!godmode` then `!zone 104` in the same frame, no zone change).
+    script_sends: VecDeque<ScriptSend>,
+    script_sent: Option<Instant>,
     /// Music and sound effects (None: no output, the game runs silent), and the zone's music choice.
     audio: Option<crate::audio::Audio>,
     music: crate::audio::ZoneMusic,
@@ -2237,6 +2485,8 @@ struct World {
     /// draw_actors' frame count (pose_every's spread) and the poses reused since the last report.
     pose_frame: u32,
     pose_skipped: u64,
+    /// Characters left out by CHAR_CAP last frame.
+    chars_capped: usize,
     /// Models drawn at least once, by address (Hitch.first_drawn).
     drawn_looks: std::collections::HashSet<usize>,
     /// Name plates: each actor's last line-of-sight answer (hidden behind the zone), and the HUD's frame count that
@@ -2326,9 +2576,8 @@ struct World {
     fx_gl: crate::render::effects::EffectsGl,
     fx_sum: [u64; 5],
     /// Weather effects level (the START menu; menu::WEATHER_LEVELS: retail's Misc. setting 0x3b is density 1 / 0)
-    /// and the weather drawn at quarter resolution (EffectsGl's layer). Per session.
+    /// Per session. (The weather is always drawn at quarter resolution in weathers that fall or blow.)
     weather_fx: u8,
-    weather_layer: bool,
     /// First-person view (client/camera.rs first_person: L3, the debug menu, script `firstperson`): the eye at our
     /// head, turned with our facing, so !pos (facing 0) gives the same view each time (user, 2026-12-09).
     first_person: bool,
@@ -2709,7 +2958,19 @@ impl World {
                     remain: 0.0,
                     counter: u.counter,
                     moved: 0.0,
+                    look_kind: u.look_kind,
+                    sub: [0, 8, 0],
+                    sub_prev: 8,
+                    sub_flag: false,
+                    init_done: false,
+                    gens_off: false,
                 });
+                if let Some(s) = u.sub_anim {
+                    a.sub[0] = s;
+                }
+                if let Some(f) = u.sub_flag {
+                    a.sub_flag = f;
+                }
                 a.index = u.index;
                 if let Some(h) = u.hpp {
                     a.hpp = h;
@@ -3413,11 +3674,13 @@ impl World {
             time_set: self.time_offset.is_some(),
             weather_fx: self.weather_fx,
             weather_auto: self.weather_auto.density,
-            weather_layer: self.weather_layer,
             first_person: self.first_person,
             volumes: self.audio.as_ref().map(|_| self.volumes),
             emotes: &self.emote_list,
             status: &if m.page == Page::Status { self.status_lines() } else { Vec::new() },
+            scripts: &self.script_list,
+            script_running: self.script.as_ref().map(|h| h.name.as_str()),
+            remote: self.remote.is_some(),
         })
     }
 
@@ -3467,7 +3730,12 @@ impl World {
         }
         let Some((_, item)) = rows.get(m.cursor).cloned() else { return };
         match item {
-            Item::Page(p) => m.open(p),
+            Item::Page(p) => {
+                m.open(p);
+                if p == Page::Scripts {
+                    self.script_list = script::list();
+                }
+            }
             Item::Line => {}
             Item::NotYet(name) => {
                 self.refused = true;
@@ -3578,11 +3846,7 @@ impl World {
             }
             Item::WeatherFx(l) => {
                 self.menu = None;
-                self.set_weather_fx(Some(l), None);
-            }
-            Item::WeatherLayer(on) => {
-                self.menu = None;
-                self.set_weather_fx(None, Some(on));
+                self.set_weather_fx(l);
             }
             Item::FirstPerson(on) => {
                 self.menu = None;
@@ -3591,6 +3855,43 @@ impl World {
             Item::Spot(i) => {
                 self.menu = None;
                 self.go_to_spot(i);
+            }
+            Item::RunScript(name) => {
+                self.menu = None;
+                self.script_start = Some(name);
+            }
+            Item::RemoteOff => {
+                self.menu = None;
+                if let Some((srv, _)) = self.remote.take() {
+                    srv.close();
+                }
+            }
+            Item::StopScript => {
+                self.menu = None;
+                if let Some(h) = self.script.as_mut() {
+                    h.end("stopped from the menu");
+                }
+            }
+            // The menu stays open (the row shows the new value): cycle on.
+            Item::CharCap(c) => {
+                CHAR_CAP.store(c, std::sync::atomic::Ordering::Relaxed);
+                log::info!("characters drawn: {}", if c == 0 { "all".to_string() } else { format!("nearest {c}") });
+            }
+            Item::FxBudget(b) => {
+                crate::render::effects::FX_BUDGET.store(b, std::sync::atomic::Ordering::Relaxed);
+                log::info!("effects budget: {}", if b == 0 { "none".to_string() } else { format!("{b} elements") });
+            }
+            Item::FxThreads(t) => {
+                crate::render::effects::FX_THREADS.store(t, std::sync::atomic::Ordering::Relaxed);
+                log::info!("effects update threads: {t}");
+            }
+            Item::WallCheck(on) => {
+                crate::render::effects::WALL_CHECK.store(on, std::sync::atomic::Ordering::Relaxed);
+                log::info!("effects behind walls left out: {}", if on { "on" } else { "off" });
+            }
+            Item::NearLayer(on) => {
+                crate::render::effects::NEAR_LAYER.store(on, std::sync::atomic::Ordering::Relaxed);
+                log::info!("near effects at quarter resolution {}", if on { "on" } else { "off" });
             }
             Item::SceneryShared(on) => {
                 self.menu = None;
@@ -3612,19 +3913,10 @@ impl World {
         }
     }
 
-    /// The weather effects level and / or the quarter-resolution layer (menu and scripts).
-    fn set_weather_fx(&mut self, level: Option<u8>, layer: Option<bool>) {
-        if let Some(l) = level {
-            self.weather_fx = l.min(super::menu::WEATHER_LEVELS.len() as u8 - 1);
-        }
-        if let Some(on) = layer {
-            self.weather_layer = on;
-        }
-        log::info!(
-            "weather effects {}, quarter resolution {}",
-            super::menu::level_name(self.weather_fx, self.weather_auto.density),
-            if self.weather_layer { "on" } else { "off" }
-        );
+    /// The weather effects level (menu and scripts).
+    fn set_weather_fx(&mut self, level: u8) {
+        self.weather_fx = level.min(super::menu::WEATHER_LEVELS.len() as u8 - 1);
+        log::info!("weather effects {}", super::menu::level_name(self.weather_fx, self.weather_auto.density));
     }
 
     /// Our weather forced (menu, user request: testing the looks), or the server's again: blended in over
@@ -3657,6 +3949,9 @@ impl World {
     fn update_points(&mut self, view: &Mat4) {
         let day = self.vana_minute() / 1440.0;
         self.points.clear();
+        if !LAMPS.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
         let Some(z) = &self.zone else { return };
         for l in z.lamps.iter().chain(z.sub.iter().flat_map(|s| s.lamps.iter())) {
             if let Some(p) = l.light(day, view) {
@@ -3685,7 +3980,9 @@ impl World {
             moon_phase: days.map_or(0, |d| ((d + 0.5) as u64 / 7 % 12) as u32),
             weekday: days.map_or(0, |d| (d as u64 & 7) as u32),
         };
-        let precip = self.fx_gl.stats.precip > 0;
+        // Only weathers that fall or blow adapt: a clear night's few weather specks drew Auto down to 35% for slow
+        // frames that were the lamps' (console run 109 shot 10).
+        let precip = self.fx_gl.stats.precip > 0 && super::menu::layer_weather(self.shown_weather());
         if let Some(line) = self.weather_auto.step(dt, self.last_swap, self.shown_weather(), precip) {
             log::info!("{line}");
         }
@@ -3696,6 +3993,7 @@ impl World {
         self.fx_gl.weather_alpha = if density > 0.0 { density.recip() } else { 1.0 };
         let now = self.vana_secs();
         self.ships.take_loaded(&mut self.effects, now);
+        self.model_inits();
         // The characters with their models in (and engaged PCs' battle sets), for the actions' schedulers.
         let t0 = Instant::now();
         let my_id = self.my_id();
@@ -3720,16 +4018,16 @@ impl World {
         }
         let mut chars = HashMap::with_capacity(models.len());
         for (id, model, set) in models {
-            let (pos, face, motion, anim) = if id == my_id {
+            let (pos, face, motion, anim, sub, sub_prev, gens_off) = if id == my_id {
                 let Some(me) = self.me.as_ref() else { continue };
-                (me.drawn, me.face, &me.motion, &me.anim)
+                (me.drawn, me.face, &me.motion, &me.anim, 0, None, false)
             } else {
                 let Some(a) = self.actors.get(&id) else { continue };
-                (a.drawn, a.face, &a.motion, &a.anim)
+                (a.drawn, a.face, &a.motion, &a.anim, a.sub[2], Some(a.sub_prev), a.gens_off)
             };
             let scale = model.ch.scale(motion.graph_size);
             let (status, moving, posed) = (motion.status, anim.ratio > 1e-4, anim.posed.as_slice());
-            chars.insert(id, FxChar { model, set, pos, face, scale, status, moving, posed });
+            chars.insert(id, FxChar { sub, sub_prev, gens_off, model, set, pos, face, scale, status, moving, posed });
         }
         let actors = FxWorld { ships: self.ships.fx_actors(), chars, me: my_id };
         let t1 = Instant::now();
@@ -3741,6 +4039,12 @@ impl World {
         for (id, pick) in std::mem::take(&mut self.effects.death_picks) {
             if let Some(a) = self.actors.get_mut(&id) {
                 a.anim.death_pick = pick;
+            }
+        }
+        // Op 0x9a: a model file's 0x1000 generators off / on (client/mod.rs takes them the same way).
+        for (id, off) in std::mem::take(&mut self.effects.gens_off) {
+            if let Some(a) = self.actors.get_mut(&id) {
+                a.gens_off = off;
             }
         }
         self.drop_fx_outputs();
@@ -3763,7 +4067,85 @@ impl World {
             a.ambient(ambient, self.zone.as_ref().map(|z| z.scene));
         }
         self.ships.apply(&mut self.effects, f.dt);
+        phase(4);
+        {
+            let ground = self.zone.as_ref().map(|z| &z.ground);
+            let blocked =
+                |a: Vec3, b: Vec3, stop: f32, hint: &mut u32| ground.is_some_and(|g| g.sight_blocked(a, b, stop, hint));
+            self.fx_gl.check_walls(&self.effects, &f, &blocked);
+        }
         self.fx_gl.update(&mut self.effects, &f);
+    }
+
+    /// client/mod.rs's model schedulers for the others: FUN_1008c480's `init` once a model is in (`inte` for status
+    /// 0x22; none seated, none fishing), seeing the wanted sub-animation; FUN_1008ef60's `ini<n>` when a flagged
+    /// actor's (monster bit or the server's flag) sub-animation changes. A model's `init` picks its idle state:
+    /// the Synergy Furnace's (file 52643) `init` -> `mse0` -> `ids0` .. `ids3` by sub-animation, `ids0` (idle)
+    /// switching its glow generators off. Not ported: the weapon glows (wepfx), our own `init`.
+    fn model_inits(&mut self) {
+        const SUB: [[u8; 4]; 8] = [*b"init", *b"ini1", *b"ini2", *b"ini3", *b"init", *b"ini1", *b"ini2", *b"ini3"];
+        let ready: HashSet<u32> =
+            self.actors.iter().filter(|(_, a)| self.model(&a.look).is_some()).map(|(id, _)| *id).collect();
+        let (mut starts, mut stops, mut inits): (Vec<(u32, [u8; 4])>, Vec<(u32, [u8; 4])>, Vec<(u32, u8)>) =
+            (Vec::new(), Vec::new(), Vec::new());
+        for (id, a) in self.actors.iter_mut() {
+            if !ready.contains(id) || a.door != 0 || matches!(a.look_kind, 2..=4) {
+                continue;
+            }
+            let status = a.motion.status;
+            let mut queued = false;
+            if !a.init_done {
+                a.init_done = true;
+                if !matches!(status, 6 | 0x32 | 0x38 | 0x3f..=0x53) {
+                    queued = true;
+                    if status == 0x22 {
+                        inits.push((*id, a.sub[2]));
+                        starts.push((*id, *b"inte"));
+                    } else {
+                        inits.push((*id, a.sub[0]));
+                    }
+                }
+            }
+            let (want, applied, own) = (a.sub[0], a.sub[1], a.sub[2]);
+            if (want == 4 && applied == 0) || (want == 0 && applied == 4) {
+                a.sub_prev = applied;
+                a.sub = [want, want, want];
+                continue;
+            }
+            let flagged = a.mob || a.sub_flag;
+            let effects = &self.effects;
+            let running = |name: [u8; 4]| {
+                (queued && name == *b"init") || effects.actor_scheduler_running(*id, u32::from_le_bytes(name))
+            };
+            if want < 4 {
+                if want == own && want == applied {
+                    continue;
+                }
+                a.sub_prev = applied;
+                a.sub[2] = want;
+                if flagged && applied != 8 && !running(SUB[want as usize]) {
+                    starts.push((*id, SUB[want as usize]));
+                }
+                a.sub[1] = want;
+            } else if flagged && !(want == own && want == applied) && !running(SUB[want as usize & 7]) {
+                a.sub_prev = applied;
+                a.sub[2] = want;
+                if applied != 8 {
+                    stops.push((*id, SUB[applied as usize & 7]));
+                }
+                starts.push((*id, SUB[want as usize & 7]));
+                a.sub[1] = want;
+            }
+        }
+        for (id, name) in stops {
+            self.effects.stop_actor_scheduler(id, u32::from_le_bytes(name));
+        }
+        for (id, sub) in inits {
+            self.effects.on_init(id, sub);
+        }
+        for (id, name) in starts {
+            self.effects.on_scheduler(id, id, u32::from_le_bytes(name));
+        }
     }
 
     /// The effects' per-frame requests the Vita does not act on (client/mod.rs takes each): motions, battle lines,
@@ -3866,6 +4248,53 @@ impl World {
     }
 
     /// The weather we show: forced, else the server's.
+    /// Where we are and what is set, for a screenshot's log line: position, facing, camera, game time, weather, the
+    /// effects counts of this frame, and every performance setting (the user often has some changed).
+    fn shot_state(&self) -> String {
+        use crate::render::effects as fx;
+        use std::sync::atomic::Ordering::Relaxed;
+        let (id, name) = self.zone.as_ref().map_or((0, String::new()), |z| (z.id, self.area(z.id as u16)));
+        let (at, dir) = self.me.as_ref().map_or((Vec3::ZERO, 0), |m| (m.pos, m.dir));
+        let min = self.vana_minute();
+        let s = &self.fx_gl.stats;
+        let on = |b: bool| if b { "on" } else { "off" };
+        let budget = fx::FX_BUDGET.load(Relaxed);
+        let cap = CHAR_CAP.load(Relaxed);
+        format!(
+            "{name} ({id}) at ({:.1}, {:.1}, {:.1}) facing {dir}, camera {} (yaw {:.2}, pitch {:.2}, distance {:.1}), {:02}:{:02}{}, weather {}; effects {} drawn, {} in the layer, {} behind walls, glows {} ({}), {} model glows in the late layer; settings: walls {}, near layer {}, glow layer {}, weather {}, budget {}, characters {}, effect threads {}",
+            at.x,
+            at.y,
+            at.z,
+            if self.first_person { "first person" } else { "third person" },
+            self.cam.yaw,
+            self.cam.pitch,
+            self.cam.dist,
+            (min / 60.0) as u32 % 24,
+            min as u32 % 60,
+            if self.time_offset.is_some() { " (set)" } else { "" },
+            self.shown_weather(),
+            s.drawn,
+            s.layered,
+            s.walled,
+            s.glow_cands,
+            self.fx_gl.glow_auto_text(),
+            s.late,
+            on(fx::WALL_CHECK.load(Relaxed)),
+            on(fx::NEAR_LAYER.load(Relaxed)),
+            if !fx::GLOW_LAYER.load(Relaxed) {
+                "off"
+            } else if fx::GLOW_AUTO.load(Relaxed) {
+                "auto"
+            } else {
+                "on"
+            },
+            super::menu::WEATHER_LEVELS.get(self.weather_fx as usize).map_or("?", |l| l.0),
+            if budget == 0 { "none".to_string() } else { budget.to_string() },
+            if cap == 0 { "all".to_string() } else { cap.to_string() },
+            fx::FX_THREADS.load(Relaxed),
+        )
+    }
+
     fn shown_weather(&self) -> u16 {
         self.forced_weather.unwrap_or(self.weather)
     }
@@ -3901,6 +4330,10 @@ impl World {
         menu::remember(&mut self.history, line);
         save_history(&self.history);
         let grey = [0x80, 0x80, 0x80, 0x80];
+        if let Some(args) = line.strip_prefix("/lua ").or((line == "/lua").then_some("")) {
+            self.lua_command(args);
+            return;
+        }
         if line.starts_with('!') {
             self.print(&format!("> {line}"), grey);
             let _ = self.net.commands.send(NetCommand::Chat { kind: 0, text: line.to_string() });
@@ -4750,6 +5183,145 @@ impl World {
         }
     }
 
+    /// The frame's scripts: a Lua script (vita/script.rs: autotest.lua at the first frame in the world, or one the menu
+    /// or `/lua run` asked for), else autotest.txt's steps (vita/autotest.rs). The pad comes back with their presses.
+    fn run_script(
+        &mut self,
+        pad: Pad,
+        txt: &mut Option<super::autotest::Script>,
+        out: &mut Vec<super::autotest::Out>,
+        shot: &mut Vec<u32>,
+    ) -> Pad {
+        // autotest.lua starts AUTO_LUA_DELAY after the first frame in the world: on the first frame the server is still
+        // sending the zone-in (a `!zone` then did nothing, emulator run 224) and our HP had not come.
+        let first = *self.auto_lua_at.get_or_insert_with(Instant::now);
+        if !self.auto_lua_tried && first.elapsed() >= AUTO_LUA_DELAY {
+            self.auto_lua_tried = true;
+            let auto = Path::new(super::ROOT).join("autotest.lua");
+            if auto.exists() {
+                self.script = script::Host::start("autotest", &auto, script_api::install);
+                // A Lua script replaces the text one.
+                *txt = None;
+            }
+        }
+        if let Some(name) = self.script_start.take() {
+            if let Some(h) = self.script.as_mut() {
+                h.end("stopped for another script");
+            }
+            let path = script::dir().join(format!("{name}.lua"));
+            self.script = script::Host::start(&name, &path, script_api::install);
+            let line = match &self.script {
+                Some(_) => format!("Script {name} started."),
+                None => format!("Script {name} could not start (see the run log)."),
+            };
+            self.print(&line, [0x40, 0x80, 0x80, 0x80]);
+            self.script_chat.clear();
+        }
+        if self.script_sent.is_none_or(|t| t.elapsed() >= SEND_GAP)
+            && let Some(next) = self.script_sends.pop_front()
+        {
+            self.script_sent = Some(Instant::now());
+            match next {
+                ScriptSend::Line(l) => self.send_line(&l),
+                ScriptSend::Spot(i) => self.go_to_spot(i),
+            }
+        }
+        let pad = self.run_remote(pad, shot);
+        if let Some(mut h) = self.script.take() {
+            let zone = self.zone.as_ref().map(|z| z.id);
+            let mut events = Vec::new();
+            for line in self.script_chat.drain(..) {
+                if let Ok(s) = h.lua().create_string(&line) {
+                    events.push(("chat_message", mlua::Value::String(s)));
+                }
+            }
+            if zone != self.script_zone {
+                if self.script_zone.is_some() {
+                    events.push(("zone_change", zone.map_or(mlua::Value::Nil, |z| mlua::Value::Integer(z as i64))));
+                }
+                self.script_zone = zone;
+            }
+            script_api::bind(h.lua(), self);
+            let pad = h.frame(pad, &events);
+            script_api::unbind(h.lua());
+            for c in h.take_cmds() {
+                script_api::apply(self, c, shot);
+            }
+            if h.ended {
+                let line = format!("Script {} ended.", h.name);
+                self.print(&line, [0x40, 0x80, 0x80, 0x80]);
+            } else {
+                self.script = Some(h);
+            }
+            return pad;
+        }
+        let Some(s) = txt.as_mut() else { return pad };
+        let pad = s.frame(pad, out);
+        for o in out.drain(..) {
+            match o {
+                super::autotest::Out::Type(l) => self.send_line(&l),
+                super::autotest::Out::Shot => shot.push(super::next_shot()),
+                super::autotest::Out::Target(n) => self.target_named(&n),
+                super::autotest::Out::Weather(x) => self.force_weather(x),
+                super::autotest::Out::WeatherFx(l) => self.set_weather_fx(l),
+                super::autotest::Out::FirstPerson(on) => self.set_first_person(on),
+                super::autotest::Out::Stats => self.stats_now = true,
+                super::autotest::Out::Spot(i) => self.go_to_spot(i),
+                super::autotest::Out::Time(h) => self.set_time(h),
+                // A real /logout, so the server lets the character go (closing at once left it logged in for
+                // minutes); the app ends when the logout completes, as for the menu's.
+                super::autotest::Out::Quit => self.send_line("/logout"),
+            }
+        }
+        pad
+    }
+
+    /// The remote control's frame: its requests start, its coroutines run (as a script's), answers and prints go back.
+    fn run_remote(&mut self, pad: Pad, shot: &mut Vec<u32>) -> Pad {
+        let Some((srv, mut h)) = self.remote.take() else { return pad };
+        for r in srv.poll() {
+            match r {
+                super::remote::Req::Lua { id, src } => h.spawn(id, &src),
+            }
+        }
+        script_api::bind(h.lua(), self);
+        let pad = h.frame(pad, &[]);
+        script_api::unbind(h.lua());
+        for c in h.take_cmds() {
+            script_api::apply(self, c, shot);
+        }
+        for p in h.take_prints() {
+            srv.send(serde_json::json!({ "print": p }));
+        }
+        for (id, r) in h.take_done() {
+            srv.send(match r {
+                Ok(v) => serde_json::json!({ "id": id, "ok": true, "result": v }),
+                Err(e) => serde_json::json!({ "id": id, "ok": false, "error": e }),
+            });
+        }
+        self.remote = Some((srv, h));
+        pad
+    }
+
+    /// `/lua run <name>`, `/lua stop`, `/lua list` (the desktop's /lua command's verbs that apply here).
+    fn lua_command(&mut self, args: &str) {
+        let grey = [0x80, 0x80, 0x80, 0x80];
+        let mut it = args.split_whitespace();
+        match (it.next(), it.next()) {
+            (Some("run"), Some(name)) => self.script_start = Some(name.trim_end_matches(".lua").to_string()),
+            (Some("stop"), _) => match self.script.as_mut() {
+                Some(h) => h.end("stopped (/lua stop)"),
+                None => self.print("No script is running.", grey),
+            },
+            (Some("list"), _) => {
+                let l = script::list();
+                let line = if l.is_empty() { "No scripts in scripts/.".to_string() } else { l.join(", ") };
+                self.print(&line, grey);
+            }
+            _ => self.print("/lua run <name> | stop | list", grey),
+        }
+    }
+
     /// First person on / off (client/camera.rs toggle_first: the look offsets reset; SE 0014).
     fn set_first_person(&mut self, on: bool) {
         self.first_person = on;
@@ -4858,6 +5430,23 @@ impl World {
             )
         };
         let (fp, my_id) = (self.first_person, self.my_id());
+        // CHAR_CAP: the nearest characters in view (by their drawn position) get drawn; the rest only move.
+        let cap = CHAR_CAP.load(std::sync::atomic::Ordering::Relaxed);
+        let mut capped: std::collections::HashSet<u32> = std::collections::HashSet::new();
+        if cap > 0 {
+            let mut near: Vec<(f32, u32)> = self
+                .actors
+                .iter()
+                .filter(|(id, _)| !targets.contains(&Some(**id)))
+                .map(|(id, a)| ((a.drawn - eye).length(), *id))
+                .filter(|&(d, id)| d <= char_far && render::visible(&planes, self.actors[&id].drawn - Vec3::Y, 3.0))
+                .collect();
+            if near.len() > cap {
+                near.select_nth_unstable_by(cap, |a, b| a.0.total_cmp(&b.0));
+                capped.extend(near[cap..].iter().map(|&(_, id)| id));
+            }
+        }
+        self.chars_capped = capped.len();
         let mut my_eye = None;
         let mut draw = |m: &Model,
                         set: Option<&MotionSet>,
@@ -4874,6 +5463,7 @@ impl World {
             t[0] += t0.elapsed();
             let scale = m.ch.scale(motion.graph_size);
             if !m.shown
+                || capped.contains(&salt)
                 || (pos - eye).length() > char_far
                 || !render::visible(&planes, pos + Vec3::new(0.0, -scale, 0.0), 3.0 * scale)
             {
@@ -4930,8 +5520,18 @@ impl World {
             n += 1;
             true
         };
-        let ids: Vec<u32> = self.actors.keys().copied().collect();
-        for id in ids {
+        // MODEL GLOWS (render/vita/effects.rs): the models owning glows in the late layer first, then that layer, then
+        // everyone else, so the layer lies over its own model but under the characters.
+        let owners = self.fx_gl.late_owners().to_vec();
+        let mut ids: Vec<u32> = self.actors.keys().copied().collect();
+        ids.sort_by_key(|id| !owners.contains(id));
+        let split = ids.iter().filter(|id| owners.contains(id)).count();
+        for (k, id) in ids.into_iter().enumerate() {
+            if k == split && split > 0 {
+                prog.end();
+                self.fx_gl.composite_late();
+                prog.begin(&self.atmos);
+            }
             let a = &self.actors[&id];
             let (rider, bird) = rides.remove(&id).unwrap_or_default();
             let Some(m) = rider.or_else(|| self.model(&a.look)) else { continue };
@@ -6195,6 +6795,9 @@ impl World {
     /// A line into the chat log (and the run's log), its colour BGRA on the font's scale.
     fn print(&mut self, text: &str, bgra: [u8; 4]) {
         log::info!("chat: {}", dat::font::strip_codes(text));
+        if self.script.is_some() && self.script_chat.len() < 256 {
+            self.script_chat.push(dat::font::strip_codes(text).to_string());
+        }
         let width = render::W as f32 - 230.0 - 8.0 - 16.0 - 12.0;
         self.log.push(self.hud.as_ref(), text, bgra, width);
     }
@@ -7118,8 +7721,51 @@ impl World {
         let split: Vec<String> =
             PARTS.iter().zip(&s.parts).map(|(k, t)| format!("{k} {:.1}", t.as_secs_f64() * 1000.0 / n)).collect();
         let (chunks, free) = sys::heap_free();
+        {
+            // VITA-DEBUG: the effects tick's stages (ms a frame).
+            let n = self.effects.dbg_frames.max(1) as f64;
+            let v: Vec<String> =
+                self.effects.dbg_split.iter().map(|&u| format!("{:.2}", u as f64 / n / 1000.0)).collect();
+            log::info!(
+                "fx tick split (ms a frame: setup, model gens, equip+pending, tasks, drives+trails, dust, lives, models+decals, instances, first runs, quakes+sounds, kills): {}",
+                v.join(" ")
+            );
+            self.effects.dbg_split = [0; 12];
+            let mut own = [(0u64, 0u64); 5];
+            for (k, v) in &self.effects.dbg_by {
+                own[k.1 as usize].0 += v.0;
+                own[k.1 as usize].1 += v.1;
+            }
+            let mut top: Vec<_> = self.effects.dbg_by.drain().collect();
+            top.sort_by_key(|x| std::cmp::Reverse(x.1.0));
+            let kind = ["zone", "sub-area", "weather", "model", "other"];
+            let t: Vec<String> = top
+                .iter()
+                .take(12)
+                .map(|(k, v)| {
+                    format!(
+                        "{} ({}) {:.2} ms x{:.0}",
+                        String::from_utf8_lossy(&k.0),
+                        kind[k.1 as usize],
+                        v.0 as f64 / n / 1000.0,
+                        v.1 as f64 / n
+                    )
+                })
+                .collect();
+            let o: Vec<String> = own
+                .iter()
+                .zip(kind)
+                .map(|(v, k)| format!("{k} {:.2} ms x{:.0}", v.0 as f64 / n / 1000.0, v.1 as f64 / n))
+                .collect();
+            log::info!("fx instances by owner (a frame): {}; most: {}", o.join(", "), t.join(", "));
+            for n in [b"lit0", b"lit1", b"lit2"] {
+                let p = self.fx_gl.probe(&self.effects, n);
+                log::info!("fx probe {}: {}", String::from_utf8_lossy(n), &p[..p.len().min(2000)]);
+            }
+            self.effects.dbg_frames = 0;
+        }
         log::info!(
-            "frame ms: {} (zone: select {:.2}, GL passes {:.2}, of which draw calls ~{:.2}; clocks MHz {:?}; input: effects' actors {:.1}, effects {:.1}, audio {:.1}; actors: motions {:.1}, posing {:.1} ({:.1} poses a frame reused), GL {:.1}); heap {free:.1} MiB free inside in {chunks} pieces; zone placements in view {:.0} ({:.0} at lower detail, {:.0} beyond the draw distance {:.0}; fog {:.0}-{:.0}, weather {}; {:.0} lamp-lit, {} lamps lit), camera list left out {:.0} (a list in {:.0}% of frames, now {:#x})",
+            "frame ms: {} (zone: select {:.2}, GL passes {:.2}, of which draw calls ~{:.2}; clocks MHz {:?}; input: effects' actors {:.1}, effects {:.1}, audio {:.1}; actors: motions {:.1}, posing {:.1} ({:.1} poses a frame reused), GL {:.1}, {} characters left out by the cap (now)); heap {free:.1} MiB free inside in {chunks} pieces; zone placements in view {:.0} ({:.0} at lower detail, {:.0} beyond the draw distance {:.0}; fog {:.0}-{:.0}, weather {}; {:.0} lamp-lit, {} lamps lit), camera list left out {:.0} (a list in {:.0}% of frames, now {:#x})",
             split.join(", "),
             s.zone_us[0] as f64 / 1000.0 / n,
             s.zone_us[1] as f64 / 1000.0 / n,
@@ -7132,6 +7778,7 @@ impl World {
             self.actor_parts[1].as_secs_f64() * 1000.0 / n,
             self.pose_skipped as f64 / n,
             self.actor_parts[2].as_secs_f64() * 1000.0 / n,
+            self.chars_capped,
             s.placed as f64 / n,
             s.lowered as f64 / n,
             s.beyond as f64 / n,
@@ -7149,8 +7796,10 @@ impl World {
         let k = frames.max(1) as f64;
         let [t, g, e] = self.effects.counts();
         log::info!(
-            "effects: update {:.2} ms, draw {:.2} ms, {:.0} elements drawn (last frame: {} GL draws, {} of them sprite batches; draw ms: sort {:.2}, {} meshes {:.2}, sprites {:.2}, batch flushes {:.2}, other {:.2}), {:.0} particles, {} invisible left out, {} hidden not updated, {} far not updated, {} in the weather layer, not drawn yet (morph, distortion, ring, flare, other) {:?}; drawn most (last frame): {}; tasks {}/{}, generators {}/{}, elements {}/{}; textures {:.1} MiB; most: {}",
+            "effects: update {:.2} ms on {} threads (workers did {:.0}% of it), draw {:.2} ms, {:.0} elements drawn (last frame: {} GL draws, {} of them sprite batches; draw ms: sort {:.2}, {} meshes {:.2}, sprites {:.2}, batch flushes {:.2}, other {:.2}), {:.0} particles, {} invisible left out, {} hidden not updated, {} far not updated, {} left out by the budget (beyond {:.0}), {} behind walls (generators on screen {}, hidden {}; last frame {} us preparing, {} rays in {} us, a pass in {} frames), {} in the quarter-resolution layer ({} glows covering {:.1} screens; auto: {}), not drawn yet (morph, distortion, ring, flare, other) {:?}; drawn most (last frame): {}; tasks {}/{}, generators {}/{}, elements {}/{}; textures {:.1} MiB; most: {}",
             up as f64 / k / 1000.0,
+            self.fx_gl.stats.threads,
+            self.fx_gl.stats.helped as f64 * 100.0 / self.fx_gl.stats.updated.max(1) as f64,
             dr as f64 / k / 1000.0,
             drawn as f64 / k,
             self.fx_gl.stats.draws,
@@ -7165,7 +7814,19 @@ impl World {
             self.fx_gl.stats.clear,
             self.fx_gl.stats.hidden_skipped,
             self.fx_gl.stats.far_skipped,
+            self.fx_gl.stats.culled,
+            self.fx_gl.stats.cut,
+            self.fx_gl.stats.walled,
+            self.fx_gl.stats.wall_gens[0],
+            self.fx_gl.stats.wall_gens[1],
+            self.fx_gl.stats.wall_prep_us,
+            self.fx_gl.stats.wall_rays,
+            self.fx_gl.stats.wall_us,
+            self.fx_gl.stats.wall_pass,
             self.fx_gl.stats.layered,
+            self.fx_gl.stats.glow_cands,
+            self.fx_gl.stats.glow_area,
+            self.fx_gl.glow_auto_text(),
             self.fx_gl.stats.skipped,
             self.fx_gl
                 .drawn_by(&self.effects, 6)
@@ -7182,6 +7843,7 @@ impl World {
             self.fx_gl.stats.tex_bytes as f64 / 1048576.0,
             self.effects.census().into_iter().take(6).map(|(n, c)| format!("{n} x{c}")).collect::<Vec<_>>().join(", ")
         );
+        (self.fx_gl.stats.updated, self.fx_gl.stats.helped) = (0, 0);
         // The effects' libraries (each a whole DAT kept until the zone changes): how many, their size, and the chunk
         // kinds that take the most.
         let mut kinds: HashMap<u8, usize> = HashMap::new();

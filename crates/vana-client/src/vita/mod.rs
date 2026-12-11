@@ -29,6 +29,8 @@ mod doors;
 mod event;
 pub(crate) mod lamps;
 mod menu;
+mod remote;
+mod script;
 mod session;
 mod ships;
 mod spots;
@@ -132,6 +134,9 @@ pub fn log_flush() {
     }
 }
 
+/// A copy of every log line for the remote control's live log (vita/remote.rs `tail`), while one is connected.
+pub static LOG_TAP: Mutex<Option<std::sync::mpsc::Sender<String>>> = Mutex::new(None);
+
 /// logs/run_NNN: this run's other files are named after it, `run_NNN_<what>`.
 static RUN_PREFIX: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
@@ -143,6 +148,16 @@ pub const BUILD: &str = match option_env!("VANA_BUILD") {
 };
 
 /// A file of this run's, beside its log: logs/run_NNN_<what>.
+/// Screenshots taken this run: SELECT's and scripts' share the numbers (run_NNN_shot_N.png). A script's `test.shot`
+/// takes its number when it asks, so the name it returns is the file's (console run 104: a separate count gave a
+/// remote client the names of the user's own shots).
+static SHOTS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The next screenshot's number.
+pub fn next_shot() -> u32 {
+    SHOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
+}
+
 pub fn run_file(what: &str) -> PathBuf {
     let p = RUN_PREFIX.get().cloned().unwrap_or_else(|| PathBuf::from(ROOT).join("run"));
     let mut s = p.into_os_string();
@@ -184,10 +199,14 @@ fn start_log(root: &Path) -> u32 {
         // logged, in batches.
         while let Ok(first) = rx.recv() {
             let mut acks = Vec::new();
+            let tap = LOG_TAP.lock().ok().and_then(|t| t.clone());
             for m in std::iter::once(first).chain(rx.try_iter()) {
                 match m {
                     LogMsg::Line(line) => {
                         print!("{line}");
+                        if let Some(t) = &tap {
+                            let _ = t.send(line.clone());
+                        }
                         if let Some(o) = out.as_mut() {
                             let _ = o.write_all(line.as_bytes());
                         }

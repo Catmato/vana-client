@@ -1103,6 +1103,11 @@ pub struct Effects {
     /// frame: 8 ms, console run 073): a zone / sub-area generator placed beyond D + FAR_MARGIN from the eye (past the
     /// fog's end: nothing there shows) runs one frame in N (staggered by slot) with N frames' time.
     pub far_every: u32,
+    /// VITA-DEBUG: tick stage times (us, summed) and frames.
+    pub dbg_split: [u64; 12],
+    pub dbg_frames: u64,
+    /// VITA-DEBUG: the instances stage by generator name and owner kind: (us, runs).
+    pub dbg_by: HashMap<([u8; 4], u8), (u64, u64)>,
     /// 0 (the desktop) or (M, d): such a generator nearer than that but beyond d runs one frame in M (the Sea Serpent
     /// Grotto: ~900 glow generators within D, 5 ms a frame on the console, run 076).
     pub mid_every: (u32, f32),
@@ -1343,6 +1348,9 @@ impl Effects {
             hollow_kinds: Vec::new(),
             load_jobs: None,
             far_every: 0,
+            dbg_split: [0; 12],
+            dbg_frames: 0,
+            dbg_by: HashMap::new(),
             mid_every: (0, 0.0),
             releases: Vec::new(),
             loads: Vec::new(),
@@ -2154,17 +2162,31 @@ impl Effects {
         } else {
             self.walk_owed -= dt;
         }
+        // VITA-DEBUG: stage timer.
+        let mut dbg_t = std::time::Instant::now();
+        let mut dbg = |s: &mut [u64; 12], k: usize| {
+            let n = std::time::Instant::now();
+            s[k] += (n - dbg_t).as_micros() as u64;
+            dbg_t = n;
+        };
+        self.dbg_frames += 1;
+        let mut sp = self.dbg_split;
         self.weather_step(f.seconds);
         self.poll_loads();
+        dbg(&mut sp, 0);
         self.model_generators(actors);
+        dbg(&mut sp, 1);
         self.run_equip(actors);
         if walk {
             // Retail starts what it was asked once a frame, before the walk.
             self.run_pending(&Frame { dt: self.walk_ticks, ..*f }, actors);
         }
+        dbg(&mut sp, 2);
         self.step_tasks(f, walk, actors);
+        dbg(&mut sp, 3);
         self.step_drives(f, actors);
         self.step_trails(f, actors);
+        dbg(&mut sp, 4);
         // Op 0xbf: the push starts when its delay has counted down (its task's destructor).
         for k in self.knocks_later.iter_mut() {
             k.0 -= dt;
@@ -2177,13 +2199,16 @@ impl Effects {
         self.start_dust(f, actors);
         self.lives_done = false;
         self.first_run.clear();
+        dbg(&mut sp, 5);
         // Lives first, as each element's Exec does before its update stream.
         for e in 0..self.elems.len() {
             self.step_life(e as u32, f, actors);
         }
         self.lives_done = true;
+        dbg(&mut sp, 6);
         self.step_models(f, actors);
         self.step_decals(actors);
+        dbg(&mut sp, 7);
         let voyage = self.voyage;
         let (every, far) = (self.far_every.max(1), f.draw_distance + FAR_MARGIN);
         let (mid_every, mid) = (self.mid_every.0.max(1), self.mid_every.1);
@@ -2213,6 +2238,18 @@ impl Effects {
                     f = if n == every { &slow } else { &mid_f };
                 }
             }
+            // VITA-DEBUG
+            let dbg_i = std::time::Instant::now();
+            let dbg_k = (
+                inst.name,
+                match inst.owner {
+                    Owner::Zone => 0,
+                    Owner::SubArea => 1,
+                    Owner::Weather(_) => 2,
+                    Owner::Actor(_) => 3,
+                    _ => 4,
+                },
+            );
             attach(inst, f, voyage);
             // Generator op 0x11: follow the actors every frame.
             if let Some(word) = inst.streams[0].iter().find(|o| o.code == 0x11).map(|o| o.u32(1))
@@ -2240,7 +2277,11 @@ impl Effects {
                 self.update_instance(i, f, actors);
                 self.in_elem = false;
             }
+            let e = self.dbg_by.entry(dbg_k).or_default();
+            e.0 += dbg_i.elapsed().as_micros() as u64;
+            e.1 += 1;
         }
+        dbg(&mut sp, 8);
         // The walk reaches bucket 0xb after the generators' tasks: what they made this frame runs its first update
         // now (FUN_10045a40 -> FUN_10044ae0: the life, then the update stream), the kicks of op 0x5f included.
         for (e, serial) in std::mem::take(&mut self.first_run) {
@@ -2249,8 +2290,10 @@ impl Effects {
             }
         }
         self.lives_done = false;
+        dbg(&mut sp, 9);
         self.step_quakes(f);
         self.step_sounds(f);
+        dbg(&mut sp, 10);
         // Finished or stopped instances go once their elements have; a clone whose last element went this frame goes
         // unless its generator has emitted again since *(inf: retail's order of generators and elements in a frame)*.
         for i in 0..self.insts.len() {
@@ -2264,6 +2307,8 @@ impl Effects {
                 self.kill(i);
             }
         }
+        dbg(&mut sp, 11);
+        self.dbg_split = sp;
     }
 
     /// Whether instance `i` runs this frame: its task always; an element's clone while the element lives and its
@@ -3285,27 +3330,47 @@ impl Effects {
     /// stable sort by walk place (after-images first, as given; then the newest element first) followed by a
     /// stable sort by clamped key, below-0 ties reversed.
     fn table_order(v: Vec<(f32, Option<RunKey>, u32)>) -> Vec<(f32, u32)> {
-        // One integer key a node, compared as a whole (the Vita's sort with nested comparisons took ~6 us an
-        // element): the clamped key's bits, larger first (+ 0.0 makes -0.0 the 0 of retail's compare, and a key in
-        // [0, 512] orders as its bits); below 0 last; then the walk place: None first, the larger run key first, as
-        // given (reversed below 0).
-        let mut n: Vec<((u32, bool, u128, u32), f32, u32)> = v
-            .into_iter()
-            .filter(|n| n.0 == 0.0 || n.0.is_normal())
+        // The order of one integer key a node, compared as a whole: the clamped key's bits, larger first (+ 0.0
+        // makes -0.0 the 0 of retail's compare, and a key in [0, 512] orders as its bits); below 0 last; then the
+        // walk place: None first, the larger run key first, as given (reversed below 0). Sorted as 64-bit words
+        // (key bits, below, position) first, so that only nodes with equal key bits, rarely more than a handful,
+        // compare their 128-bit places (the Vita: a sort of 48-byte nodes with the whole key took ~6 us a node).
+        let v: Vec<(f32, Option<RunKey>, u32)> = v.into_iter().filter(|n| n.0 == 0.0 || n.0.is_normal()).collect();
+        let mut prim: Vec<u64> = v
+            .iter()
             .enumerate()
-            .map(|(at, (k, run, i))| {
-                let below = k < 0.0;
-                let place = run.map_or(0, |(born, (m, started), serial)| {
-                    let r = (born as u128) << 65 | (m as u128 & 1) << 64 | (started as u128) << 32 | serial as u128;
-                    1 << 97 | (!r & ((1 << 97) - 1))
-                });
-                let at = at as u32;
-                let key = if below { (!place, !at) } else { (place, at) };
-                ((!(k.clamp(0.0, 512.0) + 0.0).to_bits(), below, key.0, key.1), k, i)
+            .map(|(at, n)| {
+                let bits = !(n.0.clamp(0.0, 512.0) + 0.0).to_bits();
+                (bits as u64) << 32 | ((n.0 < 0.0) as u64) << 31 | at as u64
             })
             .collect();
-        n.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        n.into_iter().map(|x| (x.1, x.2)).collect()
+        prim.sort_unstable();
+        let place = |at: usize| -> (u128, u32) {
+            let (k, run, _) = v[at];
+            let place = run.map_or(0, |(born, (m, started), serial)| {
+                let r = (born as u128) << 65 | (m as u128 & 1) << 64 | (started as u128) << 32 | serial as u128;
+                1 << 97 | (!r & ((1 << 97) - 1))
+            });
+            if k < 0.0 { (!place, !(at as u32)) } else { (place, at as u32) }
+        };
+        let mut i = 0;
+        while i < prim.len() {
+            let head = prim[i] >> 31;
+            let mut j = i + 1;
+            while j < prim.len() && prim[j] >> 31 == head {
+                j += 1;
+            }
+            if j - i > 1 {
+                prim[i..j].sort_unstable_by_key(|&p| place((p & 0x7fff_ffff) as usize));
+            }
+            i = j;
+        }
+        prim.into_iter()
+            .map(|p| {
+                let n = &v[(p & 0x7fff_ffff) as usize];
+                (n.0, n.2)
+            })
+            .collect()
     }
 
     fn elem_nodes(&self) -> impl Iterator<Item = (f32, Option<RunKey>, u32)> + '_ {
@@ -3327,12 +3392,16 @@ impl Effects {
         let trails = self.trails.iter().enumerate().filter_map(|(i, t)| {
             t.as_ref().filter(|t| t.count >= 2).map(|t| (t.key(&view), None, TRAIL_ITEM | i as u32))
         });
-        // Each instance's (mode, started) once, in a small table (run_order read the instance record an element).
-        let insts: Vec<(u8, u32)> =
-            self.insts.iter().map(|x| x.as_ref().map_or((0, 0), |x| (x.mode, x.started))).collect();
+        // `keep` first: it is the caller's cheap test (the Vita: a word of its own array), and an element it drops is
+        // never read (an element record is ~600 bytes). The instance's (mode, started) read only for those kept (a
+        // table of every instance's took ~900 instance reads a frame in the Sea Serpent Grotto).
         let elems = self.elems.iter().enumerate().filter_map(|(i, c)| {
-            c.as_ref().filter(|c| c.draw != Draw::None && !c.hidden && keep(i as u32)).map(|c| {
-                let (mode, started) = insts.get(c.inst).copied().unwrap_or((0, 0));
+            if !keep(i as u32) {
+                return None;
+            }
+            c.as_ref().filter(|c| c.draw != Draw::None && !c.hidden).map(|c| {
+                let (mode, started) =
+                    self.insts.get(c.inst).and_then(|x| x.as_ref()).map_or((0, 0), |x| (x.mode, x.started));
                 (c.key, Some(run_key(c.born, mode, started, c.serial)), i as u32)
             })
         });

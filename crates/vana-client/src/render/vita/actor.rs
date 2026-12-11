@@ -209,15 +209,53 @@ pub struct ActorGpu {
 impl ActorGpu {
     pub fn upload(textures: &[crate::dat::zone::Texture], mesh: &SkinMesh) -> Self {
         let set = TextureSet::upload(textures);
-        let parts = mesh
-            .parts
-            .iter()
-            .map(|p| PartGpu {
-                vbo: buffer(GL_ARRAY_BUFFER, as_bytes(&p.verts)),
-                ibo: buffer(GL_ELEMENT_ARRAY_BUFFER, as_bytes(&p.indices)),
-                groups: p.groups.iter().map(|(name, first, count)| (set.get(name), *first, *count)).collect(),
-            })
-            .collect();
+        // The parts merged into one vertex / index buffer, the indices grouped by texture: a character is one set
+        // of attribute pointers and a draw per texture (vitaGL copies the program's whole uniform block, the
+        // bones included, at every draw; Norg's 16 characters took ~5 ms of GL on the console, run 091). The
+        // characters are opaque with an alpha test (no blending), so the draw order among parts does not matter.
+        // Parts kept apart only if the merged vertices would not fit 16-bit indices.
+        let total: usize = mesh.parts.iter().map(|p| p.verts.len()).sum();
+        let parts = if mesh.parts.len() > 1 && total <= u16::MAX as usize + 1 {
+            let mut verts = Vec::with_capacity(total);
+            // By texture, in first-use order: its indices (rebased).
+            let mut by_tex: Vec<(GLuint, Vec<u16>)> = Vec::new();
+            for p in &mesh.parts {
+                let base = verts.len() as u16;
+                verts.extend_from_slice(&p.verts);
+                for (name, first, count) in &p.groups {
+                    let t = set.get(name);
+                    let k = match by_tex.iter().position(|b| b.0 == t) {
+                        Some(k) => k,
+                        None => {
+                            by_tex.push((t, Vec::new()));
+                            by_tex.len() - 1
+                        }
+                    };
+                    let range = *first as usize..(*first + *count) as usize;
+                    by_tex[k].1.extend(p.indices.get(range).unwrap_or(&[]).iter().map(|&i| i + base));
+                }
+            }
+            let mut indices = Vec::new();
+            let mut groups = Vec::new();
+            for (t, ix) in by_tex {
+                groups.push((t, indices.len() as i32, ix.len() as i32));
+                indices.extend(ix);
+            }
+            vec![PartGpu {
+                vbo: buffer(GL_ARRAY_BUFFER, as_bytes(&verts)),
+                ibo: buffer(GL_ELEMENT_ARRAY_BUFFER, as_bytes(&indices)),
+                groups,
+            }]
+        } else {
+            mesh.parts
+                .iter()
+                .map(|p| PartGpu {
+                    vbo: buffer(GL_ARRAY_BUFFER, as_bytes(&p.verts)),
+                    ibo: buffer(GL_ELEMENT_ARRAY_BUFFER, as_bytes(&p.indices)),
+                    groups: p.groups.iter().map(|(name, first, count)| (set.get(name), *first, *count)).collect(),
+                })
+                .collect()
+        };
         let tex_bytes = set.bytes;
         ActorGpu { _textures: set, parts, palette: mesh.palette.clone(), checked: Default::default(), tex_bytes }
     }

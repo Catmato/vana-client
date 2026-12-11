@@ -1030,6 +1030,111 @@ impl Ground {
         hit
     }
 
+    /// Whether any collision face (camera-pass faces and open doors aside) crosses the segment `from -> to` short of
+    /// `stop` units from its end: the Vita's effects wall check, which asks this of long sight lines many times a
+    /// frame. The cells along the segment are walked in order (2D DDA over the CELL grid) and the first face found
+    /// ends it, so a line into a nearby wall costs a few cells; cam_ray scans a 5 x 5 block every 4 units and
+    /// raycast keeps a set and looks for the nearest hit.
+    ///
+    /// `hint`: a face to try first (the one that blocked this sight line last time: the camera seldom moves far
+    /// between two looks, so it usually still does), set to the face found, u32::MAX when none.
+    #[cfg(target_os = "vita")]
+    pub fn sight_blocked(&self, from: Vec3, to: Vec3, stop: f32, hint: &mut u32) -> bool {
+        let dir = to - from;
+        let len = dir.length();
+        let limit = len - stop;
+        if !(limit > 0.0) || !len.is_finite() {
+            return false;
+        }
+        let d = dir / len;
+        if *hint != u32::MAX {
+            if self.sight_face(*hint as usize, from, d, limit) {
+                return true;
+            }
+            *hint = u32::MAX;
+        }
+        let (mut cx, mut cz) = cell(from.x, from.z);
+        let (end_x, end_z) = cell(from.x + d.x * limit, from.z + d.z * limit);
+        let (sx, sz) = (if d.x > 0.0 { 1 } else { -1 }, if d.z > 0.0 { 1 } else { -1 });
+        // Distance along the line to the next x / z cell border, and between borders.
+        let next = |p: f32, c: i32, s: i32, v: f32| {
+            if v == 0.0 {
+                f32::INFINITY
+            } else {
+                let border = (c + (s > 0) as i32) as f32 * CELL;
+                (border - p) / v
+            }
+        };
+        let (mut tx, mut tz) = (next(from.x, cx, sx, d.x), next(from.z, cz, sz, d.z));
+        let (dx, dz) = (
+            if d.x == 0.0 { f32::INFINITY } else { CELL / d.x.abs() },
+            if d.z == 0.0 { f32::INFINITY } else { CELL / d.z.abs() },
+        );
+        let mut t0 = 0.0f32;
+        // Cells crossed can't exceed both axes' counts; the cap guards against a NaN walk.
+        for _ in 0..=((end_x - cx).abs() + (end_z - cz).abs() + 2) {
+            let t1 = tx.min(tz).min(limit);
+            // The line's heights inside this cell (MARGIN as the index's).
+            let (ya, yb) = (from.y + d.y * t0, from.y + d.y * t1);
+            let (ylo, yhi) = (ya.min(yb) - MARGIN, ya.max(yb) + MARGIN);
+            for &i in self.cells.get((cx, cz)) {
+                let i = i as usize;
+                if self.bit(i, CAM_PASS) {
+                    continue;
+                }
+                let [a, b, c] = self.tri(i);
+                if a.y.max(b.y).max(c.y) < ylo || a.y.min(b.y).min(c.y) > yhi {
+                    continue;
+                }
+                if self.sight_face(i, from, d, limit) {
+                    *hint = i as u32;
+                    return true;
+                }
+            }
+            if t1 >= limit {
+                return false;
+            }
+            t0 = t1;
+            if tx < tz {
+                cx += sx;
+                tx += dx;
+            } else {
+                cz += sz;
+                tz += dz;
+            }
+        }
+        false
+    }
+
+    /// sight_blocked's face test: face `i` (not camera-pass, live) crosses the line from `from` along unit `d` within
+    /// (0, limit). Moller-Trumbore, both sides.
+    #[cfg(target_os = "vita")]
+    fn sight_face(&self, i: usize, from: Vec3, d: Vec3, limit: f32) -> bool {
+        if i >= self.idx.len() || self.bit(i, CAM_PASS) {
+            return false;
+        }
+        let [a, b, c] = self.tri(i);
+        let (e1, e2) = (b - a, c - a);
+        let h = d.cross(e2);
+        let det = e1.dot(h);
+        if det.abs() < 1e-7 {
+            return false;
+        }
+        let inv = 1.0 / det;
+        let sv = from - a;
+        let u = inv * sv.dot(h);
+        if !(0.0..=1.0).contains(&u) {
+            return false;
+        }
+        let q = sv.cross(e1);
+        let v = inv * d.dot(q);
+        if v < 0.0 || u + v > 1.0 {
+            return false;
+        }
+        let t = inv * e2.dot(q);
+        t > 0.0 && t < limit && self.live(i)
+    }
+
     /// Distance along the segment `from -> to` to the first collision triangle, if any.
     pub fn raycast(&self, from: Vec3, to: Vec3) -> Option<f32> {
         let dir = to - from;

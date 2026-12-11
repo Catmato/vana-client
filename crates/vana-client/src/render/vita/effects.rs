@@ -15,7 +15,7 @@ use crate::fx::{Draw, Effects, Frame, Owner, TRAIL_ITEM, Write};
 use anyhow::Result;
 use glam::{Mat3, Mat4, Vec3};
 use std::collections::HashMap;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// render/effects.rs view_set: the camera matrices of FUN_100691d0 from the view V, as column-major glam matrices:
 /// b90 = rotation only; d50 = world x / z kept as unit axes, V's image of world y kept; d10 = yaw only with world y
@@ -158,10 +158,13 @@ struct Layer {
     tex: GLuint,
     prog: GLuint,
     vbo: GLuint,
+    w: i32,
+    h: i32,
 }
 
 impl Layer {
-    fn new() -> Result<Self> {
+    /// A `w` x `h` target.
+    fn new(w: i32, h: i32) -> Result<Self> {
         let vs = compile(GL_CG_VERTEX_SHADER_EXT, LAYER_VS, "weather layer vertex")?;
         let fs = compile(GL_CG_FRAGMENT_SHADER_EXT, LAYER_FS, "weather layer fragment")?;
         let prog = link(vs, fs, "weather layer", &["position"])?;
@@ -174,7 +177,7 @@ impl Layer {
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA as GLint, LW, LH, 0, GL_RGBA, GL_UNSIGNED_BYTE, std::ptr::null());
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA as GLint, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, std::ptr::null());
             glGenFramebuffers(1, &mut fbo);
             glBindFramebuffer(GL_FRAMEBUFFER, fbo);
             glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
@@ -185,7 +188,7 @@ impl Layer {
             glBufferData(GL_ARRAY_BUFFER, 48, quad.as_ptr().cast(), GL_STATIC_DRAW);
             status
         };
-        let l = Layer { fbo, tex, prog, vbo };
+        let l = Layer { fbo, tex, prog, vbo, w, h };
         if status != GL_FRAMEBUFFER_COMPLETE {
             anyhow::bail!("framebuffer status {status:#x}");
         }
@@ -203,6 +206,12 @@ impl Drop for Layer {
     }
 }
 
+/// MODEL GLOWS (a model's own generators, Owner::Actor: Walk of Echoes' conflux haze `lit0`) go to a second
+/// quarter-resolution layer laid on AFTER the characters: in the first one (laid on before them) the conflux's own
+/// crystal model covered its haze and showed dark (console run 117 shot 3). A character in front of such a glow gets
+/// its tint. The conflux's haze (mesh `ligt`: 9 panels crossing at the middle, 4 copies, additive, ~36 layers a
+/// pixel) cost one conflux on screen 47 ms a frame at full size, 25 in the layer (console run 117).
+
 /// The weather generators that are a mist, not drops (see EffectsGl::mist).
 const MIST: [[u8; 4]; 1] = [*b"rai2"];
 
@@ -214,6 +223,147 @@ const HIDDEN_EVERY: usize = 4;
 /// A shown element farther than FAR_UPDATE from the eye (its view depth, out word 14) updates one frame in FAR_EVERY.
 const FAR_UPDATE: f32 = 30.0;
 const FAR_EVERY: usize = 2;
+
+/// The effects budget (debug menu "Effects budget"; 0 = none): at most this many shown elements, the nearest, are
+/// drawn and updated each frame; those beyond the cut-off distance are left out and update as hidden ones do. In the
+/// XI on Anything 3DS client's manner (its weather shares a particle pool thinned when the frame runs short). Sea
+/// Serpent Grotto ~550 shown elements, ~15 ms of the console's CPU (runs 084-089).
+/// OFF by default: console run 091 (user): with it, the grotto's far torches went out (each torch is two small
+/// generators, `tk??` / `ti??`, of 5-6 sprites; ~300 of its 550 elements) and its puddles' water (meshes) was cut:
+/// a mesh's view depth is its origin's, often far from what it draws. Meshes are never cut now.
+pub static FX_BUDGET: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The budget's choices, cycled by the menu row (0 = none).
+pub const FX_BUDGETS: [usize; 5] = [0, 400, 300, 200, 150];
+/// How often the cut-off distance is set again (a cut-off moving every frame would make far elements flicker).
+const CUT_EVERY: Duration = Duration::from_secs(1);
+/// Threads the per-element update runs on (the debug menu's "Effects update threads", script `fxthreads N`): 3 =
+/// the main thread (core 0) and two workers (cores 1, 2; render/vita/fxpool.rs), 1 = the main thread alone. The
+/// update was ~5 ms of a 22 ms frame in the Sea Serpent Grotto on the console (run 092), all on core 0.
+pub static FX_THREADS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(3);
+pub const FX_THREAD_CHOICES: [usize; 2] = [3, 1];
+/// Elements a thread takes at a time from the update's list.
+const CHUNK: usize = 8;
+
+/// The element buffers' starts, shared by the update's threads (each writes only its own elements' words).
+struct Bufs(*mut u32, *mut f32, *mut u32);
+unsafe impl Sync for Bufs {}
+
+/// Effect shells around the camera drawn into the quarter-resolution layer (the debug menu's "Near effects at
+/// quarter resolution", script `nearlayer on|off`). Al'Taieu's pink haze (console run 090: 60 -> 30 fps walking in,
+/// swap 36-45 ms) is `flt0` .. `flt6`: meshes that follow the camera, 12-40 units round it, three over the whole
+/// screen and two over 60-70% (emulator run 204): five full-screen blends a frame. See EffectsGl::near_shell.
+pub static NEAR_LAYER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Big glows at quarter resolution (script `test.set("glowlayer", "off")` to compare): a zone effect mesh that adds
+/// or blends by alpha, writes no depth and covers much of the screen goes to the layer when nothing solid lies between
+/// the eye and its middle (the layer has no scene depth). Windurst's lantern halos `ml11`..`ml14` (console run 098):
+/// four nested glows a lantern at night, 32 fps by a tunnel lantern, 60 without them; pure fill. See
+/// EffectsGl::pick_glows.
+pub static GLOW_LAYER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// With GLOW_LAYER on: let the frame times decide (GlowAuto) instead of always using the layer for glows. Default on:
+/// the same glows cost 15 fps in the layer by one Windurst Walls lamp post and saved 15 in its tunnel (console runs
+/// 106 / 107), and no rule from the glows' own sizes told the two apart.
+pub static GLOW_AUTO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// GLOW_AUTO's trial: frames left out after each switch (the queue drains), frames timed in each mode, the time
+/// between trials while glows stay in view, how long without glows starts afresh, and the layer's required lead.
+const GLOW_SETTLE: u32 = 6;
+const GLOW_WINDOW: u32 = 30;
+const GLOW_RECHECK: Duration = Duration::from_secs(12);
+const GLOW_GONE: Duration = Duration::from_secs(2);
+const GLOW_LEAD: f32 = 0.95;
+/// Between trials: frames averaged, and the rise over the last trial's figure for the mode in use that starts a new
+/// trial at once (no sooner than GLOW_SOON after the last), above GLOW_SLOW ms a frame (console run 109 shot 6: tried
+/// outside the Windurst Walls tunnel, both 16.7 ms, then 16 fps on its stairs at full size until the next trial).
+const GLOW_AVG: u32 = 30;
+const GLOW_RISE: f32 = 1.25;
+const GLOW_SOON: Duration = Duration::from_secs(2);
+const GLOW_SLOW: f32 = 18.0;
+
+/// GLOW_AUTO's state: whether glows go to the layer now, the trial under way, when the next is due.
+#[derive(Default)]
+struct GlowAuto {
+    layer: bool,
+    trial: Option<GlowTrial>,
+    next: Option<Instant>,
+    gone: Option<Instant>,
+    /// The last trial's mean frame ms with the layer and without.
+    last: Option<(f32, f32)>,
+    /// When the last trial ended; frames summed since the last average.
+    ended: Option<Instant>,
+    avg: (f32, u32),
+}
+
+struct GlowTrial {
+    /// The mode it started in (timed first), the step (0 first mode, 1 the other), frames in this step, time summed.
+    first: bool,
+    step: usize,
+    frames: u32,
+    sum: [f32; 2],
+}
+
+/// The wall check (debug menu "Effects behind walls", script `wallcheck on|off`): a zone or sub-area effect on screen
+/// whose middle and four points round it (WALL_R across the view) all have the zone's collision between them and the
+/// eye is not drawn and updates as a hidden one. Retail draws them (its only switches are generator ops 0x0a, a
+/// distance, and 0x15, a view box: PS2 YmGenerater::Idle); the Sea Serpent Grotto runs ~25 torches of ~15 sprites
+/// each, a third of its elements from generators over 200 units off through the rock (zone DAT 276).
+pub static WALL_CHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// The wall check's time a frame: generators are taken in turn until it is spent (a collision ray costs more the
+/// longer it is), so a full pass takes as many frames as it needs.
+const WALL_BUDGET: std::time::Duration = std::time::Duration::from_micros(700);
+/// Nearer than this a generator is never hidden; WALL_R: how far round its middle the other four points are; a ray
+/// stopping within WALL_MARGIN of its point counts as reaching it (a torch hangs on its wall).
+const WALL_NEAR: f32 = 4.0;
+const WALL_R: f32 = 1.5;
+const WALL_MARGIN: f32 = 1.5;
+/// A generator whose box is wider than this share of its distance from the eye is never hidden.
+const WALL_BIG: f32 = 0.1;
+/// The wall check prepares its boxes over this many frames (a share of the element slots each).
+const WALL_PREP_PARTS: usize = 4;
+/// An element's own reach counts up to this (a bigger one is tested at this size round its middle).
+const WALL_SIZE_MAX: f32 = 64.0;
+
+/// The wall check's state for one instance slot.
+#[derive(Clone, Copy, Default)]
+struct Wall {
+    /// The generator in the slot when last seen (a new one starts in sight).
+    src: Option<crate::fx::Ref>,
+    hidden: bool,
+    /// An element of it (or of what it emitted) was on screen last update, and the box round those elements
+    /// (world positions as last updated).
+    on_screen: bool,
+    lo: Vec3,
+    hi: Vec3,
+    /// The box being gathered over WALL_PREP_PARTS frames (becomes on_screen / lo / hi when complete).
+    b_on: bool,
+    b_lo: Vec3,
+    b_hi: Vec3,
+    /// Per test point, the face that blocked its line last time, + 1 (0 none).
+    faces: [u32; 9],
+}
+/// A glow goes to the layer from this size on screen: its reach over its distance (0.25: about a fifth of the screen's
+/// height across, and bigger).
+const GLOW_MIN: f32 = 0.25;
+/// How far in front of a glow's middle a wall may stand and still count as its own (pick_glows).
+const GLOW_WALL: f32 = 3.0;
+
+/// Generators whose elements are not drawn, for measuring (script `test.set("fxhide", "lt17,ml11")`; "*" hides every
+/// effect, "" none). Updates still run.
+pub static FX_HIDE: std::sync::Mutex<Vec<[u8; 4]>> = std::sync::Mutex::new(Vec::new());
+/// VITA-DEBUG: which of FX_HIDE's elements are hidden: 0 all, 1 behind the camera (view z > 0), 2 in front, 3 within
+/// 10 units of the eye, 4 beyond 10.
+pub static FX_HIDE_SIDE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// A near shell's reach at most (units): the sky's domes round the camera (clouds, 130-200 x their mesh) need the
+/// scene's depth, which the layer doesn't have (the grey veil of emulator runs 096-099).
+const NEAR_MAX: f32 = 64.0;
+
+/// Element `i` draws a mesh (never left out by the budget).
+fn is_mesh(fx: &Effects, i: usize) -> bool {
+    matches!(fx.elems.get(i).and_then(|c| c.as_ref()).map(|c| &c.draw), Some(Draw::Mesh(_)))
+}
+
+/// Sky elements (flag 0x400000: clouds, sun, moon, stars) are never left out.
+const SKY_FLAG: u32 = 0x400000;
 
 /// One variant's program and its uniforms.
 struct Prog {
@@ -278,8 +428,10 @@ const BATCHED: usize = 5;
 
 struct MeshGl {
     vbo: GLuint,
-    /// Per run: texture, first vertex, count.
-    groups: Vec<(Option<(usize, usize)>, i32, i32)>,
+    /// The farthest vertex from the mesh's origin (NEAR_LAYER's test).
+    radius: f32,
+    /// Per run: its GL texture (resolved at upload; None: untextured, drawn with white), first vertex, count.
+    groups: Vec<(Option<GLuint>, i32, i32)>,
     mmb: bool,
 }
 
@@ -338,6 +490,10 @@ struct Uniforms {
 #[derive(Default, Clone, Copy)]
 pub struct FxStats {
     pub elems: usize,
+    /// Threads the last element update ran on; elements updated and how many of them the workers did (summed).
+    pub threads: usize,
+    pub updated: usize,
+    pub helped: usize,
     pub drawn: usize,
     pub draws: usize,
     /// Batched sprite draws (each several sprite elements).
@@ -360,6 +516,24 @@ pub struct FxStats {
     pub clear: usize,
     /// Elements drawn into the quarter-resolution weather layer.
     pub layered: usize,
+    /// Model glows drawn into the late layer (last frame).
+    pub late: usize,
+    /// Shown elements left out by the effects budget (FX_BUDGET) last frame, and its cut-off distance.
+    pub culled: usize,
+    /// The wall check (WALL_CHECK): elements left out behind walls last frame; generators on screen, hidden among them;
+    /// rays and microseconds last frame; frames its last full pass took.
+    pub walled: usize,
+    pub wall_gens: [usize; 2],
+    pub wall_rays: usize,
+    pub wall_us: u32,
+    /// Microseconds last frame spent before the rays (roots and boxes of the elements on screen).
+    pub wall_prep_us: u32,
+    /// Screens the glows picked for the layer would cover (pick_glows; each glow at most 1), and how many glows
+    /// qualified (GLOW_AUTO: whether they went in or not).
+    pub glow_area: f32,
+    pub glow_cands: usize,
+    pub wall_pass: u32,
+    pub cut: f32,
     /// Precipitation elements drawn (the Auto weather level adapts only while there are some).
     pub precip: usize,
 }
@@ -372,6 +546,7 @@ impl FxStats {
         self.batches = 0;
         self.split = [0; 5];
         self.meshes = 0;
+        self.late = 0;
     }
 }
 
@@ -399,8 +574,55 @@ pub struct EffectsGl {
     layer_failed: bool,
     /// The layer was drawn this frame (draw_layer), for `draw`.
     layer_ready: bool,
+    /// The late layer (MODEL GLOWS), made on first use; what went into it this frame.
+    late: Option<Layer>,
+    late_failed: bool,
+    late_in: usize,
+    /// Model glows picked this frame (pick_glows); the late layer is drawn this frame.
+    model_glows: usize,
+    late_now: bool,
+    /// The actors owning this frame's model glows; the late layer is on already this frame.
+    owners: Vec<u32>,
+    late_done: bool,
+    /// The target `pass` draws into: 0 the frame, 1 the quarter-resolution layer, 2 the late one.
+    target: u8,
+    /// What goes into the layer this frame: the weather's precipitation, the near shells (NEAR_LAYER).
+    lay: (bool, bool),
+    /// Near shells drawn into the layer this frame: then the layer goes on before the characters (composite_early).
+    near_in: usize,
+    /// This frame's glows for the layer (GLOW_LAYER), by element.
+    glow: Vec<bool>,
+    /// The wall check: per instance slot; each element's root zone / sub-area instance (u32::MAX none); the next slot
+    /// to test; frames since the last pass began.
+    walls: Vec<Wall>,
+    root: Vec<u32>,
+    wall_next: usize,
+    wall_frames: u32,
+    /// Which share of the element slots the wall check prepares this frame.
+    wall_part: u8,
+    glow_auto: GlowAuto,
+    /// Each sprite frame's corner reach (NaN not yet measured; elem_size), for the sprite vertex table it was read
+    /// from (its address and length: a new zone's table resets it). Measuring it per element per frame cost the
+    /// console ~1.7 ms in the grotto (run 105).
+    frame_r: Vec<f32>,
+    frame_r_key: (usize, usize),
+    /// The layer was already laid over the frame this frame (composite_early).
+    composited: bool,
     /// The precipitation's alpha scale (weather density below 1: fewer drops, each stronger).
     pub weather_alpha: f32,
+    /// FX_BUDGET's cut-off (view distance; infinite: none), set once every CUT_EVERY; per element, left out by it.
+    cut: f32,
+    cut_at: Option<Instant>,
+    culled: Vec<bool>,
+    /// By sprite id: its GL texture (white without one) and whether it is a flare, set as it is registered (the
+    /// pass looked both up in hash maps for every sprite element, twice for the flare).
+    sprite_gl: Vec<Option<(GLuint, bool)>>,
+    /// update's per-slot "written whole this frame" flags and its list of elements to update (kept for their
+    /// allocations).
+    fresh: Vec<bool>,
+    todo: Vec<u32>,
+    /// The worker threads for the element update (FX_THREADS > 1; made on first use).
+    pool: Option<super::fxpool::Pool>,
     pub stats: FxStats,
 }
 
@@ -445,7 +667,34 @@ impl EffectsGl {
             layer: None,
             layer_failed: false,
             layer_ready: false,
+            late: None,
+            late_failed: false,
+            late_in: 0,
+            model_glows: 0,
+            late_now: false,
+            owners: Vec::new(),
+            late_done: false,
+            target: 0,
+            lay: (false, false),
+            near_in: 0,
+            glow: Vec::new(),
+            walls: Vec::new(),
+            root: Vec::new(),
+            wall_next: 0,
+            wall_frames: 0,
+            wall_part: 0,
+            glow_auto: GlowAuto::default(),
+            frame_r: Vec::new(),
+            frame_r_key: (0, 0),
+            composited: false,
             weather_alpha: 1.0,
+            cut: f32::INFINITY,
+            cut_at: None,
+            culled: Vec::new(),
+            sprite_gl: Vec::new(),
+            fresh: Vec::new(),
+            todo: Vec::new(),
+            pool: None,
             frame: 0,
             stats: FxStats::default(),
         })
@@ -485,6 +734,9 @@ impl EffectsGl {
         self.back.clear();
         self.parts.clear();
         self.keys.clear();
+        self.culled.clear();
+        self.sprite_gl.clear();
+        (self.cut, self.cut_at) = (f32::INFINITY, None);
         self.stats = FxStats::default();
     }
 
@@ -510,13 +762,21 @@ impl EffectsGl {
         let verts: Vec<V> =
             m.verts.iter().map(|v| V { pos: v.pos, normal: v.normal, rgba: v.rgba, uv: v.uv }).collect();
         let vbo = super::buffer(GL_ARRAY_BUFFER, as_bytes(&verts));
-        let groups: Vec<_> =
-            m.groups.iter().map(|g| (g.texture, g.range.start as i32, (g.range.end - g.range.start) as i32)).collect();
         let mmb = m.mmb;
-        for t in groups.iter().filter_map(|g| g.0) {
-            self.texture(fx, t);
-        }
-        self.meshes[id as usize] = Some(MeshGl { vbo, groups, mmb });
+        let groups: Vec<_> = m
+            .groups
+            .iter()
+            .map(|g| {
+                // A texture that failed to load draws white, textured (the variant stays the textured one).
+                let t = g.texture.map(|t| {
+                    self.texture(fx, t);
+                    self.textures.get(&t).copied().unwrap_or(self.white)
+                });
+                (t, g.range.start as i32, (g.range.end - g.range.start) as i32)
+            })
+            .collect();
+        let radius = m.verts.iter().map(|v| Vec3::from(v.pos).length()).fold(0.0, f32::max);
+        self.meshes[id as usize] = Some(MeshGl { vbo, radius, groups, mmb });
     }
 
     /// The frame's uploads and element writes, the CPU update of every element, and its readback to `fx`.
@@ -542,21 +802,35 @@ impl EffectsGl {
         }
         for id in std::mem::take(&mut fx.reg.new_sprites) {
             let r = fx.reg.sprites[id as usize];
-            if let Some(t) = fx.reg.libs[r.0].sprites.get(&r.1).and_then(|s| s.texture) {
+            let s = fx.reg.libs[r.0].sprites.get(&r.1);
+            let tex = s.and_then(|s| s.texture);
+            if let Some(t) = tex {
                 self.texture(fx, t);
             }
+            let gl = tex.and_then(|t| self.textures.get(&t).copied()).unwrap_or(self.white);
+            if self.sprite_gl.len() <= id as usize {
+                self.sprite_gl.resize(id as usize + 1, None);
+            }
+            self.sprite_gl[id as usize] = Some((gl, s.is_some_and(|s| s.flare)));
         }
         fx.reg.new_morphs.clear();
         let n = fx.elems.len();
         self.el.resize(n * w::WORDS, 0);
         self.outs.resize(n * OUT_WORDS, 0.0);
         self.back.resize(n * BACK_WORDS, 0);
-        // Elements written whole this frame (new ones) update now, hidden or not.
-        let mut fresh = std::collections::HashSet::new();
+        self.set_cut(fx, n);
+        self.culled.resize(n, false);
+        // Elements written whole this frame (new ones) update now, hidden or not (a flag a slot: a hash set's
+        // lookups, up to two an element, added up on the console).
+        let mut fresh = std::mem::take(&mut self.fresh);
+        fresh.clear();
+        fresh.resize(n, false);
         for wr in std::mem::take(&mut fx.writes) {
             match wr {
                 Write::Full(e, x) => {
-                    fresh.insert(e as usize);
+                    if let Some(f) = fresh.get_mut(e as usize) {
+                        *f = true;
+                    }
                     let b = e as usize * w::WORDS;
                     if b + w::WORDS <= self.el.len() {
                         self.el[b..b + w::WORDS].copy_from_slice(&x.0);
@@ -595,39 +869,674 @@ impl EffectsGl {
         let far = Frame { dt: f.dt * FAR_EVERY as f32, seconds: f.seconds * FAR_EVERY as f32, ..*f };
         let p_far = fxupdate::params(&far, fx.weather_density, None);
         self.frame = self.frame.wrapping_add(1);
-        let (mut skipped, mut far_skipped) = (0, 0);
+        let (mut skipped, mut far_skipped, mut culled, mut walls) = (0, 0, 0, 0);
+        // The elements to update this frame, each with its time step in the top bits (0 this frame's, 1 hidden's,
+        // 2 far's).
+        let mut todo = std::mem::take(&mut self.todo);
+        todo.clear();
         for i in 0..n {
-            let mut p = &p;
             let o = i * OUT_WORDS;
-            let shown = self.outs[o + 23] >= 0.5;
-            if !shown && !fresh.contains(&i) {
+            let mut shown = self.outs[o + 23] >= 0.5;
+            // Beyond the budget's cut-off: not drawn, updated as a hidden element (its depth then refreshed).
+            let cut = shown
+                && -self.outs[o + 14] > self.cut
+                && self.el.get(i * w::WORDS + w::FLAGS).is_some_and(|&f| f & SKY_FLAG == 0)
+                && !is_mesh(fx, i);
+            let walled = shown
+                && !cut
+                && self.root.get(i).is_some_and(|&r| self.walls.get(r as usize).is_some_and(|w| w.hidden));
+            self.culled[i] = cut || walled;
+            walls += walled as usize;
+            if cut {
+                culled += 1;
+            }
+            if cut || walled {
+                shown = false;
+            }
+            let mut kind = 0u8;
+            if !shown && !fresh[i] {
                 if self.frame.wrapping_add(i) % HIDDEN_EVERY != 0 {
                     self.back[i * BACK_WORDS + crate::fx::elem::back::FLASH] = 0;
                     skipped += 1;
                     continue;
                 }
-                p = &p_slow;
-            } else if shown && -self.outs[o + 14] > FAR_UPDATE && !fresh.contains(&i) {
+                kind = 1;
+            } else if shown && !fresh[i] && self.far(fx, i, f.eye) {
                 if self.frame.wrapping_add(i) % FAR_EVERY != 0 {
                     self.back[i * BACK_WORDS + crate::fx::elem::back::FLASH] = 0;
                     far_skipped += 1;
                     continue;
                 }
-                p = &p_far;
+                kind = 2;
             }
-            fxupdate::update(
-                &mut self.el[i * w::WORDS..(i + 1) * w::WORDS],
-                &mut self.outs[i * OUT_WORDS..(i + 1) * OUT_WORDS],
-                &mut self.back[i * BACK_WORDS..(i + 1) * BACK_WORDS],
-                &p,
-                &tb,
-            );
+            todo.push(i as u32 | (kind as u32) << 30);
         }
+        // The updates themselves: each element reads only its own words and the shared tables, so they split
+        // across the pool's threads (cores 0-2) in chunks taken from a counter; all done before this returns.
+        let threads = FX_THREADS.load(std::sync::atomic::Ordering::Relaxed);
+        if threads > 1 && self.pool.is_none() {
+            self.pool = Some(super::fxpool::Pool::new(&[1, 2]));
+        }
+        let pool = self.pool.as_ref().filter(|_| threads > 1);
+        {
+            let ps = [&p, &p_slow, &p_far];
+            let bufs = Bufs(self.el.as_mut_ptr(), self.outs.as_mut_ptr(), self.back.as_mut_ptr());
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            // Elements the workers updated (the status line's share).
+            let helped = std::sync::atomic::AtomicUsize::new(0);
+            let todo = &todo;
+            let tb = &tb;
+            let run = |me: usize| {
+                let b = &bufs;
+                loop {
+                    let start = next.fetch_add(CHUNK, std::sync::atomic::Ordering::Relaxed);
+                    if start >= todo.len() {
+                        break;
+                    }
+                    if me != 0 {
+                        helped.fetch_add((start + CHUNK).min(todo.len()) - start, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    for &t in &todo[start..(start + CHUNK).min(todo.len())] {
+                        let i = (t & 0x3fff_ffff) as usize;
+                        // SAFETY: each index is in `todo` once, so every element's slices go to one thread only;
+                        // the buffers hold n elements (resized above) and nothing else touches them meanwhile.
+                        let (el, out, bk) = unsafe {
+                            (
+                                std::slice::from_raw_parts_mut(b.0.add(i * w::WORDS), w::WORDS),
+                                std::slice::from_raw_parts_mut(b.1.add(i * OUT_WORDS), OUT_WORDS),
+                                std::slice::from_raw_parts_mut(b.2.add(i * BACK_WORDS), BACK_WORDS),
+                            )
+                        };
+                        fxupdate::update(el, out, bk, ps[(t >> 30) as usize], tb);
+                    }
+                }
+            };
+            match pool {
+                Some(pool) => self.stats.threads = pool.broadcast(&run),
+                None => {
+                    run(0);
+                    self.stats.threads = 1;
+                }
+            }
+            self.stats.helped += helped.load(std::sync::atomic::Ordering::Relaxed);
+            self.stats.updated += todo.len();
+        }
+        self.todo = todo;
+        self.fresh = fresh;
         fx.take_back(&self.back);
         self.stats.elems = n;
         self.stats.hidden_skipped = skipped;
         self.stats.far_skipped = far_skipped;
+        self.stats.culled = culled;
+        self.stats.walled = walls;
+        self.stats.cut = self.cut;
         self.stats.update_us = t0.elapsed().as_micros() as u64;
+    }
+
+    /// A shown element far enough to update every FAR_EVERY frames: a mesh by its view depth (out word 14, its
+    /// origin's: as before), anything else by its world position (back record, last frame) from the eye. Out word 14
+    /// read 0 for many sprites (the grotto's torches, emulator run 191), so they updated every frame however far.
+    fn far(&self, fx: &Effects, i: usize, eye: Vec3) -> bool {
+        if is_mesh(fx, i) {
+            return -self.outs[i * OUT_WORDS + 14] > FAR_UPDATE;
+        }
+        let b = i * BACK_WORDS + crate::fx::elem::back::WORLD;
+        let Some(p) = self.back.get(b..b + 3) else { return false };
+        let at = Vec3::new(f32::from_bits(p[0]), f32::from_bits(p[1]), f32::from_bits(p[2]));
+        at.is_finite() && at.distance_squared(eye) > FAR_UPDATE * FAR_UPDATE
+    }
+
+    /// A NEAR_LAYER shell: a zone effect mesh that writes no depth and is not laid on the scenery (flag 0x8000000: Ru'Hmet's
+    /// `aau1` haze by the gate, Pso'Xja's `uba1`; in the layer its outline showed over the corridor's walls, emulator
+    /// run 207), blends by alpha or adds (the layer is premultiplied:
+    /// it can't subtract from or darken the scene under it, so those stay full size), with the camera inside its
+    /// bounding sphere (origin = out words 12..14, reach = mesh radius x the largest axis scale, at most NEAR_MAX).
+    /// The layer has no scene depth: such a shell's far side shows over scenery nearer than it.
+    fn near_shell(&self, fx: &Effects, e: usize, out: &[f32], mode: u32, flags: u32) -> bool {
+        if !is_mesh(fx, e) {
+            return false;
+        }
+        let Some(reach) = self.layer_reach(fx, e, out, mode, flags, false) else { return false };
+        let at = Vec3::new(out[12], out[13], out[14]);
+        // Round the camera, not merely reaching it: its middle within half its reach of the eye. Windurst Walls'
+        // `myr2` light shafts (34 units across, the middle 27 up the tunnel, emulator run 237) passed the old
+        // "eye inside the sphere" test and were laid over the arch in front of them (console run 100 shot 2).
+        let yes = reach <= NEAR_MAX && at.length_squared() < 0.25 * reach * reach;
+        yes
+    }
+
+    /// A mesh or a plain sprite (not a particle set, not a flare) the layer can take: the zone's (or an interior's) own
+    /// generators only, followed up through the elements that emitted them (an action's or a spell's effect round us
+    /// stays full size: emulator run 208, a Gazer's Burn round our character in first person went in); no depth write, not
+    /// laid on the scenery (flag 0x8000000), alpha or additive. Its reach: the mesh radius, or the farthest corner of
+    /// the sprite's frame, x the largest axis scale.
+    /// Element `e`'s reach round its position for the wall check: a mesh's radius, a sprite frame's farthest corner, a
+    /// particle set's PARTS_REACH, x its largest axis scale (WALL_SIZE_MAX at most).
+    fn elem_size(&mut self, fx: &Effects, e: usize, o: usize) -> f32 {
+        const PARTS_REACH: f32 = 3.0;
+        let Some(c) = fx.elems.get(e).and_then(|c| c.as_ref()) else { return 0.0 };
+        let radius = match c.draw {
+            Draw::Mesh(id) => self.meshes.get(id as usize).and_then(|m| m.as_ref()).map_or(0.0, |m| m.radius),
+            Draw::Sprite(_) if c.parts.is_some() => PARTS_REACH,
+            Draw::Sprite(_) => {
+                let fi = self.el.get(e * w::WORDS + w::SFRAMES).map_or(0, |&f| f as usize) + self.outs[o + 22] as usize;
+                match self.frame_r.get(fi) {
+                    Some(&r) if !r.is_nan() => r,
+                    _ => {
+                        let r = fx.reg.sprite_frame_table.get(fi).map_or(0.0, |&[first, quads]| {
+                            let at = first as usize;
+                            fx.reg.sprite_verts.get(at..at + 6 * quads as usize).map_or(0.0, |vs| {
+                                vs.iter()
+                                    .map(|v| {
+                                        Vec3::new(f32::from_bits(v[0]), f32::from_bits(v[1]), f32::from_bits(v[2]))
+                                            .length()
+                                    })
+                                    .fold(0.0f32, f32::max)
+                            })
+                        });
+                        if let Some(slot) = self.frame_r.get_mut(fi) {
+                            *slot = r;
+                        }
+                        r
+                    }
+                }
+            }
+            _ => 0.0,
+        };
+        let out = &self.outs[o..o + 23];
+        let scale = [0, 4, 8].map(|k| Vec3::new(out[k], out[k + 1], out[k + 2]).length());
+        let r = radius * scale[0].max(scale[1]).max(scale[2]);
+        if r.is_finite() { r.min(WALL_SIZE_MAX) } else { WALL_SIZE_MAX }
+    }
+
+    /// VITA-DEBUG: the live elements of generators named `name`: what they draw and how big.
+    pub fn probe(&self, fx: &Effects, name: &[u8; 4]) -> String {
+        let n = fx.elems.len().min(self.outs.len() / OUT_WORDS);
+        let mut v = Vec::new();
+        for e in 0..n {
+            let Some(c) = fx.elems[e].as_ref() else { continue };
+            if fx.insts.get(c.inst).and_then(|x| x.as_ref()).is_none_or(|x| &x.name != name) {
+                continue;
+            }
+            let out = &self.outs[e * OUT_WORDS..e * OUT_WORDS + OUT_WORDS];
+            let scale = [0, 4, 8].map(|k| Vec3::new(out[k], out[k + 1], out[k + 2]).length());
+            let what = match c.draw {
+                Draw::Mesh(id) => self.meshes.get(id as usize).and_then(|m| m.as_ref()).map_or("mesh ?".into(), |m| {
+                    let (lib, node) = fx.reg.meshes[id as usize];
+                    let tex: Vec<String> = fx.reg.libs[lib]
+                        .meshes
+                        .get(&node)
+                        .map(|m| {
+                            m.groups
+                                .iter()
+                                .filter_map(|g| g.texture)
+                                .filter_map(|t| fx.reg.libs.get(t.0).and_then(|l| l.textures.get(t.1)))
+                                .map(|t| {
+                                    format!(
+                                        "{} {}x{} fmt {:#x} dxt {}",
+                                        t.name,
+                                        t.width,
+                                        t.height,
+                                        t.format,
+                                        t.dxt.is_some()
+                                    )
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let uv = fx.reg.libs[lib].meshes.get(&node).map(|m| {
+                        let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+                        for v in &m.verts {
+                            for k in 0..2 {
+                                lo[k] = lo[k].min(v.uv[k]);
+                                hi[k] = hi[k].max(v.uv[k]);
+                            }
+                        }
+                        (lo, hi)
+                    });
+                    format!(
+                        "tex {tex:?} uv {uv:?} mesh r {:.1} verts {} groups {} textured {} mmb {}",
+                        m.radius,
+                        m.groups.iter().map(|g| g.2).sum::<i32>(),
+                        m.groups.len(),
+                        m.groups.iter().filter(|g| g.0.is_some()).count(),
+                        m.mmb
+                    )
+                }),
+                Draw::Sprite(id) => format!("sprite {id} parts {:?}", c.parts),
+                ref d => format!("{d:?}"),
+            };
+            let _ = (what, c.flags, c.blend);
+            v.push(format!(
+                "({:.1} {:.1} {:.1} s{:.1} {}{}{})",
+                out[12],
+                out[13],
+                out[14],
+                scale[0].max(scale[1]).max(scale[2]),
+                out[23] as u32,
+                if self.culled.get(e).copied().unwrap_or(false) { "c" } else { "" },
+                if self.glow.get(e).copied().unwrap_or(false) { " GLOW" } else { "" }
+            ));
+        }
+        format!("{} live: {}", v.len(), v.join(" "))
+    }
+
+    /// `models`: a model's own generators (Owner::Actor: a conflux's haze, a furnace's glow) count too (glows only).
+    fn layer_reach(&self, fx: &Effects, e: usize, out: &[f32], mode: u32, flags: u32, models: bool) -> Option<f32> {
+        let c = fx.elems.get(e)?.as_ref()?;
+        if flags & 0x800_1000 != 0 {
+            return None;
+        }
+        let (mut at, mut zone) = (c.inst, false);
+        for _ in 0..8 {
+            match fx.insts.get(at).and_then(|x| x.as_ref()).map(|x| x.owner) {
+                Some(Owner::Zone | Owner::SubArea) => {
+                    zone = true;
+                    break;
+                }
+                Some(Owner::Actor(_)) => {
+                    zone = models;
+                    break;
+                }
+                Some(Owner::Element(e)) => match fx.elems.get(e).and_then(|c| c.as_ref()) {
+                    Some(c) => at = c.inst,
+                    None => break,
+                },
+                _ => break,
+            }
+        }
+        if !zone {
+            return None;
+        }
+        let radius = match c.draw {
+            Draw::Mesh(id) => {
+                let m = self.meshes.get(id as usize)?.as_ref()?;
+                if !matches!(blend_class(mode, !m.mmb), Some(1 | 2)) {
+                    return None;
+                }
+                m.radius
+            }
+            Draw::Sprite(id) => {
+                if c.parts.is_some()
+                    || self.sprite_gl.get(id as usize).copied().flatten().is_none_or(|s| s.1)
+                    || !matches!(blend_class(mode, false), Some(1 | 2))
+                {
+                    return None;
+                }
+                let fi = self.el[e * w::WORDS + w::SFRAMES] as usize + out[22] as usize;
+                let &[first, quads] = fx.reg.sprite_frame_table.get(fi)?;
+                let at = first as usize;
+                fx.reg
+                    .sprite_verts
+                    .get(at..at + 6 * quads as usize)?
+                    .iter()
+                    .map(|v| Vec3::new(f32::from_bits(v[0]), f32::from_bits(v[1]), f32::from_bits(v[2])).length())
+                    .fold(0.0f32, f32::max)
+            }
+            _ => return None,
+        };
+        let scale = [0, 4, 8].map(|k| Vec3::new(out[k], out[k + 1], out[k + 2]).length());
+        Some(radius * scale[0].max(scale[1]).max(scale[2]))
+    }
+
+    /// The wall check (WALL_CHECK) for this frame, before `update`: which zone / sub-area generators on screen have walls
+    /// between them and the eye (`blocked(a, b, stop)`: the zone's collision crosses a -> b short of `stop` from b).
+    /// Taken in turn within WALL_BUDGET; a generator stays as last found until its turn comes again (a new one starts
+    /// in sight).
+    pub fn check_walls(&mut self, fx: &Effects, f: &Frame, blocked: &dyn Fn(Vec3, Vec3, f32, &mut u32) -> bool) {
+        let t0 = Instant::now();
+        let ni = fx.insts.len();
+        self.walls.resize(ni, Wall::default());
+        for (i, w) in self.walls.iter_mut().enumerate() {
+            let src = fx.insts[i].as_ref().map(|x| x.src);
+            if w.src != src {
+                *w = Wall { src, ..Wall::default() };
+            }
+        }
+        let n = fx.elems.len().min(self.outs.len() / OUT_WORDS);
+        self.root.resize(n, u32::MAX);
+        self.stats.wall_rays = 0;
+        if !WALL_CHECK.load(std::sync::atomic::Ordering::Relaxed) {
+            self.walls.iter_mut().for_each(|w| w.hidden = false);
+            self.stats.wall_gens = [0, 0];
+            self.stats.wall_us = 0;
+            self.stats.wall_prep_us = 0;
+            return;
+        }
+        let key = (fx.reg.sprite_verts.as_ptr() as usize, fx.reg.sprite_verts.len());
+        if self.frame_r_key != key {
+            self.frame_r_key = key;
+            self.frame_r.clear();
+        }
+        if self.frame_r.len() < fx.reg.sprite_frame_table.len() {
+            self.frame_r.resize(fx.reg.sprite_frame_table.len(), f32::NAN);
+        }
+        // Each element's root generator (its own, or up the chain of elements that emitted it, when the zone's) and the
+        // boxes round each root's elements on screen: a quarter of the element slots a frame (WALL_PREP_PARTS), the
+        // boxes taking effect when the last quarter is done. All at once cost the console 1.3 ms a frame (run 106).
+        let part = self.wall_part as usize;
+        for e in (part..n).step_by(WALL_PREP_PARTS) {
+            self.root[e] = u32::MAX;
+            if self.outs[e * OUT_WORDS + 23] < 0.5 {
+                continue;
+            }
+            let Some(c) = fx.elems[e].as_ref() else { continue };
+            if self.el.get(e * w::WORDS + w::FLAGS).is_none_or(|&fl| fl & SKY_FLAG != 0) {
+                continue;
+            }
+            let mut at = c.inst;
+            let mut root = None;
+            for _ in 0..8 {
+                match fx.insts.get(at).and_then(|x| x.as_ref()).map(|x| x.owner) {
+                    Some(Owner::Zone | Owner::SubArea) => {
+                        root = Some(at);
+                        break;
+                    }
+                    Some(Owner::Element(p)) => match fx.elems.get(p).and_then(|c| c.as_ref()) {
+                        Some(c) => at = c.inst,
+                        None => break,
+                    },
+                    _ => break,
+                }
+            }
+            let Some(r) = root else { continue };
+            self.root[e] = r as u32;
+            let b = e * BACK_WORDS + crate::fx::elem::back::WORLD;
+            let Some(p) = self
+                .back
+                .get(b..b + 3)
+                .map(|v| Vec3::new(f32::from_bits(v[0]), f32::from_bits(v[1]), f32::from_bits(v[2])))
+            else {
+                continue;
+            };
+            if !p.is_finite() {
+                continue;
+            }
+            // The box takes in the element's own size: a light shaft 34 across shows through an opening while its
+            // origin is behind the stone (emulator run 248 shot 9).
+            let size = self.elem_size(fx, e, e * OUT_WORDS);
+            let (plo, phi) = (p - Vec3::splat(size), p + Vec3::splat(size));
+            let w = &mut self.walls[r];
+            if w.b_on {
+                (w.b_lo, w.b_hi) = (w.b_lo.min(plo), w.b_hi.max(phi));
+            } else {
+                (w.b_on, w.b_lo, w.b_hi) = (true, plo, phi);
+            }
+        }
+        self.wall_part = ((part + 1) % WALL_PREP_PARTS) as u8;
+        if self.wall_part == 0 {
+            for w in &mut self.walls {
+                (w.on_screen, w.lo, w.hi) = (w.b_on, w.b_lo, w.b_hi);
+                w.b_on = false;
+            }
+        }
+        let inv = f.view.inverse();
+        let (right, up) = (inv.x_axis.truncate().normalize_or_zero(), inv.y_axis.truncate().normalize_or_zero());
+        // The middle first (most generators on screen are in sight: one ray), then a 3 x 3 grid across the view.
+        let around = [Vec3::ZERO, right + up, up - right, right - up, -right - up, up, -up, right, -right];
+        let eye = f.eye;
+        let mut rays = 0usize;
+        let start = self.wall_next.min(ni);
+        let mut k = 0;
+        self.wall_frames += 1;
+        self.stats.wall_prep_us = t0.elapsed().as_micros() as u32;
+        // The rays' own budget: the preparation above must not use it up (they would never run).
+        let t1 = Instant::now();
+        while k < ni && t1.elapsed() < WALL_BUDGET {
+            let i = (start + k) % ni;
+            k += 1;
+            if i + 1 == ni {
+                // The last slot: a full pass done.
+                self.stats.wall_pass = self.wall_frames;
+                self.wall_frames = 0;
+            }
+            if !self.walls[i].on_screen {
+                continue;
+            }
+            // Its place: the box round its elements on screen, where they were drawn (a generator's own position
+            // misleads: Al'Taieu's haze sheets follow the camera, emulator run 245).
+            let (lo, hi) = (self.walls[i].lo, self.walls[i].hi);
+            let p = (lo + hi) * 0.5;
+            // Half the box across (the outer points go that far round the middle along the view's axes).
+            let size = ((hi - lo).max_element() * 0.5).max(WALL_R);
+            let d = (p - eye).length();
+            // Big for its distance (a glow or haze over much of the view) is never hidden: seen in part through an
+            // opening, its sample points can all land on stone (console run 104 shots 6-8: the Windurst Walls tunnel's
+            // lantern glow through the arch went dark), and the quarter-resolution layer takes its fill cost anyway.
+            if !d.is_finite() || d < WALL_NEAR + size || size > WALL_BIG * d {
+                self.walls[i].hidden = false;
+                continue;
+            }
+            // Each point's line tries the face that blocked it last time first (stored + 1; 0 none).
+            let faces = &mut self.walls[i].faces;
+            let hidden = around.iter().zip(faces.iter_mut()).all(|(&a, face)| {
+                let q = p + a * size;
+                rays += 1;
+                let mut hint = face.wrapping_sub(1);
+                let hit = blocked(eye, q, WALL_MARGIN, &mut hint);
+                *face = hint.wrapping_add(1);
+                hit
+            });
+            self.walls[i].hidden = hidden;
+        }
+        self.wall_next = if ni == 0 { 0 } else { (start + k) % ni };
+        self.stats.wall_rays = rays;
+        self.stats.wall_us = t1.elapsed().as_micros() as u32;
+        let on = self.walls.iter().filter(|w| w.on_screen).count();
+        let hid = self.walls.iter().filter(|w| w.on_screen && w.hidden).count();
+        self.stats.wall_gens = [on, hid];
+    }
+
+    /// GLOW_LAYER's picks for this frame: shown layer meshes and sprites (not sky) at least GLOW_MIN of the view across
+    /// that nothing hides: `seen(p, d)` (p in view space; the zone's collision ray from the eye) is true when the ray
+    /// to p meets nothing nearer than d. Any other glow stays full size, with the scene's depth. Windurst's lantern halos `ml11`..`ml14` are
+    /// additive sprites 3-8 units from the eye there (emulator run 232).
+    /// `proj`: the frame's projection (each glow's share of the screen, for the status line). Under GLOW_AUTO the glows
+    /// go in only while GlowAuto's last trial found the layer faster (near shells always do).
+    fn pick_glows(&mut self, fx: &Effects, seen: &dyn Fn(Vec3, f32) -> bool, proj: &Mat4) {
+        let n = fx.elems.len().min(self.outs.len() / OUT_WORDS);
+        self.glow.clear();
+        self.glow.resize(n, false);
+        let glow_on = GLOW_LAYER.load(std::sync::atomic::Ordering::Relaxed);
+        let near_on = NEAR_LAYER.load(std::sync::atomic::Ordering::Relaxed);
+        self.stats.glow_area = 0.0;
+        self.stats.glow_cands = 0;
+        if !glow_on && !near_on {
+            return;
+        }
+        // Screens covered: a glow's square, half-diagonal `reach` at depth d, in NDC is 2 (reach / d)^2 x p00 x p11
+        // of NDC's 4.
+        let ndc = proj.x_axis.x.abs() * proj.y_axis.y.abs() * 0.5;
+        let mut area = 0.0f32;
+        let mut glows = Vec::new();
+        for e in 0..n {
+            let o = e * OUT_WORDS;
+            if fx.elems[e].is_none() || self.outs[o + 23] < 0.5 {
+                continue;
+            }
+            let flags = self.el[e * w::WORDS + w::FLAGS];
+            let mode = self.el[e * w::WORDS + w::BLEND] & 0xff;
+            let out = &self.outs[o..o + OUT_WORDS];
+            // Model generators' glows too (Walk of Echoes' conflux haze `lit0`: 4 additive layers a conflux, one conflux
+            // on screen 42 ms a frame, 18.8 with it hidden, console run 112).
+            let Some(reach) = self.layer_reach(fx, e, out, mode, flags, true) else { continue };
+            let at = Vec3::new(out[12], out[13], out[14]);
+            let d = at.length();
+            if !(reach.is_finite() && d.is_finite()) {
+                continue;
+            }
+            // Sky-ordered elements (flag 0x400000) are not glows; Al'Taieu's haze sheets carry it and are near shells.
+            let glow = glow_on && flags & SKY_FLAG == 0 && reach >= GLOW_MIN * d && reach <= NEAR_MAX;
+            let shell = near_on && self.near_shell(fx, e, out, mode, flags);
+            if !glow && !shell {
+                continue;
+            }
+            // Its middle and the corners of its square across the view: the layer has no depth, so a wall nearer
+            // than the glow anywhere over it would be painted over (console run 100 shot 2: a lantern's glow up a
+            // tunnel laid over the arch in front of it, the middle in sight). Something at the glow's own depth is its
+            // wall (lanterns hang on one) and lets it in.
+            let r = reach * 0.4;
+            // A near shell's points: the three above its middle (up, up-left, up-right). Al'Taieu's haze sheets have
+            // their middles under the ground (11 below the eye, emulator run 242): the ground in front of their lower
+            // parts is laid over as before. Walls and arches stand beside and above (run 102 shot 1: the tunnel's
+            // light shafts over the arch). A glow tests its middle and four corners.
+            let points = if shell {
+                [Vec3::new(0.0, r, 0.0), Vec3::new(r, r, 0.0), Vec3::new(-r, r, 0.0)].to_vec()
+            } else {
+                // A glow: its middle and upper corners. The lower ones were under the floor for a glow low over it
+                // (the conflux's haze, ~8 from the eye: rejected, console runs 115-117), as for near shells.
+                [Vec3::ZERO, Vec3::new(r, r, 0.0), Vec3::new(-r, r, 0.0)].to_vec()
+            };
+            self.glow[e] = points.iter().all(|&o| {
+                // A near shell: nothing nearer than each point itself (console run 102 shot 1: from the stair foot
+                // the tunnel's light shafts passed the glows' looser rule and lay over the arch).
+                // A glow: nothing nearer than its middle's depth less half its reach, at most GLOW_WALL (the wall a
+                // lantern hangs on; a 34-unit light shaft took the arch as "its wall" in third person, emulator run
+                // 249 shot 1).
+                let near = if shell { (at + o).length() - 1.0 } else { d - (reach * 0.5).min(GLOW_WALL) - 1.0 };
+                seen(at + o, near)
+            });
+            if self.glow[e] {
+                if !shell {
+                    area += ((reach / d.max(0.1)).powi(2) * ndc).min(1.0);
+                    glows.push(e);
+                }
+            }
+        }
+        self.stats.glow_area = area;
+        self.stats.glow_cands = glows.len();
+        // GLOW_AUTO: the glows (not near shells) go to the layer only while its trial says so.
+        if GLOW_AUTO.load(std::sync::atomic::Ordering::Relaxed) && !self.glow_auto.layer {
+            for e in glows {
+                self.glow[e] = false;
+            }
+        }
+        self.owners.clear();
+        self.model_glows = 0;
+        for e in 0..n {
+            if let Some(id) =
+                self.glow[e].then(|| fx.elems[e].as_ref().and_then(|c| Self::model_owner(fx, c))).flatten()
+            {
+                self.model_glows += 1;
+                if !self.owners.contains(&id) {
+                    self.owners.push(id);
+                }
+            }
+        }
+    }
+
+    /// GLOW_AUTO's state for the status line.
+    pub fn glow_auto_text(&self) -> String {
+        use std::sync::atomic::Ordering::Relaxed;
+        if !(GLOW_LAYER.load(Relaxed) && GLOW_AUTO.load(Relaxed)) {
+            return "off".into();
+        }
+        let a = &self.glow_auto;
+        let now = if a.layer { "in the layer" } else { "full size" };
+        match (a.trial.is_some(), a.last) {
+            (true, _) => format!("{now}, trying"),
+            (false, Some((on, off))) => format!("{now}, last {on:.1} ms with / {off:.1} without"),
+            (false, None) => now.into(),
+        }
+    }
+
+    /// GLOW_AUTO after each frame: `ms`, the frame's time. While glows are in view, now and then a trial: GLOW_WINDOW
+    /// frames in each mode (after GLOW_SETTLE), then the layer is kept only if its frames were GLOW_LEAD or less of
+    /// the full-size ones (ties go to full size: the sharper picture). Logs each outcome.
+    pub fn glow_frame(&mut self, ms: f32) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let a = &mut self.glow_auto;
+        if !(GLOW_LAYER.load(Relaxed) && GLOW_AUTO.load(Relaxed)) {
+            (a.trial, a.next, a.gone) = (None, None, None);
+            return;
+        }
+        let now = Instant::now();
+        if self.stats.glow_cands == 0 {
+            // No glows: a trial under way stops (back to its first mode); after GLOW_GONE the next view starts afresh.
+            if let Some(t) = a.trial.take() {
+                a.layer = t.first;
+            }
+            let since = *a.gone.get_or_insert(now);
+            if now - since >= GLOW_GONE {
+                a.next = None;
+            }
+            return;
+        }
+        a.gone = None;
+        let Some(t) = a.trial.as_mut() else {
+            // Slower than the trial found for this mode: the view changed (walked into a tunnel): try again now.
+            a.avg = (a.avg.0 + ms, a.avg.1 + 1);
+            if a.avg.1 >= GLOW_AVG {
+                let mean = a.avg.0 / a.avg.1 as f32;
+                a.avg = (0.0, 0);
+                let was = a.last.map(|(on, off)| if a.layer { on } else { off });
+                if was.is_some_and(|w| mean > w * GLOW_RISE && mean > GLOW_SLOW)
+                    && a.ended.is_none_or(|e| now - e >= GLOW_SOON)
+                {
+                    a.next = None;
+                }
+            }
+            if a.next.is_none_or(|n| now >= n) {
+                a.avg = (0.0, 0);
+                a.trial = Some(GlowTrial { first: a.layer, step: 0, frames: 0, sum: [0.0; 2] });
+            }
+            return;
+        };
+        t.frames += 1;
+        if t.frames > GLOW_SETTLE {
+            t.sum[t.step] += ms;
+        }
+        if t.frames < GLOW_SETTLE + GLOW_WINDOW {
+            return;
+        }
+        if t.step == 0 {
+            (t.step, t.frames) = (1, 0);
+            a.layer = !t.first;
+            return;
+        }
+        let mean = t.sum.map(|x| x / GLOW_WINDOW as f32);
+        let (on, off) = if t.first { (mean[0], mean[1]) } else { (mean[1], mean[0]) };
+        let layer = on <= off * GLOW_LEAD;
+        if layer != a.layer || a.last.is_none() {
+            log::info!(
+                "glow layer auto: {on:.1} ms a frame with it, {off:.1} without ({} glows) -> {}",
+                self.stats.glow_cands,
+                if layer { "in the layer" } else { "full size" }
+            );
+        }
+        (a.layer, a.trial, a.next, a.last) = (layer, None, Some(now + GLOW_RECHECK), Some((on, off)));
+        (a.ended, a.avg) = (Some(now), (0.0, 0));
+    }
+
+    /// FX_BUDGET's cut-off, once every CUT_EVERY: the view distance of the budget's nearest shown elements (sky
+    /// ones apart), from each element's depth as last updated (left-out ones included); none when they fit.
+    fn set_cut(&mut self, fx: &Effects, n: usize) {
+        let budget = FX_BUDGET.load(std::sync::atomic::Ordering::Relaxed);
+        if budget == 0 {
+            self.cut = f32::INFINITY;
+            return;
+        }
+        if self.cut_at.is_some_and(|t| t.elapsed() < CUT_EVERY) {
+            return;
+        }
+        self.cut_at = Some(Instant::now());
+        let mut depths: Vec<f32> = (0..n)
+            .filter(|&i| {
+                let o = i * OUT_WORDS;
+                (self.outs[o + 23] >= 0.5 || self.culled.get(i).copied().unwrap_or(false))
+                    && self.el.get(i * w::WORDS + w::FLAGS).is_some_and(|&f| f & SKY_FLAG == 0)
+                    && !is_mesh(fx, i)
+            })
+            .map(|i| -self.outs[i * OUT_WORDS + 14])
+            .filter(|d| d.is_finite())
+            .collect();
+        self.cut = if depths.len() <= budget {
+            f32::INFINITY
+        } else {
+            let (_, d, _) = depths.select_nth_unstable_by(budget, |a, b| a.total_cmp(b));
+            // Never nearer than 10: what is close stays whatever the count.
+            d.max(10.0)
+        };
     }
 
     /// Variant `v`'s program in use (switched only when it changes) with the draw's uniforms.
@@ -663,7 +1572,7 @@ impl EffectsGl {
     /// The weather layer, made if not yet; false when it can't be.
     fn ensure_layer(&mut self) -> bool {
         if self.layer.is_none() && !self.layer_failed {
-            match Layer::new() {
+            match Layer::new(LW, LH) {
                 Ok(l) => {
                     log::info!("weather layer: {LW} x {LH} target made");
                     self.layer = Some(l);
@@ -677,31 +1586,125 @@ impl EffectsGl {
         self.layer.is_some()
     }
 
+    /// The late layer (MODEL GLOWS), made if not yet; false when it can't be (model glows then go to the first one).
+    fn ensure_late(&mut self) -> bool {
+        if self.late.is_none() && !self.late_failed {
+            match Layer::new(LW, LH) {
+                Ok(l) => {
+                    log::info!("model glow layer: {LW} x {LH} target made");
+                    self.late = Some(l);
+                }
+                Err(e) => {
+                    log::warn!("model glow layer not made: {e:#}");
+                    self.late_failed = true;
+                }
+            }
+        }
+        self.late.is_some()
+    }
+
+    fn late_in_use(&self) -> bool {
+        self.late_now
+    }
+
+    /// Whether element `c` comes from a model's own generators (Owner::Actor at the root of its owner chain).
+    fn model_owned(fx: &Effects, c: &crate::fx::ElemCpu) -> bool {
+        Self::model_owner(fx, c).is_some()
+    }
+
+    /// The actor whose model's generators element `c` comes from (Owner::Actor at the root of its owner chain).
+    fn model_owner(fx: &Effects, c: &crate::fx::ElemCpu) -> Option<u32> {
+        let mut at = c.inst;
+        for _ in 0..8 {
+            match fx.insts.get(at).and_then(|x| x.as_ref()).map(|x| x.owner) {
+                Some(Owner::Actor(id)) => return Some(id),
+                Some(Owner::Element(e)) => at = fx.elems.get(e).and_then(|c| c.as_ref())?.inst,
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// The actors whose model glows are in the late layer this frame: World::draw_actors draws them, then
+    /// `composite_late`, then everyone else (MODEL GLOWS).
+    pub fn late_owners(&self) -> &[u32] {
+        if self.late_in > 0 && self.layer_ready { &self.owners } else { &[] }
+    }
+
+    /// The late layer laid on: after the models that own its glows (the conflux's crystal under its haze), before
+    /// the other characters (a character in front of a conflux is not tinted: console run 118 shot 1).
+    pub fn composite_late(&mut self) {
+        if self.late_in > 0 && self.layer_ready && !self.late_done {
+            let t0 = Instant::now();
+            if let Some(l) = self.late.as_ref() {
+                Self::lay_on(l);
+                self.stats.draws += 1;
+            }
+            self.late_done = true;
+            self.stats.draw_us += t0.elapsed().as_micros() as u64;
+        }
+    }
+
     /// The weather's precipitation into the quarter-resolution layer, BEFORE the frame starts (render::begin_frame):
     /// the layer needs nothing of the scene, and drawing it here keeps the frame's own scene in one piece (run 063:
     /// switching to the layer after the scenery and back cost 8-10 ms of CPU waiting in Valkurm). Then `draw` with
     /// `lowres` leaves those elements out and lays the layer over the rest. False if the layer can't be made.
-    pub fn draw_layer(&mut self, fx: &Effects, proj: &Mat4, fog_color: [f32; 3], fog: [f32; 2]) -> bool {
+    /// `weather` / `near`: the precipitation, the near shells (NEAR_LAYER) go to the layer. False too when nothing
+    /// went in (no composite then: it is a full-screen blend).
+    pub fn draw_layer(
+        &mut self,
+        fx: &Effects,
+        proj: &Mat4,
+        fog_color: [f32; 3],
+        fog: [f32; 2],
+        weather: bool,
+        near: bool,
+        seen: &dyn Fn(Vec3, f32) -> bool,
+    ) -> bool {
         self.stats.reset_draw();
+        self.pick_glows(fx, seen, proj);
+        self.lay = (weather, near);
+        self.near_in = 0;
+        self.composited = false;
         if !self.ensure_layer() {
             return false;
         }
-        let Some(l) = self.layer.as_ref() else { return false };
-        unsafe {
-            glBindFramebuffer(GL_FRAMEBUFFER, l.fbo);
-            glViewport(0, 0, LW, LH);
-            glClearColor(0.0, 0.0, 0.0, 0.0);
-            glClear(GL_COLOR_BUFFER_BIT);
-            glDisable(GL_DEPTH_TEST);
+        self.late_done = false;
+        self.late_now = self.model_glows > 0 && self.ensure_late();
+        let late_now = self.late_now;
+        self.late_in = 0;
+        for target in [1u8, 2] {
+            let l = if target == 2 {
+                if !late_now {
+                    continue;
+                }
+                self.late.as_ref()
+            } else {
+                self.layer.as_ref()
+            };
+            let Some(l) = l else { continue };
+            let before = self.stats.layered;
+            unsafe {
+                glBindFramebuffer(GL_FRAMEBUFFER, l.fbo);
+                glViewport(0, 0, l.w, l.h);
+                glClearColor(0.0, 0.0, 0.0, 0.0);
+                glClear(GL_COLOR_BUFFER_BIT);
+                glDisable(GL_DEPTH_TEST);
+            }
+            self.target = target;
+            self.pass(fx, proj, fog_color, fog, true, true);
+            self.target = 0;
+            if target == 2 {
+                self.late_in = self.stats.layered - before;
+            }
         }
-        self.pass(fx, proj, fog_color, fog, true, true);
         unsafe {
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
             glViewport(0, 0, W, H);
             glEnable(GL_DEPTH_TEST);
         }
-        self.layer_ready = true;
-        true
+        self.layer_ready = self.stats.layered > 0;
+        self.layer_ready
     }
 
     /// The drawn elements back to front, after the scenery and characters (depth tested, no culling). `lowres`: the
@@ -712,30 +1715,59 @@ impl EffectsGl {
             self.stats.reset_draw();
         }
         self.pass(fx, proj, fog_color, fog, false, lowres);
-        if lowres && let Some(l) = self.layer.as_ref() {
-            let t0 = Instant::now();
-            // The layer laid over the frame (premultiplied).
-            unsafe {
-                glEnable(GL_BLEND);
-                glBlendEquation(GL_FUNC_ADD);
-                glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
-                glDepthMask(GL_FALSE);
-                glDisable(GL_DEPTH_TEST);
-                glUseProgram(l.prog);
-                glBindTexture(GL_TEXTURE_2D, l.tex);
-                glBindBuffer(GL_ARRAY_BUFFER, l.vbo);
-                glDisableVertexAttribArray(1);
-                glDisableVertexAttribArray(2);
-                glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 8, std::ptr::null());
-                glDrawArrays(GL_TRIANGLES, 0, 6);
-                glEnableVertexAttribArray(1);
-                glEnableVertexAttribArray(2);
-                glEnable(GL_DEPTH_TEST);
-                glDepthMask(GL_TRUE);
-                glDisable(GL_BLEND);
-            }
+        if lowres && !std::mem::take(&mut self.composited) {
+            self.composite();
+        }
+        // MODEL GLOWS: World::draw_actors lays the late layer on between the owners and the rest; if it didn't (no
+        // owner drawn), now.
+        if lowres && self.late_in > 0 && !self.late_done {
+            self.layer_ready = true;
+            self.composite_late();
+            self.layer_ready = false;
+        }
+    }
+
+    /// With near shells in the layer (Al'Taieu's haze sheets): the layer laid over the frame now, after the scenery and
+    /// before the characters. The layer has no depth, and laid on last it covered our character and the grotto's puddles
+    /// went over his legs (console run 092): drawn first, the characters cover it, as the shells' own depth test does
+    /// at full size when they lie behind us. Characters beyond a sheet miss its tint. Weather only: `draw` lays it on
+    /// last, over everything, as before.
+    pub fn composite_early(&mut self) {
+        if self.layer_ready && self.near_in > 0 {
+            self.composite();
+            self.composited = true;
+        }
+    }
+
+    /// The layer laid over the frame (premultiplied).
+    fn composite(&mut self) {
+        let t0 = Instant::now();
+        if let Some(l) = self.layer.as_ref() {
+            Self::lay_on(l);
             self.stats.draws += 1;
-            self.stats.draw_us += t0.elapsed().as_micros() as u64;
+        }
+        self.stats.draw_us += t0.elapsed().as_micros() as u64;
+    }
+
+    fn lay_on(l: &Layer) {
+        unsafe {
+            glEnable(GL_BLEND);
+            glBlendEquation(GL_FUNC_ADD);
+            glBlendFunc(GL_ONE, GL_ONE_MINUS_SRC_ALPHA);
+            glDepthMask(GL_FALSE);
+            glDisable(GL_DEPTH_TEST);
+            glUseProgram(l.prog);
+            glBindTexture(GL_TEXTURE_2D, l.tex);
+            glBindBuffer(GL_ARRAY_BUFFER, l.vbo);
+            glDisableVertexAttribArray(1);
+            glDisableVertexAttribArray(2);
+            glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 8, std::ptr::null());
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+            glEnableVertexAttribArray(1);
+            glEnableVertexAttribArray(2);
+            glEnable(GL_DEPTH_TEST);
+            glDepthMask(GL_TRUE);
+            glDisable(GL_BLEND);
         }
     }
 
@@ -794,6 +1826,10 @@ impl EffectsGl {
         // sprite 0, kic? on 1, in turns of five); any other blend keeps a single batch of consecutive elements.
         let mut pool = std::mem::take(&mut self.batch);
         let mut npend = 0usize;
+        // Every pending batch commutes (additive / subtractive), and the slot the last sprite went to: a sprite's
+        // batch was found by scanning every pending one twice (the grotto: ~60 pending).
+        let mut pend_commute = true;
+        let mut last_slot = usize::MAX;
         let mut batches = 0;
         let commutes = |class: usize| matches!(class, 2 | 4);
         let mut split = [0u64; 5];
@@ -838,6 +1874,7 @@ impl EffectsGl {
                     verts.clear();
                 }
                 npend = 0;
+                pend_commute = true;
                 if let Some(t) = tf0 {
                     split[3] += t.elapsed().as_micros() as u64;
                 }
@@ -847,7 +1884,34 @@ impl EffectsGl {
         // Only what this frame's update shows (out word 23), before the sort: same order as sorting all.
         let outs = &self.outs;
         let t_sort = Instant::now();
-        let items = fx.draw_items_keyed_if(|e| outs.get(e as usize * OUT_WORDS + 23).is_some_and(|&v| v >= 0.5));
+        let culled = &self.culled;
+        let hide = FX_HIDE.lock().map(|h| h.clone()).unwrap_or_default();
+        let side = FX_HIDE_SIDE.load(std::sync::atomic::Ordering::Relaxed);
+        let hidden = |e: usize| {
+            let o = e * OUT_WORDS;
+            let (z, d) = outs.get(o + 12..o + 15).map_or((0.0, 0.0), |p| (p[2], Vec3::new(p[0], p[1], p[2]).length()));
+            let side_ok = match side {
+                1 => z > 0.0,
+                2 => z <= 0.0,
+                3 => d < 10.0,
+                4 => d >= 10.0,
+                _ => true,
+            };
+            side_ok
+                && !hide.is_empty()
+                && (hide.contains(&[b'*', 0, 0, 0])
+                    || fx
+                        .elems
+                        .get(e)
+                        .and_then(|c| c.as_ref())
+                        .and_then(|c| fx.insts.get(c.inst)?.as_ref())
+                        .is_some_and(|x| hide.iter().any(|h| h[..] == x.name[..])))
+        };
+        let items = fx.draw_items_keyed_if(|e| {
+            outs.get(e as usize * OUT_WORDS + 23).is_some_and(|&v| v >= 0.5)
+                && !culled.get(e as usize).copied().unwrap_or(false)
+                && !hidden(e as usize)
+        });
         // The sort alone; the pass's GL setup before it goes to "other".
         split[0] = t_sort.elapsed().as_micros() as u64;
         split[4] = (t_sort - t0).as_micros() as u64;
@@ -874,12 +1938,24 @@ impl EffectsGl {
                         fx.insts.get(c.inst).and_then(|x| x.as_ref()).map(|x| x.owner),
                         Some(Owner::Weather(_))
                     );
-                if (lowres || in_layer) && precip != in_layer {
-                    continue;
-                }
                 let o = e as usize * OUT_WORDS;
                 if self.outs[o + 23] < 0.5 {
                     continue;
+                }
+                if lowres || in_layer {
+                    // pick_glows' picks: big glows and near shells that nothing hides; model glows to the late layer.
+                    let shell = self.lay.1 && self.glow.get(e as usize).copied().unwrap_or(false);
+                    let to = if self.lay.0 && precip {
+                        1
+                    } else if shell {
+                        if self.late_in_use() && Self::model_owned(fx, c) { 2 } else { 1 }
+                    } else {
+                        0
+                    };
+                    if to != self.target {
+                        continue;
+                    }
+                    self.near_in += (in_layer && shell) as usize;
                 }
                 precips += precip as usize;
                 let eb = e as usize * w::WORDS;
@@ -909,7 +1985,19 @@ impl EffectsGl {
                 }
                 let mut u = Uniforms { mv: [0.0; 16], uv: [out[20], out[21]], zfix, tf, sw: [vonly, mode as f32, 0.0] };
                 u.mv.copy_from_slice(&out[..16]);
-                let batchable = c.parts.is_none() && matches!(c.draw, Draw::Sprite(id) if !fx.reg.sprite_is_flare(id));
+                // A sprite's texture and flare flag (sprite_gl; looked up the old way if it is missing).
+                let sprite = match c.draw {
+                    Draw::Sprite(id) => Some(self.sprite_gl.get(id as usize).copied().flatten().unwrap_or_else(|| {
+                        let r = fx.reg.sprites[id as usize];
+                        let tex = fx.reg.libs[r.0].sprites.get(&r.1).and_then(|s| s.texture);
+                        (
+                            tex.and_then(|t| self.textures.get(&t).copied()).unwrap_or(self.white),
+                            fx.reg.sprite_is_flare(id),
+                        )
+                    })),
+                    _ => None,
+                };
+                let batchable = c.parts.is_none() && sprite.is_some_and(|s| !s.1);
                 if !batchable {
                     flush!();
                 }
@@ -946,7 +2034,7 @@ impl EffectsGl {
                             }
                             u.tf = tf;
                             u.sw[2] = fog_on(variant);
-                            let t = tex.and_then(|t| self.textures.get(&t).copied()).unwrap_or(self.white);
+                            let t = tex.unwrap_or(self.white);
                             self.prep(variant as usize, &mut cur, &u, &mut last_u);
                             unsafe {
                                 glBindTexture(GL_TEXTURE_2D, t);
@@ -957,10 +2045,8 @@ impl EffectsGl {
                         drawn += 1;
                         layered += in_layer as usize;
                     }
-                    Draw::Sprite(id) if !fx.reg.sprite_is_flare(id) => {
-                        let r = fx.reg.sprites[id as usize];
-                        let tex = fx.reg.libs[r.0].sprites.get(&r.1).and_then(|s| s.texture);
-                        let t = tex.and_then(|t| self.textures.get(&t).copied()).unwrap_or(self.white);
+                    Draw::Sprite(_) if sprite.is_some_and(|s| !s.1) => {
+                        let t = sprite.map_or(self.white, |s| s.0);
                         let fi = self.el[eb + w::SFRAMES] as usize + out[22] as usize;
                         let Some(&[first, quads]) = fx.reg.sprite_frame_table.get(fi) else { continue };
                         class = blend_class(mode, false).unwrap_or(class);
@@ -986,9 +2072,13 @@ impl EffectsGl {
                                 // The pending batch to add to: the one with this key when everything pending (and
                                 // this) commutes, else the last if it has this key; otherwise a new one (after a
                                 // flush unless all commute).
-                                let all_commute = commutes(class) && pool[..npend].iter().all(|b| commutes(b.0.1));
+                                let all_commute = commutes(class) && pend_commute;
                                 let found = if all_commute {
-                                    pool[..npend].iter().position(|b| b.0 == key)
+                                    if last_slot < npend && pool[last_slot].0 == key {
+                                        Some(last_slot)
+                                    } else {
+                                        pool[..npend].iter().position(|b| b.0 == key)
+                                    }
                                 } else {
                                     npend.checked_sub(1).filter(|&l| pool[l].0 == key)
                                 };
@@ -1002,10 +2092,12 @@ impl EffectsGl {
                                             pool.push((key, Vec::new()));
                                         }
                                         pool[npend].0 = key;
+                                        pend_commute &= commutes(class);
                                         npend += 1;
                                         npend - 1
                                     }
                                 };
+                                last_slot = slot;
                                 let batch = &mut pool[slot].1;
                                 let mv = Mat4::from_cols_slice(&out[..16]);
                                 let at = first as usize;
@@ -1100,6 +2192,7 @@ impl EffectsGl {
             split[last_kind] += (t_el.elapsed().as_micros() as u64).saturating_sub(split[3] - flush_mark);
         }
         flush!();
+        let _ = pend_commute;
         let _ = npend; // the last flush!() resets it for nobody
         self.batch = pool;
         let _ = cur;
@@ -1122,6 +2215,9 @@ impl EffectsGl {
         st.particles += particles;
         st.clear += clear;
         st.layered += layered;
+        if self.target == 2 {
+            st.late += layered;
+        }
         st.precip += precips;
         for (a, b) in st.skipped.iter_mut().zip(skipped) {
             *a += b;

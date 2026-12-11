@@ -68,6 +68,8 @@ pub enum Page {
     Warp,
     /// Test spots (vita/spots.rs: the sweep's slow views).
     Spots,
+    /// Lua scripts in ux0:data/vana-client/scripts (vita/script.rs).
+    Scripts,
     /// Forcing the zone's weather on our side only (user request, for testing the weather's looks).
     Weather,
     /// Setting the time of day on our side only (user request, for testing the light).
@@ -106,13 +108,27 @@ pub enum Item {
     /// the Vita adds 25 / 50 / 60 / 75% and Auto (by weather) for fill rate). The weather generators' particles only; the sky stays.
     WeatherFx(u8),
     /// The weather drawn at quarter resolution (on / off).
-    WeatherLayer(bool),
+    /// Effect shells round the camera drawn at quarter resolution (render::effects::NEAR_LAYER).
+    NearLayer(bool),
+    /// Effects behind walls left out (render::effects::WALL_CHECK) or drawn.
+    WallCheck(bool),
+    /// Threads the effects' element update runs on (render::effects::FX_THREADS).
+    FxThreads(usize),
     /// First-person view on / off (a test view: level, along our facing when turned on or placed by the server).
     FirstPerson(bool),
     /// A test spot (vita/spots.rs SPOTS index).
     Spot(usize),
+    /// Runs scripts/<name>.lua; stops the running script.
+    RunScript(String),
+    StopScript,
+    /// Closes the remote control for the session (vita/remote.rs).
+    RemoteOff,
     /// Scenery draws with shared buffers (render/vita/zone.rs SHARED_BUFFERS) or buffers set per draw (A/B test).
     SceneryShared(bool),
+    /// Characters drawn at most (world.rs CHAR_CAP; 0 = all).
+    CharCap(usize),
+    /// The effects budget (render/vita/effects.rs FX_BUDGET; 0 = none).
+    FxBudget(usize),
     /// Music (true) or sound effects volume set to this percent (VOLUMES; the game's config 10 / 9).
     Volume(bool, u8),
     /// Main menu rows that open what the action menu has: Magic (true) or Abilities (false) categories.
@@ -186,9 +202,10 @@ fn setting_rows(c: &Ctx, v: &mut Vec<(String, Item)>) {
         format!("Weather effects: {}", level_name(lvl as u8, c.weather_auto)),
         Item::WeatherFx(((lvl + WEATHER_LEVELS.len() - 1) % WEATHER_LEVELS.len()) as u8),
     ));
+    let near = crate::render::effects::NEAR_LAYER.load(std::sync::atomic::Ordering::Relaxed);
     v.push((
-        format!("Weather at quarter resolution: {}", if c.weather_layer { "On" } else { "Off" }),
-        Item::WeatherLayer(!c.weather_layer),
+        format!("Near effects at quarter resolution: {}", if near { "On" } else { "Off" }),
+        Item::NearLayer(!near),
     ));
     if let Some((m, e)) = c.volumes {
         v.push((format!("Music volume: {}", volume_name(m)), Item::Volume(true, next_volume(m))));
@@ -223,6 +240,14 @@ pub fn auto_density(weather: u16) -> f32 {
         8 | 9 => 0.6,
         _ => 1.0,
     }
+}
+
+/// Weathers whose precipitation goes to the quarter-resolution layer (LSB's xi.weather number): fog, rain / squall,
+/// dust / sand storm, wind / gales, snow / blizzards, thunder (rains). The layer has no scene depth, which is fine for
+/// a screen of falling streaks but not for the few small weather-folder elements of other weathers: a clear night in
+/// Windurst Walls drew a 3-pixel weather speck (flags 4) over the trees with it (console run 106 shots 15-20).
+pub fn layer_weather(weather: u16) -> bool {
+    matches!(weather, 3 | 6..=15)
 }
 
 /// The highest density Auto climbs to for a weather (user, console run 068: dust / sand storm at most 66%).
@@ -409,7 +434,6 @@ pub struct Ctx<'a> {
     /// Weather effects level (WEATHER_LEVELS) and the quarter-resolution layer; Auto's density now.
     pub weather_fx: u8,
     pub weather_auto: f32,
-    pub weather_layer: bool,
     pub first_person: bool,
     /// Music and sound effects volumes, percent (None: no sound output, the rows are left out).
     pub volumes: Option<(u8, u8)>,
@@ -417,6 +441,11 @@ pub struct Ctx<'a> {
     pub emotes: &'a [String],
     /// The Status panel's lines.
     pub status: &'a [String],
+    /// The scripts folder's scripts, and the one running.
+    pub scripts: &'a [String],
+    pub script_running: Option<&'a str>,
+    /// The remote control is listening (remote.txt was there).
+    pub remote: bool,
 }
 
 impl Menu {
@@ -441,6 +470,7 @@ impl Menu {
             Page::Gm => "GM commands",
             Page::Warp => "Warp (!zone)",
             Page::Spots => "Test spots",
+            Page::Scripts => "Scripts",
             Page::Weather => "Weather (this client only)",
             Page::Time => "Time of day (this client only)",
             Page::Raise => "You are offered a raise.",
@@ -526,6 +556,13 @@ impl Menu {
                 v.push(("GM commands".into(), Item::Page(Page::Gm)));
                 v.push(("Warp (!zone)".into(), Item::Page(Page::Warp)));
                 v.push(("Test spots (first person)".into(), Item::Page(Page::Spots)));
+                v.push(("Scripts (Lua)".into(), Item::Page(Page::Scripts)));
+                if c.remote {
+                    v.push((
+                        format!("Remote control: listening on port {} (close it)", super::remote::PORT),
+                        Item::RemoteOff,
+                    ));
+                }
                 v.push(("Weather (this client only)".into(), Item::Page(Page::Weather)));
                 v.push(("Time of day (this client only)".into(), Item::Page(Page::Time)));
                 v.push((
@@ -536,6 +573,32 @@ impl Menu {
                 v.push((
                     format!("Scenery buffers: {}", if shared { "Shared" } else { "Per draw" }),
                     Item::SceneryShared(!shared),
+                ));
+                let next = |list: &[usize], now: usize| {
+                    list[(list.iter().position(|&v| v == now).unwrap_or(0) + 1) % list.len()]
+                };
+                let cap = super::world::CHAR_CAP.load(std::sync::atomic::Ordering::Relaxed);
+                v.push((
+                    format!(
+                        "Characters drawn: {}",
+                        if cap == 0 { "All".to_string() } else { format!("nearest {cap}") }
+                    ),
+                    Item::CharCap(next(&super::world::CHAR_CAPS, cap)),
+                ));
+                let fx = crate::render::effects::FX_BUDGET.load(std::sync::atomic::Ordering::Relaxed);
+                v.push((
+                    format!("Effects budget: {}", if fx == 0 { "None".to_string() } else { format!("{fx} elements") }),
+                    Item::FxBudget(next(&crate::render::effects::FX_BUDGETS, fx)),
+                ));
+                let th = crate::render::effects::FX_THREADS.load(std::sync::atomic::Ordering::Relaxed);
+                v.push((
+                    format!("Effects update threads: {th}"),
+                    Item::FxThreads(next(&crate::render::effects::FX_THREAD_CHOICES, th)),
+                ));
+                let walls = crate::render::effects::WALL_CHECK.load(std::sync::atomic::Ordering::Relaxed);
+                v.push((
+                    format!("Effects behind walls: {}", if walls { "Left out" } else { "Drawn" }),
+                    Item::WallCheck(!walls),
                 ));
                 setting_rows(c, &mut v);
                 if c.ko {
@@ -570,6 +633,17 @@ impl Menu {
                 .enumerate()
                 .map(|(i, s)| (format!("{}  ({}, facing {})", s.0, s.1, s.5), Item::Spot(i)))
                 .collect(),
+            Page::Scripts => {
+                let mut v: Vec<(String, Item)> = Vec::new();
+                if let Some(r) = c.script_running {
+                    v.push((format!("Stop {r} (running)"), Item::StopScript));
+                }
+                v.extend(c.scripts.iter().map(|n| (n.clone(), Item::RunScript(n.clone()))));
+                if v.is_empty() {
+                    v.push(("(no scripts in ux0:data/vana-client/scripts)".into(), Item::Close));
+                }
+                v
+            }
             Page::Warp => {
                 WARPS.iter().map(|&z| (format!("{}  ({z})", (c.area)(z)), Item::Send(format!("!zone {z}")))).collect()
             }

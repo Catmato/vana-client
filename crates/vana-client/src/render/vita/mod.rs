@@ -5,6 +5,7 @@
 
 pub mod actor;
 pub mod effects;
+pub mod fxpool;
 pub mod fxupdate;
 pub mod gl;
 pub mod hud;
@@ -385,6 +386,9 @@ pub fn screenshot(path: &Path) {
     // The PNG encoding and the write to the card took ~2 s a shot on the main thread (run 001): on a thread.
     let path = path.to_path_buf();
     let spawned = std::thread::Builder::new().name("screenshot".into()).spawn(move || {
+        // Off the main thread's core: unpinned, the encoding (1-2 s of CPU) could run on core 0 at the main thread's
+        // priority and stall the game shortly after each shot (user, 2026-12-11; the same as run 039's loaders).
+        crate::vita::sys::pin("screenshot", 0b110);
         // GL rows run bottom to top.
         let row = (W * 4) as usize;
         let mut flipped = Vec::with_capacity(px.len());
@@ -397,6 +401,7 @@ pub fn screenshot(path: &Path) {
             let mut e = png::Encoder::new(f, W as u32, H as u32);
             e.set_color(png::ColorType::Rgba);
             e.set_depth(png::BitDepth::Eight);
+            e.set_compression(png::Compression::Fast);
             e.write_header()?.write_image_data(&flipped)?;
             Ok(())
         })();

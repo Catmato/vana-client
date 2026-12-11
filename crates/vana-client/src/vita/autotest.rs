@@ -12,8 +12,11 @@
 //! +1    target Lucia         # target the nearest actor of that name (no view or wall test; "none" clears)
 //! +1    weather 12           # force our weather to that number (the menu's Weather page; "server" ends it)
 //! +1    weatherfx 60         # weather effects off / 25 / 50 / 60 / 75 / on / auto (the menu's Weather effects row)
-//! +1    weatherlayer on      # weather at quarter resolution on / off
+//! +1    nearlayer off        # effect shells round the camera at quarter resolution on / off
+//! +1    fxthreads 1          # the effects' element update on 1 thread / 3 (cores 0-2; the debug menu's row)
 //! +1    scenery perdraw      # scenery buffers set per draw / `shared` (the debug menu's Scenery buffers row)
+//! +1    chars 20             # draw at most the 20 nearest other characters (0: all; the Characters drawn row)
+//! +1    fxbudget 300         # the effects budget in elements (0: none; the Effects budget row)
 //! +1    spot 3               # go to test spot 3 (vita/spots.rs; the debug menu's Test spots)
 //! +1    stats                # the status lines now, and their window starts again (a measurement per view)
 //! +1    firstperson on       # first-person view on / off (level, along our facing: with !pos, facing 0, a view
@@ -36,10 +39,13 @@ enum Act {
     Target(String),
     Weather(Option<u16>),
     WeatherFx(u8),
-    WeatherLayer(bool),
+    NearLayer(bool),
+    FxThreads(usize),
     FirstPerson(bool),
     Stats,
     Scenery(bool),
+    CharCap(usize),
+    FxBudget(usize),
     Spot(usize),
     Time(Option<u16>),
     Note(String),
@@ -59,7 +65,6 @@ pub enum Out {
     Target(String),
     Weather(Option<u16>),
     WeatherFx(u8),
-    WeatherLayer(bool),
     FirstPerson(bool),
     Stats,
     Spot(usize),
@@ -147,11 +152,14 @@ impl Script {
                     "auto" => 6,
                     _ => 5,
                 })),
-                "weatherlayer" => Some(Act::WeatherLayer(args.trim() != "off")),
+                "nearlayer" => Some(Act::NearLayer(args.trim() != "off")),
+                "fxthreads" => Some(Act::FxThreads(args.trim().parse().unwrap_or(3))),
                 "firstperson" => Some(Act::FirstPerson(args.trim() != "off")),
                 "stats" => Some(Act::Stats),
                 "spot" => args.trim().parse().ok().map(Act::Spot),
                 "scenery" => Some(Act::Scenery(args.trim() != "perdraw")),
+                "chars" => Some(Act::CharCap(args.trim().parse().unwrap_or(0))),
+                "fxbudget" => Some(Act::FxBudget(args.trim().parse().unwrap_or(0))),
                 "time" if !args.is_empty() => Some(Act::Time(args.trim().parse().ok())),
                 "note" => Some(Act::Note(args.to_string())),
                 "quit" => Some(Act::Quit),
@@ -182,13 +190,34 @@ impl Script {
                 Act::Target(n) => out.push(Out::Target(n.clone())),
                 Act::Weather(w) => out.push(Out::Weather(*w)),
                 Act::WeatherFx(l) => out.push(Out::WeatherFx(*l)),
-                Act::WeatherLayer(on) => out.push(Out::WeatherLayer(*on)),
                 Act::FirstPerson(on) => out.push(Out::FirstPerson(*on)),
                 Act::Stats => out.push(Out::Stats),
                 Act::Spot(i) => out.push(Out::Spot(*i)),
                 Act::Scenery(on) => {
                     crate::render::zone::SHARED_BUFFERS.store(*on, std::sync::atomic::Ordering::Relaxed);
                     log::info!("scenery buffers {}", if *on { "shared" } else { "per draw" });
+                }
+                Act::CharCap(c) => {
+                    super::world::CHAR_CAP.store(*c, std::sync::atomic::Ordering::Relaxed);
+                    log::info!(
+                        "characters drawn: {}",
+                        if *c == 0 { "all".to_string() } else { format!("nearest {c}") }
+                    );
+                }
+                Act::FxThreads(t) => {
+                    crate::render::effects::FX_THREADS.store(*t, std::sync::atomic::Ordering::Relaxed);
+                    log::info!("effects update threads: {t}");
+                }
+                Act::NearLayer(on) => {
+                    crate::render::effects::NEAR_LAYER.store(*on, std::sync::atomic::Ordering::Relaxed);
+                    log::info!("near effects at quarter resolution {}", if *on { "on" } else { "off" });
+                }
+                Act::FxBudget(b) => {
+                    crate::render::effects::FX_BUDGET.store(*b, std::sync::atomic::Ordering::Relaxed);
+                    log::info!(
+                        "effects budget: {}",
+                        if *b == 0 { "none".to_string() } else { format!("{b} elements") }
+                    );
                 }
                 Act::Time(h) => out.push(Out::Time(*h)),
                 Act::Note(_) => {}

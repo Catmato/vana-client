@@ -4435,6 +4435,108 @@ mod tests {
         assert!(fx.tasks.iter().flatten().all(|t| t.paused == 0));
     }
 
+    // VITA-DEBUG: the conflux's D3m meshes with 54 vertices: their triangles.
+    #[test]
+    fn conflux_meshes() {
+        let cfg = crate::config::Config::load();
+        let Ok(index) = crate::dat::DatIndex::open(&cfg.ffxi_dir()) else { return };
+        let mut lib = Library::load(52616, index.read(52616).unwrap()).unwrap();
+        let nodes: Vec<usize> = (0..lib.tree.nodes.len()).filter(|&n| lib.tree.nodes[n].kind == crate::dat::generator::kind::D3M).collect();
+        let keys = crate::dat::zone::Keys::for_tests();
+        for n in nodes {
+            let name = String::from_utf8_lossy(&lib.tree.nodes[n].name).into_owned();
+            let Some(m) = lib.mesh(n, &keys) else { continue };
+            eprintln!("MESH {name} node {n}: verts {} groups {:?}", m.verts.len(), m.groups.iter().map(|g| (g.name.clone(), g.range.clone())).collect::<Vec<_>>());
+            if m.verts.len() == 54 {
+                for (i, t) in m.verts.chunks(3).enumerate() {
+                    let f = |v: &crate::fx::lib::MeshVertex| format!("({:.2},{:.2},{:.2} uv {:.2},{:.2} a{})", v.pos[0], v.pos[1], v.pos[2], v.uv[0], v.uv[1], v.rgba[3]);
+                    eprintln!("  tri {i}: {} {} {}", f(&t[0]), f(&t[1]), f(&t[2]));
+                }
+            }
+        }
+    }
+
+    // VITA-DEBUG: the Walk of Echoes conflux's model generators (library 52616): tick cost and census.
+    #[test]
+    fn conflux_cost() {
+        let cfg = crate::config::Config::load();
+        let Ok(index) = crate::dat::DatIndex::open(&cfg.ffxi_dir()) else { return };
+        let index = std::sync::Arc::new(index);
+        let mut fx = Effects::new();
+        fx.set_index(index.clone());
+        fx.set_global(Library::load(0, index.read(0).unwrap()).unwrap());
+        fx.preload(&[52616]);
+        while fx.reg.lib_of(52616).is_none() {
+            fx.poll_loads();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let zid = crate::dat::zone::file_id(182);
+        let zfile = index.read(zid).unwrap();
+        let zfile = crate::fx::lib::hollow(&zfile, &[0x1c]);
+        fx.load_zone(Library::load(zid, zfile).unwrap());
+        let a = Hideable { files: vec![52616], hidden: std::cell::Cell::new(false) };
+        let f = Frame {
+            dt: 1.0,
+            seconds: 1.0 / 60.0,
+            dayfrac: 0.5,
+            view: Mat4::IDENTITY,
+            view_rot: Mat4::IDENTITY,
+            eye: Vec3::new(-420.0, -2.0, -49.0),
+            draw_distance: 742.0,
+            area_light: Vec3::ONE,
+            focal: 350.0,
+            moon_phase: 0,
+            weekday: 0,
+        };
+        for _ in 0..120 {
+            fx.tick(&f, &a);
+        }
+        let t = std::time::Instant::now();
+        for _ in 0..600 {
+            fx.tick(&f, &a);
+        }
+        let el = t.elapsed();
+        let mut by: std::collections::BTreeMap<String, (u32, u32, u32, usize, [usize; 4])> = Default::default();
+        for x in fx.insts.iter().flatten() {
+            let n = String::from_utf8_lossy(&x.name).into_owned();
+            let e = by.entry(format!("{} {:?} mode {}", &n[..2.min(n.len())], x.owner, x.mode)).or_default();
+            e.0 += 1;
+            e.1 += x.held as u32;
+            e.2 += x.stopping as u32;
+            e.3 += x.live.len();
+            e.4 = [
+                e.4[0] + x.streams[0].len(),
+                e.4[1] + x.streams[1].len(),
+                e.4[2] + x.streams[2].len(),
+                e.4[3] + x.streams[3].len(),
+            ];
+        }
+        eprintln!(
+            "CONFLUX: 600 ticks {:?} = {:.1} us a tick; insts {} elems {}",
+            el,
+            el.as_secs_f64() * 1e6 / 600.0,
+            fx.insts.iter().flatten().count(),
+            fx.elems.iter().flatten().count()
+        );
+        for (k, v) in &by {
+            eprintln!("  {k}: n {} held {} stopping {} live {} streams {:?}", v.0, v.1, v.2, v.3, v.4);
+        }
+        for c in fx.elems.iter().flatten() {
+            let Some(x) = fx.insts.get(c.inst).and_then(|x| x.as_ref()) else { continue };
+            if x.owner != Owner::Actor(ORC) {
+                continue;
+            }
+            let n = String::from_utf8_lossy(&x.name).into_owned();
+            let mesh = match c.draw {
+                crate::fx::Draw::Mesh(id) => fx.reg.meshes.get(id as usize).and_then(|r| fx.reg.libs[r.0].meshes.get(&r.1)).map(|m| {
+                    format!("mesh verts {} groups {} radius {:.1} bbox {:?} mmb {}", m.verts.len(), m.groups.len(), m.radius, m.bbox, m.mmb)
+                }),
+                _ => None,
+            };
+            eprintln!("  ELEM {n}: draw {:?} flags {:#x} blend {:#x} life {:.0}/{:.0} snap_scale {:?} {}", c.draw, c.flags, c.blend, c.life, c.max_life, c.snap_scale, mesh.unwrap_or_default());
+        }
+    }
+
     /// ORC with `files` while `present`; gone, it is in no model list.
     struct Coming {
         files: Vec<u32>,
