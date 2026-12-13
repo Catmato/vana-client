@@ -4441,15 +4441,25 @@ mod tests {
         let cfg = crate::config::Config::load();
         let Ok(index) = crate::dat::DatIndex::open(&cfg.ffxi_dir()) else { return };
         let mut lib = Library::load(52616, index.read(52616).unwrap()).unwrap();
-        let nodes: Vec<usize> = (0..lib.tree.nodes.len()).filter(|&n| lib.tree.nodes[n].kind == crate::dat::generator::kind::D3M).collect();
+        let nodes: Vec<usize> =
+            (0..lib.tree.nodes.len()).filter(|&n| lib.tree.nodes[n].kind == crate::dat::generator::kind::D3M).collect();
         let keys = crate::dat::zone::Keys::for_tests();
         for n in nodes {
             let name = String::from_utf8_lossy(&lib.tree.nodes[n].name).into_owned();
             let Some(m) = lib.mesh(n, &keys) else { continue };
-            eprintln!("MESH {name} node {n}: verts {} groups {:?}", m.verts.len(), m.groups.iter().map(|g| (g.name.clone(), g.range.clone())).collect::<Vec<_>>());
+            eprintln!(
+                "MESH {name} node {n}: verts {} groups {:?}",
+                m.verts.len(),
+                m.groups.iter().map(|g| (g.name.clone(), g.range.clone())).collect::<Vec<_>>()
+            );
             if m.verts.len() == 54 {
                 for (i, t) in m.verts.chunks(3).enumerate() {
-                    let f = |v: &crate::fx::lib::MeshVertex| format!("({:.2},{:.2},{:.2} uv {:.2},{:.2} a{})", v.pos[0], v.pos[1], v.pos[2], v.uv[0], v.uv[1], v.rgba[3]);
+                    let f = |v: &crate::fx::lib::MeshVertex| {
+                        format!(
+                            "({:.2},{:.2},{:.2} uv {:.2},{:.2} a{})",
+                            v.pos[0], v.pos[1], v.pos[2], v.uv[0], v.uv[1], v.rgba[3]
+                        )
+                    };
                     eprintln!("  tri {i}: {} {} {}", f(&t[0]), f(&t[1]), f(&t[2]));
                 }
             }
@@ -4528,12 +4538,30 @@ mod tests {
             }
             let n = String::from_utf8_lossy(&x.name).into_owned();
             let mesh = match c.draw {
-                crate::fx::Draw::Mesh(id) => fx.reg.meshes.get(id as usize).and_then(|r| fx.reg.libs[r.0].meshes.get(&r.1)).map(|m| {
-                    format!("mesh verts {} groups {} radius {:.1} bbox {:?} mmb {}", m.verts.len(), m.groups.len(), m.radius, m.bbox, m.mmb)
-                }),
+                crate::fx::Draw::Mesh(id) => {
+                    fx.reg.meshes.get(id as usize).and_then(|r| fx.reg.libs[r.0].meshes.get(&r.1)).map(|m| {
+                        format!(
+                            "mesh verts {} groups {} radius {:.1} bbox {:?} mmb {}",
+                            m.verts.len(),
+                            m.groups.len(),
+                            m.radius,
+                            m.bbox,
+                            m.mmb
+                        )
+                    })
+                }
                 _ => None,
             };
-            eprintln!("  ELEM {n}: draw {:?} flags {:#x} blend {:#x} life {:.0}/{:.0} snap_scale {:?} {}", c.draw, c.flags, c.blend, c.life, c.max_life, c.snap_scale, mesh.unwrap_or_default());
+            eprintln!(
+                "  ELEM {n}: draw {:?} flags {:#x} blend {:#x} life {:.0}/{:.0} snap_scale {:?} {}",
+                c.draw,
+                c.flags,
+                c.blend,
+                c.life,
+                c.max_life,
+                c.snap_scale,
+                mesh.unwrap_or_default()
+            );
         }
     }
 

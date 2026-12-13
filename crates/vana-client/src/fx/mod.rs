@@ -1102,6 +1102,7 @@ pub struct Effects {
     /// 0 (the desktop): every generator runs every frame. N > 1 (the PS Vita, whose CPU can't run Ru'Hmet's ~970 a
     /// frame: 8 ms, console run 073): a zone / sub-area generator placed beyond D + FAR_MARGIN from the eye (past the
     /// fog's end: nothing there shows) runs one frame in N (staggered by slot) with N frames' time.
+    /// The same for a model's own generators (Owner::Actor).
     pub far_every: u32,
     /// VITA-DEBUG: tick stage times (us, summed) and frames.
     pub dbg_split: [u64; 12],
@@ -2218,8 +2219,11 @@ impl Effects {
         for i in 0..self.insts.len() {
             let Some(inst) = self.insts[i].as_mut().filter(|x| !x.held) else { continue };
             let mut f = base;
+            // A model's own generators too (Owner::Actor: Walk of Echoes' confluxes, 10 a copy, ~0.2 ms each on the
+            // console, run 125). Those following their actor (op 0x11) then follow it on their frames only: a frame
+            // behind at most, 30 units out (emulator run 284: every conflux generator has op 0x11).
             if (every > 1 || mid_every > 1)
-                && matches!(inst.owner, Owner::Zone | Owner::SubArea)
+                && matches!(inst.owner, Owner::Zone | Owner::SubArea | Owner::Actor(_))
                 && inst.driven.is_none()
             {
                 let p = inst.streams[1].first().map(|o| Vec3::new(o.f32(5), o.f32(6), o.f32(7))).unwrap_or_default();

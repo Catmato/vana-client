@@ -286,7 +286,7 @@ fn set_setting(w: &mut World, name: &str, v: &Value) {
         "fxhideside" => {
             crate::render::effects::FX_HIDE_SIDE.store(text.parse().unwrap_or(0), std::sync::atomic::Ordering::Relaxed)
         }
-        "fxhide" => {
+        "fxhide" | "fxprobe" => {
             let names: Vec<[u8; 4]> = text
                 .split(',')
                 .map(str::trim)
@@ -302,8 +302,11 @@ fn set_setting(w: &mut World, name: &str, v: &Value) {
                     k
                 })
                 .collect();
-            log::info!("effects hidden: {text:?}");
-            if let Ok(mut h) = crate::render::effects::FX_HIDE.lock() {
+            // VITA-DEBUG: fxprobe names the generators the 10 s probe lines describe.
+            let to =
+                if name == "fxprobe" { &crate::render::effects::FX_PROBE } else { &crate::render::effects::FX_HIDE };
+            log::info!("{name}: {text:?}");
+            if let Ok(mut h) = to.lock() {
                 *h = names;
             }
         }

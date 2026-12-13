@@ -1953,6 +1953,7 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         cam_list: 0,
         actor_parts: Default::default(),
         input_parts: Default::default(),
+        zone_parts: Default::default(),
         hitch: Hitch::default(),
         drawn_looks: Default::default(),
         pose_frame: 0,
@@ -2152,16 +2153,16 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         let t_input = Instant::now();
         phase(5);
         let near = crate::render::effects::NEAR_LAYER.load(std::sync::atomic::Ordering::Relaxed);
+        let tz0 = Instant::now();
         // The weather always goes to the layer in weathers that fall or blow (user, 2026-12-11: the toggle removed).
         let layer = {
             // A point of a glow (view space) in sight: the zone's collision meets nothing on the way nearer than
             // `near` (EffectsGl::pick_glows).
             let to_world = view.inverse();
             let ground = w.zone.as_ref().map(|z| &z.ground);
-            let seen = |at: Vec3, near: f32| {
+            let seen = |at: Vec3, near: f32, hint: &mut u32| {
                 let p = to_world.transform_point3(at);
-                let mut none = u32::MAX;
-                ground.is_none_or(|g| !g.sight_blocked(eye, p, (p - eye).length() - near, &mut none))
+                ground.is_none_or(|g| !g.sight_blocked(eye, p, (p - eye).length() - near, hint))
             };
             w.fx_gl.draw_layer(
                 &w.effects,
@@ -2171,13 +2172,20 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
                 super::menu::layer_weather(w.shown_weather()),
                 near,
                 &seen,
+                &to_world,
             )
         };
+        let tz1 = Instant::now();
         render::begin_frame(w.atmos.clear);
+        let tz2 = Instant::now();
         phase(6);
         if let Some(rings) = &w.atmos.sky {
             sky.draw(&vp, eye, far * 0.9, rings);
         }
+        // VITA-DEBUG
+        w.zone_parts[0] += tz1 - tz0;
+        w.zone_parts[1] += tz2 - tz1;
+        w.zone_parts[2] += tz2.elapsed();
         let tick = w.ticks();
         w.swings.update(tick);
         let pose = |door: u32, part: usize| w.swings.pose(door, part, tick);
@@ -2501,6 +2509,9 @@ struct World {
     actor_parts: [Duration; 3],
     /// The input step's parts: the effects' actor list, the effects' tick, the audio's update.
     input_parts: [Duration; 3],
+    /// VITA-DEBUG: the zone step's parts (summed over the status window): the quarter-resolution layer's pass (its
+    /// picks' sight tests included), begin_frame, the sky.
+    zone_parts: [Duration; 3],
     /// This frame's hitch record (the main loop logs it when the frame is long).
     hitch: Hitch,
     /// draw_actors' frame count (pose_every's spread) and the poses reused since the last report.
@@ -7848,15 +7859,19 @@ impl World {
                 .map(|(v, k)| format!("{k} {:.2} ms x{:.0}", v.0 as f64 / n / 1000.0, v.1 as f64 / n))
                 .collect();
             log::info!("fx instances by owner (a frame): {}; most: {}", o.join(", "), t.join(", "));
-            for n in [b"lit0", b"lit1", b"lit2"] {
+            let names = crate::render::effects::FX_PROBE.lock().map(|v| v.clone()).unwrap_or_default();
+            for n in &names {
                 let p = self.fx_gl.probe(&self.effects, n);
-                log::info!("fx probe {}: {}", String::from_utf8_lossy(n), &p[..p.len().min(2000)]);
+                log::info!("fx probe {}: {}", String::from_utf8_lossy(n), &p[..p.len().min(3000)]);
             }
             self.effects.dbg_frames = 0;
         }
         log::info!(
-            "frame ms: {} (zone: select {:.2}, GL passes {:.2}, of which draw calls ~{:.2}; clocks MHz {:?}; input: effects' actors {:.1}, effects {:.1}, audio {:.1}; actors: motions {:.1}, posing {:.1} ({:.1} poses a frame reused), GL {:.1}, {} characters left out by the cap (now)); heap {free:.1} MiB free inside in {chunks} pieces; zone placements in view {:.0} ({:.0} at lower detail, {:.0} beyond the draw distance {:.0}; fog {:.0}-{:.0}, weather {}; {:.0} lamp-lit, {} lamps lit), camera list left out {:.0} (a list in {:.0}% of frames, now {:#x})",
+            "frame ms: {} (zone: layer pass {:.2}, begin_frame {:.2}, sky {:.2}, select {:.2}, GL passes {:.2}, of which draw calls ~{:.2}; clocks MHz {:?}; input: effects' actors {:.1}, effects {:.1}, audio {:.1}; actors: motions {:.1}, posing {:.1} ({:.1} poses a frame reused), GL {:.1}, {} characters left out by the cap (now)); heap {free:.1} MiB free inside in {chunks} pieces; zone placements in view {:.0} ({:.0} at lower detail, {:.0} beyond the draw distance {:.0}; fog {:.0}-{:.0}, weather {}; {:.0} lamp-lit, {} lamps lit), camera list left out {:.0} (a list in {:.0}% of frames, now {:#x})",
             split.join(", "),
+            self.zone_parts[0].as_secs_f64() * 1000.0 / n,
+            self.zone_parts[1].as_secs_f64() * 1000.0 / n,
+            self.zone_parts[2].as_secs_f64() * 1000.0 / n,
             s.zone_us[0] as f64 / 1000.0 / n,
             s.zone_us[1] as f64 / 1000.0 / n,
             s.zone_us[2] as f64 / 1000.0 / n,
@@ -7886,7 +7901,7 @@ impl World {
         let k = frames.max(1) as f64;
         let [t, g, e] = self.effects.counts();
         log::info!(
-            "effects: update {:.2} ms on {} threads (workers did {:.0}% of it), draw {:.2} ms, {:.0} elements drawn (last frame: {} GL draws, {} of them sprite batches; draw ms: sort {:.2}, {} meshes {:.2}, sprites {:.2}, batch flushes {:.2}, other {:.2}), {:.0} particles, {} invisible left out, {} hidden not updated, {} far not updated, {} left out by the budget (beyond {:.0}), {} behind walls (generators on screen {}, hidden {}; last frame {} us preparing, {} rays in {} us, a pass in {} frames), {} in the quarter-resolution layer ({} glows covering {:.1} screens; auto: {}), not drawn yet (morph, distortion, ring, flare, other) {:?}; drawn most (last frame): {}; tasks {}/{}, generators {}/{}, elements {}/{}; textures {:.1} MiB; most: {}",
+            "effects: update {:.2} ms on {} threads (workers did {:.0}% of it), draw {:.2} ms, {:.0} elements drawn (last frame: {} GL draws, {} of them sprite batches; draw ms: sort {:.2}, {} meshes {:.2}, sprites {:.2}, batch flushes {:.2}, other {:.2}), {:.0} particles, {} invisible left out, {} hidden not updated, {} far not updated, {} left out by the budget (beyond {:.0}), {} behind walls (generators on screen {}, hidden {}; last frame {} us preparing, {} rays in {} us, {} in sight from last time, a pass in {} frames), {} in the quarter-resolution layer ({} glows covering {:.1} screens; auto: {}), not drawn yet (morph, distortion, ring, flare, other) {:?}; drawn most (last frame): {}; tasks {}/{}, generators {}/{}, elements {}/{}; textures {:.1} MiB; most: {}",
             up as f64 / k / 1000.0,
             self.fx_gl.stats.threads,
             self.fx_gl.stats.helped as f64 * 100.0 / self.fx_gl.stats.updated.max(1) as f64,
@@ -7912,6 +7927,7 @@ impl World {
             self.fx_gl.stats.wall_prep_us,
             self.fx_gl.stats.wall_rays,
             self.fx_gl.stats.wall_us,
+            self.fx_gl.stats.wall_cached,
             self.fx_gl.stats.wall_pass,
             self.fx_gl.stats.layered,
             self.fx_gl.stats.glow_cands,
@@ -7976,6 +7992,7 @@ impl World {
         self.me_drawn = 0;
         self.actor_parts = Default::default();
         self.input_parts = Default::default();
+        self.zone_parts = Default::default();
         self.pose_skipped = 0;
     }
 }
