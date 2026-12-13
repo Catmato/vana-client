@@ -989,6 +989,9 @@ pub struct LampScan {
 /// A library load, run on the worker `Effects.load_jobs` names.
 pub type LoadJob = Box<dyn FnOnce() + Send>;
 
+/// VITA-DEBUG: time each generator's run for Effects.dbg_by (script `fxtimers on`; off by default).
+pub static DBG_BY_INSTANCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Every running generator and live element.
 pub struct Effects {
     pub reg: Registry,
@@ -1107,7 +1110,7 @@ pub struct Effects {
     /// VITA-DEBUG: tick stage times (us, summed) and frames.
     pub dbg_split: [u64; 12],
     pub dbg_frames: u64,
-    /// VITA-DEBUG: the instances stage by generator name and owner kind: (us, runs).
+    /// VITA-DEBUG: the instances stage by generator name and owner kind: (us, runs); kept only while DBG_BY_INSTANCE.
     pub dbg_by: HashMap<([u8; 4], u8), (u64, u64)>,
     /// 0 (the desktop) or (M, d): such a generator nearer than that but beyond d runs one frame in M (the Sea Serpent
     /// Grotto: ~900 glow generators within D, 5 ms a frame on the console, run 076).
@@ -2242,8 +2245,9 @@ impl Effects {
                     f = if n == every { &slow } else { &mid_f };
                 }
             }
-            // VITA-DEBUG
-            let dbg_i = std::time::Instant::now();
+            // VITA-DEBUG (only while DBG_BY_INSTANCE: two clock reads and a map entry per generator a frame cost
+            // ~1 ms on the console)
+            let dbg_i = DBG_BY_INSTANCE.load(std::sync::atomic::Ordering::Relaxed).then(std::time::Instant::now);
             let dbg_k = (
                 inst.name,
                 match inst.owner {
@@ -2281,9 +2285,11 @@ impl Effects {
                 self.update_instance(i, f, actors);
                 self.in_elem = false;
             }
-            let e = self.dbg_by.entry(dbg_k).or_default();
-            e.0 += dbg_i.elapsed().as_micros() as u64;
-            e.1 += 1;
+            if let Some(t) = dbg_i {
+                let e = self.dbg_by.entry(dbg_k).or_default();
+                e.0 += t.elapsed().as_micros() as u64;
+                e.1 += 1;
+            }
         }
         dbg(&mut sp, 8);
         // The walk reaches bucket 0xb after the generators' tasks: what they made this frame runs its first update

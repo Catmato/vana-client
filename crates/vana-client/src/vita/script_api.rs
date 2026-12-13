@@ -283,6 +283,11 @@ fn set_setting(w: &mut World, name: &str, v: &Value) {
             log::info!("scenery buffers {}", if shared { "shared" } else { "per draw" });
         }
         // VITA-DEBUG
+        // VITA-DEBUG: the per-generator timers of the "fx instances by owner" line.
+        "fxtimers" => {
+            crate::fx::DBG_BY_INSTANCE.store(on, Relaxed);
+            log::info!("fx timers {}", if on { "on" } else { "off" });
+        }
         "fxhideside" => {
             crate::render::effects::FX_HIDE_SIDE.store(text.parse().unwrap_or(0), std::sync::atomic::Ordering::Relaxed)
         }

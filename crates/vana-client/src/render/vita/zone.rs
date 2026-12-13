@@ -387,7 +387,7 @@ pub struct ZoneGpu {
     /// The MZB's camera lists by offset (dat/zone.rs camera_lists): placement records.
     lists: HashMap<u32, Vec<u32>>,
     /// The list the mask below is for, and per placement whether it draws.
-    shown_by: std::cell::RefCell<(u32, Vec<bool>)>,
+    shown_by: std::cell::RefCell<(u32, Vec<bool>, Vec<u32>)>,
 }
 
 /// What a frame drew.
@@ -395,7 +395,8 @@ pub struct ZoneGpu {
 pub struct Drawn {
     pub draws: u32,
     pub tris: u32,
-    /// Placements in the view, and those of them the camera list left out.
+    /// Placements in the view (listed ones, under a camera list), and candidates the list left out before the view
+    /// test (none when only the list's own placements were taken).
     pub placed: u32,
     pub unlisted: u32,
     /// Placements drawn at a lower level of detail (medium or low).
@@ -584,14 +585,17 @@ impl ZoneGpu {
     /// The placements a camera list lets draw (FUN_1017b510: retail's potentially visible sets, picked by the
     /// collision object under the eye, client/ground.rs camera_list); None (draw all) for 0 or a list we lack. Kept
     /// for the list in force.
-    fn allowed(&self, list: u32) -> Option<std::cell::Ref<'_, Vec<bool>>> {
+    /// The camera list's mask over the placements and the allowed placements' indices (in file order), made once per
+    /// list.
+    fn allowed(&self, list: u32) -> Option<std::cell::Ref<'_, (u32, Vec<bool>, Vec<u32>)>> {
         let l = self.lists.get(&list)?;
         if self.shown_by.borrow().0 != list {
             let listed: std::collections::HashSet<u32> = l.iter().copied().collect();
-            let mask = self.placed.iter().map(|p| p.rec == u32::MAX || listed.contains(&p.rec)).collect();
-            *self.shown_by.borrow_mut() = (list, mask);
+            let mask: Vec<bool> = self.placed.iter().map(|p| p.rec == u32::MAX || listed.contains(&p.rec)).collect();
+            let idx = (0..mask.len() as u32).filter(|&i| mask[i as usize]).collect();
+            *self.shown_by.borrow_mut() = (list, mask, idx);
         }
-        Some(std::cell::Ref::map(self.shown_by.borrow(), |s| &s.1))
+        Some(self.shown_by.borrow())
     }
 
     /// The box around its placements' bounding spheres (an interior's extent), None when it has none.
@@ -643,8 +647,13 @@ impl ZoneGpu {
         // The candidates: members of the grid squares in view and within reach (every placement for a moved model, a
         // ship: its spheres are in its own space), in file order.
         let mut cand: Vec<u32> = Vec::with_capacity(self.placed.len() / 2);
+        // A camera list naming few placements: just those (Western Adoulin: 1101 placements in view, the list leaving
+        // out 1017 of them after each had its six plane tests, emulator run 289).
+        let few = allowed.as_ref().filter(|a| a.2.len() * 4 <= self.placed.len());
         if world.is_some() {
             cand.extend(0..self.placed.len() as u32);
+        } else if let Some(a) = few {
+            cand.extend_from_slice(&a.2);
         } else {
             for c in &self.cells {
                 if !visible(&planes, c.center, c.radius) {
@@ -671,15 +680,16 @@ impl ZoneGpu {
             if p.link != 0 && Some(p.link) == hide {
                 continue;
             }
+            // The list first: a lookup, before the plane tests.
+            if allowed.as_ref().is_some_and(|a| !a.1[i as usize]) {
+                out.unlisted += 1;
+                continue;
+            }
             let center = world.map_or(p.center, |w| w.transform_point3(p.center));
             if !visible(&planes, center, p.radius) {
                 continue;
             }
             out.placed += 1;
-            if allowed.as_ref().is_some_and(|a| !a[i as usize]) {
-                out.unlisted += 1;
-                continue;
-            }
             // Its band for the eye's distance to its origin (the low mesh far away; none in a gap).
             let origin = p.matrix.w_axis.truncate();
             let d2 = world.map_or(origin, |w| w.transform_point3(origin)).distance_squared(eye);

@@ -225,6 +225,9 @@ const OVERLAY_NUDGE: f32 = 4e-6;
 
 /// A hidden element updates one frame in this many (EffectsGl::update).
 const HIDDEN_EVERY: usize = 4;
+/// One behind walls (the wall check) one frame in this many: it is updated every frame again as soon as it shows (the
+/// grotto: ~400 walled elements, a quarter of them updated a frame before).
+const WALLED_EVERY: usize = 8;
 /// A shown element farther than FAR_UPDATE from the eye (its view depth, out word 14) updates one frame in FAR_EVERY.
 const FAR_UPDATE: f32 = 30.0;
 const FAR_EVERY: usize = 2;
@@ -931,10 +934,12 @@ impl EffectsGl {
         // updates every FAR_EVERY frames with that many frames' time; drawn as last updated between.
         let far = Frame { dt: f.dt * FAR_EVERY as f32, seconds: f.seconds * FAR_EVERY as f32, ..*f };
         let p_far = fxupdate::params(&far, fx.weather_density, None);
+        let walled_f = Frame { dt: f.dt * WALLED_EVERY as f32, seconds: f.seconds * WALLED_EVERY as f32, ..*f };
+        let p_walled = fxupdate::params(&walled_f, fx.weather_density, None);
         self.frame = self.frame.wrapping_add(1);
         let (mut skipped, mut far_skipped, mut culled, mut walls) = (0, 0, 0, 0);
         // The elements to update this frame, each with its time step in the top bits (0 this frame's, 1 hidden's,
-        // 2 far's).
+        // 2 far's, 3 walled's).
         let mut todo = std::mem::take(&mut self.todo);
         todo.clear();
         for i in 0..n {
@@ -957,7 +962,14 @@ impl EffectsGl {
                 shown = false;
             }
             let mut kind = 0u8;
-            if !shown && !fresh[i] {
+            if walled && !fresh[i] {
+                if self.frame.wrapping_add(i) % WALLED_EVERY != 0 {
+                    self.back[i * BACK_WORDS + crate::fx::elem::back::FLASH] = 0;
+                    skipped += 1;
+                    continue;
+                }
+                kind = 3;
+            } else if !shown && !fresh[i] {
                 if self.frame.wrapping_add(i) % HIDDEN_EVERY != 0 {
                     self.back[i * BACK_WORDS + crate::fx::elem::back::FLASH] = 0;
                     skipped += 1;
@@ -982,7 +994,7 @@ impl EffectsGl {
         }
         let pool = self.pool.as_ref().filter(|_| threads > 1);
         {
-            let ps = [&p, &p_slow, &p_far];
+            let ps = [&p, &p_slow, &p_far, &p_walled];
             let bufs = Bufs(self.el.as_mut_ptr(), self.outs.as_mut_ptr(), self.back.as_mut_ptr());
             let next = std::sync::atomic::AtomicUsize::new(0);
             // Elements the workers updated (the status line's share).
@@ -1254,9 +1266,15 @@ impl EffectsGl {
         let t0 = Instant::now();
         let ni = fx.insts.len();
         self.walls.resize(ni, Wall::default());
-        for (i, w) in self.walls.iter_mut().enumerate() {
-            let src = fx.insts[i].as_ref().map(|x| x.src);
-            if w.src != src {
+        // A slot reused by another generator starts afresh. Only on-screen slots (and those being gathered) carry
+        // anything (`hidden` is set by the rays over wall_on), so only they are checked: walking every slot read each
+        // ~480-byte instance record every frame.
+        for &i in self.wall_on.iter().chain(&self.wall_touched) {
+            let i = i as usize;
+            let src = fx.insts.get(i).and_then(|x| x.as_ref()).map(|x| x.src);
+            if let Some(w) = self.walls.get_mut(i)
+                && w.src != src
+            {
                 *w = Wall { src, ..Wall::default() };
             }
         }
@@ -1324,7 +1342,11 @@ impl EffectsGl {
             // origin is behind the stone (emulator run 248 shot 9).
             let size = self.elem_size(fx, e, e * OUT_WORDS);
             let (plo, phi) = (p - Vec3::splat(size), p + Vec3::splat(size));
+            let src = fx.insts.get(r).and_then(|x| x.as_ref()).map(|x| x.src);
             let w = &mut self.walls[r];
+            if w.src != src {
+                *w = Wall { src, ..Wall::default() };
+            }
             if w.b_on {
                 (w.b_lo, w.b_hi) = (w.b_lo.min(plo), w.b_hi.max(phi));
             } else {
@@ -1827,6 +1849,14 @@ impl EffectsGl {
         self.lay = (weather, near);
         self.near_in = 0;
         self.composited = false;
+        // Nothing for the layers (no falling / blowing weather, no glow or near shell picked): no clear, no pass
+        // (console run 133, the grotto with 0 in the layer: ~1 ms a frame).
+        if !weather && !self.glow.iter().any(|&g| g) {
+            self.late_now = false;
+            self.late_in = 0;
+            self.layer_ready = false;
+            return false;
+        }
         if !self.ensure_layer() {
             return false;
         }
