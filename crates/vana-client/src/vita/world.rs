@@ -380,6 +380,24 @@ fn spawn_fx_plans(index: Arc<DatIndex>) -> (Sender<u32>, Receiver<(u32, Option<F
     (tx, rx)
 }
 
+/// The "item-recs" thread (cores 1-2): reads item records off the main thread as the inventory arrives, so the
+/// menus find them cached (each first read opens the item file: console run 088's 88-444 ms Equipment-menu hitches
+/// were the menu's first reads of every bag item on the main thread). Answers (id, record).
+fn spawn_item_recs(names: Option<Arc<dat::names::Names>>) -> (Sender<u16>, Receiver<(u16, Option<dat::items::Item>)>) {
+    let (tx, jobs) = channel::<u16>();
+    let (done, rx) = channel();
+    let _ = std::thread::Builder::new().name("item-recs".into()).stack_size(256 << 10).spawn(move || {
+        super::sys::pin("item-recs", 0b110);
+        let Some(names) = names else { return };
+        for id in jobs {
+            if done.send((id, names.items.peek(id as u32))).is_err() {
+                break;
+            }
+        }
+    });
+    (tx, rx)
+}
+
 /// An effect file's motions on the caster: its `main` scheduler's op 0x05 motions, op 0x03 calls into the file's
 /// own schedulers followed (they keep the actors: fx tasks op 0x03); calls the file doesn't have (`stnm`, `mdam`,
 /// `proc`: the hit and its lines) and ops on actor 2 (0x09) are left out. Its own motion chunks come too (parsed
@@ -1898,6 +1916,8 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         looks: HashMap::new(),
         uploads: VecDeque::new(),
         fx_plan_jobs: spawn_fx_plans(index.clone()),
+        item_jobs: spawn_item_recs(names.clone()),
+        item_asked: Default::default(),
         loader: spawn_loader(index),
         trash: spawn_trash(),
         cam: Cam { yaw: 0.0, pitch: 0.35, dist: 6.0 },
@@ -2201,7 +2221,7 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
             w.fx_gl.composite_early();
         }
         phase(7);
-        let (d, n) = w.draw_actors(&chars, &vp, eye, dt, &mut rows);
+        let (d, n) = w.draw_actors(&chars, &vp, &view, eye, dt, &mut rows);
         phase(8);
         w.fx_gl.draw(&w.effects, &proj(far, fov), w.atmos.fog, w.atmos.fog_range, layer);
         let fs = w.fx_gl.stats;
@@ -2337,6 +2357,7 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         stats.listed_frames += (w.cam_list != 0) as u32;
         stats.chars += n as u64;
         w.pump_fx_plans();
+        w.pump_item_recs();
         w.spot_tick(took);
         if stats_at.elapsed() >= Duration::from_secs(10) || std::mem::take(&mut w.stats_now) {
             w.report(&stats, stats_at.elapsed());
@@ -2615,6 +2636,9 @@ struct World {
     /// asked for; finishes waiting for theirs (played when they come within FX_WAIT_MAX, else dropped).
     fx_plans: HashMap<u32, Option<FxPlan>>,
     fx_plan_jobs: (Sender<u32>, Receiver<(u32, Option<FxPlan>, f32)>),
+    /// The item-recs thread (spawn_item_recs) and the ids asked of it.
+    item_jobs: (Sender<u16>, Receiver<(u16, Option<dat::items::Item>)>),
+    item_asked: std::collections::HashSet<u16>,
     fx_plan_asked: std::collections::HashSet<u32>,
     fx_waiting: Vec<(Instant, crate::net::action::Action)>,
     /// An action's steps' times (ms), logged when the whole took over HITCH.
@@ -3057,6 +3081,10 @@ impl World {
                     // 0x01F carries no extdata: the same item keeps what 0x020 gave.
                     let ext = ext.or_else(|| self.inv.get(&(container, index)).filter(|s| s.0 == id).and_then(|s| s.2));
                     self.inv.insert((container, index), (id, count, ext));
+                    // Its record read ahead, off the main thread (spawn_item_recs).
+                    if !self.item_recs.borrow().contains_key(&id) && self.item_asked.insert(id) {
+                        let _ = self.item_jobs.0.send(id);
+                    }
                 }
             }
             NetEvent::ItemNum { container, index, count } => {
@@ -4664,7 +4692,19 @@ impl World {
     /// An item's record (cached: the item files are read per record).
     fn item_rec(&self, id: u16) -> Option<Arc<dat::items::Item>> {
         let names = self.names.as_ref()?;
-        self.item_recs.borrow_mut().entry(id).or_insert_with(|| names.items.peek(id as u32).map(Arc::new)).clone()
+        self.item_recs
+            .borrow_mut()
+            .entry(id)
+            .or_insert_with(|| {
+                let t = Instant::now();
+                let rec = names.items.peek(id as u32).map(Arc::new);
+                // Not read ahead (an item looked up that we don't hold): read here, on the main thread.
+                if t.elapsed() > Duration::from_millis(5) {
+                    log::info!("item record {id:#x} read on the main thread in {:.1?}", t.elapsed());
+                }
+                rec
+            })
+            .clone()
     }
 
     fn item_name(&self, id: u16) -> String {
@@ -5366,6 +5406,7 @@ impl World {
         &mut self,
         prog: &CharProgram,
         vp: &Mat4,
+        view: &Mat4,
         eye: Vec3,
         dt: f32,
         rows: &mut Vec<[f32; 4]>,
@@ -5520,18 +5561,69 @@ impl World {
             n += 1;
             true
         };
-        // MODEL GLOWS (render/vita/effects.rs): the models owning glows in the late layer first, then that layer, then
-        // everyone else, so the layer lies over its own model but under the characters.
+        // MODEL GLOWS (render/vita/effects.rs): the models owning glows in the late layer first, with any character
+        // BEHIND one of those glows (farther than its middle, overlapping it on screen: console run 122 shot 5, our
+        // character behind a conflux showed through its haze), then that layer, then everyone else (in front: not
+        // tinted, run 118 shot 1).
         let owners = self.fx_gl.late_owners().to_vec();
+        let behind = |p: Vec3| {
+            // Its middle in view space (FFXI's y points down: the body is above its feet), and ~1.5 round it.
+            let v = view.transform_point3(p - Vec3::Y);
+            let dv = v.length();
+            owners.iter().any(|&(_, lo, hi)| {
+                let (c, r) = ((lo + hi) * 0.5, (hi - lo).length() * 0.5);
+                let dc = c.length();
+                if dv <= dc {
+                    return false;
+                }
+                if dc <= r || dv < 1e-3 {
+                    return true;
+                }
+                let gap = v.angle_between(c);
+                gap < (r / dc).min(1.0).asin() + (1.5 / dv).atan()
+            })
+        };
+        let before: std::collections::HashSet<u32> = self
+            .actors
+            .iter()
+            .filter(|(id, a)| owners.iter().any(|o| o.0 == **id) || (!owners.is_empty() && behind(a.drawn)))
+            .map(|(id, _)| *id)
+            .collect();
+        let me_first = self.me.as_ref().is_some_and(|m| !owners.is_empty() && behind(m.drawn));
         let mut ids: Vec<u32> = self.actors.keys().copied().collect();
-        ids.sort_by_key(|id| !owners.contains(id));
-        let split = ids.iter().filter(|id| owners.contains(id)).count();
-        for (k, id) in ids.into_iter().enumerate() {
-            if k == split && split > 0 {
+        ids.sort_by_key(|id| !before.contains(id));
+        let split = before.len();
+        // The order: those before the layer, then (None) us when behind a glow, the layer, the rest, us last otherwise.
+        let mut order: Vec<Option<u32>> = ids.iter().map(|&id| Some(id)).collect();
+        let at = if me_first { split } else { order.len() };
+        order.insert(at, None);
+        let layer_at = split + me_first as usize;
+        let my_id = self.my_id();
+        for (k, who) in order.into_iter().enumerate() {
+            if k == layer_at && layer_at > 0 {
                 prog.end();
                 self.fx_gl.composite_late();
                 prog.begin(&self.atmos);
             }
+            let Some(id) = who else {
+                let (rider, bird) = rides.remove(&my_id).unwrap_or_default();
+                let Some(m) = rider.or_else(|| self.me.as_ref().and_then(|me| self.model(&me.look))) else { continue };
+                let me = self.me.as_mut().unwrap();
+                let moved = if me.moving {
+                    Vec3::new(me.pos.x - me.prev.x, 0.0, me.pos.z - me.prev.z).length() / 2.0
+                } else {
+                    0.0
+                };
+                let rider = bird.is_some();
+                if let Some(b) = bird {
+                    let _ = draw(&b, None, &mut me.ride_anim, &me.motion, me.drawn, me.face, moved, my_id, true);
+                }
+                let set = sets.get(&my_id).map(|s| &**s);
+                if draw(&m, set, &mut me.anim, &me.motion, me.drawn, me.face, moved, my_id, !rider) {
+                    self.me_drawn += 1;
+                }
+                continue;
+            };
             let a = &self.actors[&id];
             let (rider, bird) = rides.remove(&id).unwrap_or_default();
             let Some(m) = rider.or_else(|| self.model(&a.look)) else { continue };
@@ -5542,21 +5634,6 @@ impl World {
                 let _ = draw(&b, None, &mut a.ride_anim, &a.motion, a.drawn, a.face, moved, id, true);
             }
             let _ = draw(&m, sets.get(&id).map(|s| &**s), &mut a.anim, &a.motion, a.drawn, a.face, moved, id, !rider);
-        }
-        let my_id = self.my_id();
-        let (rider, bird) = rides.remove(&my_id).unwrap_or_default();
-        if let Some(m) = rider.or_else(|| self.me.as_ref().and_then(|me| self.model(&me.look))) {
-            let me = self.me.as_mut().unwrap();
-            let moved =
-                if me.moving { Vec3::new(me.pos.x - me.prev.x, 0.0, me.pos.z - me.prev.z).length() / 2.0 } else { 0.0 };
-            let rider = bird.is_some();
-            if let Some(b) = bird {
-                let _ = draw(&b, None, &mut me.ride_anim, &me.motion, me.drawn, me.face, moved, my_id, true);
-            }
-            let set = sets.get(&my_id).map(|s| &**s);
-            if draw(&m, set, &mut me.anim, &me.motion, me.drawn, me.face, moved, my_id, !rider) {
-                self.me_drawn += 1;
-            }
         }
         prog.end();
         if let Some(h) = my_eye {
@@ -7144,6 +7221,19 @@ impl World {
 
     /// Finishes' effect plans read on the fx-plans thread: kept, and the finishes waiting for them played (when
     /// they came within FX_WAIT_MAX: later, the motion would be out of step with its lines and sounds).
+    /// Records the item-recs thread read, into the cache (a record the main thread read meanwhile stays).
+    fn pump_item_recs(&mut self) {
+        let mut recs = self.item_recs.borrow_mut();
+        let mut got = 0;
+        while let Ok((id, rec)) = self.item_jobs.1.try_recv() {
+            recs.entry(id).or_insert_with(|| rec.map(Arc::new));
+            got += 1;
+        }
+        if got > 0 && recs.len() >= self.item_asked.len() {
+            log::info!("item records read ahead: {} cached", recs.len());
+        }
+    }
+
     fn pump_fx_plans(&mut self) {
         while let Ok((file, plan, ms)) = self.fx_plan_jobs.1.try_recv() {
             log::info!("effect file {file} read for its motions in {ms:.1} ms (off the main thread)");

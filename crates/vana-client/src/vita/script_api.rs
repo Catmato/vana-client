@@ -243,6 +243,11 @@ fn set_setting(w: &mut World, name: &str, v: &Value) {
             crate::render::effects::WALL_CHECK.store(on, Relaxed);
             log::info!("effects behind walls left out: {}", if on { "on" } else { "off" });
         }
+        "latelayer" => {
+            let small = text.trim() == "sixteenth";
+            crate::render::effects::LATE_SIXTEENTH.store(small, Relaxed);
+            log::info!("model glow layer at {}", if small { "1/16 resolution" } else { "quarter resolution" });
+        }
         "glowlayer" => {
             // on / off, or auto: the frame times decide (render::effects::GLOW_AUTO).
             let auto = text.trim() == "auto";
@@ -310,7 +315,7 @@ fn set_setting(w: &mut World, name: &str, v: &Value) {
         "weather" => w.force_weather(text.parse().ok()),
         "time" => w.set_time(text.parse().ok()),
         _ => log::warn!(
-            "script: no setting {name:?} (weatherfx, nearlayer, glowlayer, wallcheck, fxthreads, fxbudget, chars, scenery, lamps, fxhide, firstperson, weather, time)"
+            "script: no setting {name:?} (weatherfx, nearlayer, glowlayer, latelayer, wallcheck, fxthreads, fxbudget, chars, scenery, lamps, fxhide, firstperson, weather, time)"
         ),
     }
 }

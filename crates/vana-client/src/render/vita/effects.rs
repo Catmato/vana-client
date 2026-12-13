@@ -206,6 +206,11 @@ impl Drop for Layer {
     }
 }
 
+/// The late layer (MODEL GLOWS) at 1/16 of the screen's pixels (240 x 136) instead of a quarter (script
+/// `latelayer quarter|sixteenth`; a test switch: console run 121, the conflux haze in the quarter layer still cost
+/// ~21 ms of GPU with six confluxes in view and ~40 with the camera inside one).
+/// Default on (user, 2026-12-12: "looks fine"; console run 122, six confluxes: 46.5 -> 30.1 ms, GPU wait 16.7 -> 0.2).
+pub static LATE_SIXTEENTH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 /// MODEL GLOWS (a model's own generators, Owner::Actor: Walk of Echoes' conflux haze `lit0`) go to a second
 /// quarter-resolution layer laid on AFTER the characters: in the first one (laid on before them) the conflux's own
 /// crystal model covered its haze and showed dark (console run 117 shot 3). A character in front of such a glow gets
@@ -279,6 +284,15 @@ const GLOW_AVG: u32 = 30;
 const GLOW_RISE: f32 = 1.25;
 const GLOW_SOON: Duration = Duration::from_secs(2);
 const GLOW_SLOW: f32 = 18.0;
+/// A trial's second mode stops early when it is clearly the slower one: its frames (switch frames included) over
+/// GLOW_CUT_ALL x the first mode's mean after GLOW_CUT_FRAMES, or its settled ones over GLOW_CUT x after as many.
+/// Console run 120 (three confluxes in a row): 38 ms a frame with the layer, 185 at full size, and every recheck
+/// spent 36 frames (~6 s) at 5 fps. A one-sided outcome (loser over GLOW_CUT x) doubles the time to the next
+/// recheck, up to GLOW_RECHECK_MAX.
+const GLOW_CUT_ALL: f32 = 2.0;
+const GLOW_CUT: f32 = 1.5;
+const GLOW_CUT_FRAMES: u32 = 3;
+const GLOW_RECHECK_MAX: Duration = Duration::from_secs(96);
 
 /// GLOW_AUTO's state: whether glows go to the layer now, the trial under way, when the next is due.
 #[derive(Default)]
@@ -292,6 +306,8 @@ struct GlowAuto {
     /// When the last trial ended; frames summed since the last average.
     ended: Option<Instant>,
     avg: (f32, u32),
+    /// The time to the next recheck (GLOW_RECHECK, doubled after one-sided outcomes).
+    recheck: Option<Duration>,
 }
 
 struct GlowTrial {
@@ -300,6 +316,8 @@ struct GlowTrial {
     step: usize,
     frames: u32,
     sum: [f32; 2],
+    /// The second step's frames, switch frames included.
+    all: f32,
 }
 
 /// The wall check (debug menu "Effects behind walls", script `wallcheck on|off`): a zone or sub-area effect on screen
@@ -581,8 +599,9 @@ pub struct EffectsGl {
     /// Model glows picked this frame (pick_glows); the late layer is drawn this frame.
     model_glows: usize,
     late_now: bool,
-    /// The actors owning this frame's model glows; the late layer is on already this frame.
-    owners: Vec<u32>,
+    /// The actors owning this frame's model glows, each with the box (view space) round its glows; the late layer is
+    /// on already this frame.
+    owners: Vec<(u32, Vec3, Vec3)>,
     late_done: bool,
     /// The target `pass` draws into: 0 the frame, 1 the quarter-resolution layer, 2 the late one.
     target: u8,
@@ -1349,6 +1368,8 @@ impl EffectsGl {
         let ndc = proj.x_axis.x.abs() * proj.y_axis.y.abs() * 0.5;
         let mut area = 0.0f32;
         let mut glows = Vec::new();
+        // Each glow's middle (view space) and reach, for the owners' extents.
+        let mut spans: Vec<(usize, Vec3, f32)> = Vec::new();
         for e in 0..n {
             let o = e * OUT_WORDS;
             if fx.elems[e].is_none() || self.outs[o + 23] < 0.5 {
@@ -1400,6 +1421,7 @@ impl EffectsGl {
                 if !shell {
                     area += ((reach / d.max(0.1)).powi(2) * ndc).min(1.0);
                     glows.push(e);
+                    spans.push((e, at, reach));
                 }
             }
         }
@@ -1413,13 +1435,15 @@ impl EffectsGl {
         }
         self.owners.clear();
         self.model_glows = 0;
-        for e in 0..n {
+        for &(e, at, reach) in &spans {
             if let Some(id) =
                 self.glow[e].then(|| fx.elems[e].as_ref().and_then(|c| Self::model_owner(fx, c))).flatten()
             {
                 self.model_glows += 1;
-                if !self.owners.contains(&id) {
-                    self.owners.push(id);
+                let (lo, hi) = (at - Vec3::splat(reach), at + Vec3::splat(reach));
+                match self.owners.iter_mut().find(|o| o.0 == id) {
+                    Some(o) => (o.1, o.2) = (o.1.min(lo), o.2.max(hi)),
+                    None => self.owners.push((id, lo, hi)),
                 }
             }
         }
@@ -1458,7 +1482,7 @@ impl EffectsGl {
             }
             let since = *a.gone.get_or_insert(now);
             if now - since >= GLOW_GONE {
-                a.next = None;
+                (a.next, a.recheck) = (None, None);
             }
             return;
         }
@@ -1473,12 +1497,17 @@ impl EffectsGl {
                 if was.is_some_and(|w| mean > w * GLOW_RISE && mean > GLOW_SLOW)
                     && a.ended.is_none_or(|e| now - e >= GLOW_SOON)
                 {
-                    a.next = None;
+                    (a.next, a.recheck) = (None, None);
                 }
             }
             if a.next.is_none_or(|n| now >= n) {
                 a.avg = (0.0, 0);
-                a.trial = Some(GlowTrial { first: a.layer, step: 0, frames: 0, sum: [0.0; 2] });
+                // A fresh trial (new glows in view, or the view got slower) starts with the layer: full size, when it
+                // is the costly one, then comes second and stops early (GLOW_CUT).
+                if a.recheck.is_none() {
+                    a.layer = true;
+                }
+                a.trial = Some(GlowTrial { first: a.layer, step: 0, frames: 0, sum: [0.0; 2], all: 0.0 });
             }
             return;
         };
@@ -1486,7 +1515,17 @@ impl EffectsGl {
         if t.frames > GLOW_SETTLE {
             t.sum[t.step] += ms;
         }
-        if t.frames < GLOW_SETTLE + GLOW_WINDOW {
+        let first_mean = t.sum[0] / GLOW_WINDOW as f32;
+        let mut cut = false;
+        if t.step == 1 {
+            t.all += ms;
+            let timed = t.frames.saturating_sub(GLOW_SETTLE);
+            cut = first_mean > 0.0
+                && ms > GLOW_SLOW
+                && ((t.frames >= GLOW_CUT_FRAMES && t.all / t.frames as f32 > first_mean * GLOW_CUT_ALL)
+                    || (timed >= GLOW_CUT_FRAMES && t.sum[1] / timed as f32 > first_mean * GLOW_CUT));
+        }
+        if !cut && t.frames < GLOW_SETTLE + GLOW_WINDOW {
             return;
         }
         if t.step == 0 {
@@ -1494,17 +1533,28 @@ impl EffectsGl {
             a.layer = !t.first;
             return;
         }
-        let mean = t.sum.map(|x| x / GLOW_WINDOW as f32);
-        let (on, off) = if t.first { (mean[0], mean[1]) } else { (mean[1], mean[0]) };
+        let second = if cut {
+            let timed = t.frames.saturating_sub(GLOW_SETTLE);
+            if timed > 0 { t.sum[1] / timed as f32 } else { t.all / t.frames as f32 }
+        } else {
+            t.sum[1] / GLOW_WINDOW as f32
+        };
+        let (on, off) = if t.first { (first_mean, second) } else { (second, first_mean) };
         let layer = on <= off * GLOW_LEAD;
-        if layer != a.layer || a.last.is_none() {
+        if layer != a.layer || a.last.is_none() || cut {
             log::info!(
-                "glow layer auto: {on:.1} ms a frame with it, {off:.1} without ({} glows) -> {}",
+                "glow layer auto: {on:.1} ms a frame with it, {off:.1} without ({} glows) -> {}{}",
                 self.stats.glow_cands,
-                if layer { "in the layer" } else { "full size" }
+                if layer { "in the layer" } else { "full size" },
+                if cut { format!(" (stopped after {} frames)", t.frames) } else { String::new() }
             );
         }
-        (a.layer, a.trial, a.next, a.last) = (layer, None, Some(now + GLOW_RECHECK), Some((on, off)));
+        // One-sided: the next recheck later (doubling); close: back to GLOW_RECHECK.
+        let one_sided = on.max(off) > on.min(off) * GLOW_CUT;
+        let recheck =
+            if one_sided { a.recheck.map_or(GLOW_RECHECK, |r| (r * 2).min(GLOW_RECHECK_MAX)) } else { GLOW_RECHECK };
+        (a.layer, a.trial, a.next, a.last, a.recheck) =
+            (layer, None, Some(now + recheck), Some((on, off)), Some(recheck));
         (a.ended, a.avg) = (Some(now), (0.0, 0));
     }
 
@@ -1588,10 +1638,15 @@ impl EffectsGl {
 
     /// The late layer (MODEL GLOWS), made if not yet; false when it can't be (model glows then go to the first one).
     fn ensure_late(&mut self) -> bool {
+        let (w, h) =
+            if LATE_SIXTEENTH.load(std::sync::atomic::Ordering::Relaxed) { (LW / 2, LH / 2) } else { (LW, LH) };
+        if self.late.as_ref().is_some_and(|l| (l.w, l.h) != (w, h)) {
+            self.late = None;
+        }
         if self.late.is_none() && !self.late_failed {
-            match Layer::new(LW, LH) {
+            match Layer::new(w, h) {
                 Ok(l) => {
-                    log::info!("model glow layer: {LW} x {LH} target made");
+                    log::info!("model glow layer: {w} x {h} target made");
                     self.late = Some(l);
                 }
                 Err(e) => {
@@ -1627,7 +1682,7 @@ impl EffectsGl {
 
     /// The actors whose model glows are in the late layer this frame: World::draw_actors draws them, then
     /// `composite_late`, then everyone else (MODEL GLOWS).
-    pub fn late_owners(&self) -> &[u32] {
+    pub fn late_owners(&self) -> &[(u32, Vec3, Vec3)] {
         if self.late_in > 0 && self.layer_ready { &self.owners } else { &[] }
     }
 
