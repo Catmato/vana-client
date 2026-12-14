@@ -349,7 +349,7 @@ const GLOW_SEEN_AGE: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Copy, Default)]
 struct GlowSeen {
-    faces: [u32; 3],
+    faces: [u32; 5],
     last: Option<(Vec3, Vec3, Instant, bool)>,
 }
 
@@ -479,6 +479,9 @@ struct MeshGl {
     vbo: GLuint,
     /// The farthest vertex from the mesh's origin (NEAR_LAYER's test).
     radius: f32,
+    /// Its box (mesh space): whether a near shell rises above the eye (pick_glows).
+    lo: Vec3,
+    hi: Vec3,
     /// Per run: its GL texture (resolved at upload; None: untextured, drawn with white), first vertex, count.
     groups: Vec<(Option<GLuint>, i32, i32)>,
     mmb: bool,
@@ -852,7 +855,10 @@ impl EffectsGl {
             })
             .collect();
         let radius = m.verts.iter().map(|v| Vec3::from(v.pos).length()).fold(0.0, f32::max);
-        self.meshes[id as usize] = Some(MeshGl { vbo, radius, groups, mmb });
+        let (lo, hi) = m.verts.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(lo, hi), v| {
+            (lo.min(Vec3::from(v.pos)), hi.max(Vec3::from(v.pos)))
+        });
+        self.meshes[id as usize] = Some(MeshGl { vbo, radius, lo, hi, groups, mmb });
     }
 
     /// The frame's uploads and element writes, the CPU update of every element, and its readback to `fx`.
@@ -1090,6 +1096,26 @@ impl EffectsGl {
         // "eye inside the sphere" test and were laid over the arch in front of them (console run 100 shot 2).
         let yes = reach <= NEAR_MAX && at.length_squared() < 0.25 * reach * reach;
         yes
+    }
+
+    /// Whether mesh element `e` lies wholly below the eye (every corner of its box lower than the eye by SHELL_BELOW;
+    /// FFXI's y points down).
+    fn below_eye(&self, fx: &Effects, e: usize, out: &[f32], view_inv: &Mat4) -> bool {
+        const SHELL_BELOW: f32 = 0.5;
+        let Some(Draw::Mesh(id)) = fx.elems.get(e).and_then(|c| c.as_ref()).map(|c| c.draw) else { return false };
+        let Some(Some(m)) = self.meshes.get(id as usize) else { return false };
+        let mut mv = [0.0f32; 16];
+        mv.copy_from_slice(&out[..16]);
+        let to_world = *view_inv * Mat4::from_cols_array(&mv);
+        let eye_y = view_inv.w_axis.y;
+        (0..8).all(|i| {
+            let c = Vec3::new(
+                if i & 1 == 0 { m.lo.x } else { m.hi.x },
+                if i & 2 == 0 { m.lo.y } else { m.hi.y },
+                if i & 4 == 0 { m.lo.z } else { m.hi.z },
+            );
+            to_world.transform_point3(c).y > eye_y + SHELL_BELOW
+        })
     }
 
     /// A mesh or a plain sprite (not a particle set, not a flare) the layer can take: the zone's (or an interior's) own
@@ -1539,7 +1565,14 @@ impl EffectsGl {
             // their middles under the ground (11 below the eye, emulator run 242): the ground in front of their lower
             // parts is laid over as before. Walls and arches stand beside and above (run 102 shot 1: the tunnel's
             // light shafts over the arch). A glow tests its middle and four corners.
-            let points = if shell {
+            // A shell wholly below the eye (a ferry's sea foam `awa1` / `awa3` under the deck, 16-37 below: its upper
+            // points were open air above the hull, and the layer laid the waves over the deck, console run 149 shots
+            // 71 / 89) tests its middle and four corners: the hull hides them.
+            let low = shell && self.below_eye(fx, e, out, view_inv);
+            let points = if low {
+                [Vec3::ZERO, Vec3::new(r, r, 0.0), Vec3::new(-r, r, 0.0), Vec3::new(r, -r, 0.0), Vec3::new(-r, -r, 0.0)]
+                    .to_vec()
+            } else if shell {
                 [Vec3::new(0.0, r, 0.0), Vec3::new(r, r, 0.0), Vec3::new(-r, r, 0.0)].to_vec()
             } else {
                 // A glow: its middle and upper corners. The lower ones were under the floor for a glow low over it

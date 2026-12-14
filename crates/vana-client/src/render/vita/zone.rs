@@ -402,6 +402,9 @@ pub struct ZoneGpu {
     hot: Vec<Hot>,
     /// The MZB's camera lists by offset (dat/zone.rs camera_lists): placement records.
     lists: HashMap<u32, Vec<u32>>,
+    /// dat/zone.rs list_base: placements before it (a voyage's world: the sea under a ferry) are in no list's slot
+    /// and always draw (FUN_1017b510; render/mod.rs set_camera_list). Without it the deck's list left the sea out.
+    list_base: u32,
     /// The list the mask below is for, and per placement whether it draws.
     shown_by: std::cell::RefCell<(u32, Vec<bool>, Vec<u32>)>,
 }
@@ -562,6 +565,7 @@ impl ZoneGpu {
             });
         }
         let lists = scene.camera_lists.clone();
+        let list_base = scene.list_base;
         let mut grid: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
         for (i, p) in placed.iter().enumerate() {
             let key = ((p.center.x / CELL).floor() as i32, (p.center.z / CELL).floor() as i32);
@@ -606,7 +610,7 @@ impl ZoneGpu {
                 door: p.door,
             })
             .collect();
-        ZoneGpu { textures, models, chunks, cells, placed, hot, lists, shown_by: Default::default() }
+        ZoneGpu { textures, models, chunks, cells, placed, hot, lists, list_base, shown_by: Default::default() }
     }
 
     /// The placements a camera list lets draw (FUN_1017b510: retail's potentially visible sets, picked by the
@@ -618,7 +622,11 @@ impl ZoneGpu {
         let l = self.lists.get(&list)?;
         if self.shown_by.borrow().0 != list {
             let listed: std::collections::HashSet<u32> = l.iter().copied().collect();
-            let mask: Vec<bool> = self.placed.iter().map(|p| p.rec == u32::MAX || listed.contains(&p.rec)).collect();
+            let mask: Vec<bool> = self
+                .placed
+                .iter()
+                .map(|p| p.rec == u32::MAX || p.rec < self.list_base || listed.contains(&p.rec))
+                .collect();
             let idx = (0..mask.len() as u32).filter(|&i| mask[i as usize]).collect();
             *self.shown_by.borrow_mut() = (list, mask, idx);
         }
