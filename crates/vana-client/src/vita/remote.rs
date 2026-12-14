@@ -76,11 +76,36 @@ impl Server {
         let closed2 = closed.clone();
         let spawned = std::thread::Builder::new().name("remote".into()).stack_size(64 << 10).spawn(move || {
             super::sys::pin("remote", 0b110);
-            for conn in listener.incoming() {
-                match conn {
-                    Ok(s) if !closed2.load(Ordering::Relaxed) => serve(s, &token, &tx, &out2, &closed2),
+            // After a standby the listening socket fails every accept (26,591 log lines in console run 139): then
+            // drop it and listen afresh, every 5 s until that works, logging once per failure kind.
+            let mut listener = Some(listener);
+            let mut said = String::new();
+            loop {
+                let Some(l) = listener.as_ref() else {
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    match TcpListener::bind(("0.0.0.0", PORT)) {
+                        Ok(l) => {
+                            log::info!("remote: listening on port {PORT} again");
+                            said.clear();
+                            listener = Some(l);
+                        }
+                        Err(e) => {
+                            let m = format!("remote: can't listen on port {PORT} again yet: {e}");
+                            if m != said {
+                                log::warn!("{m}");
+                                said = m;
+                            }
+                        }
+                    }
+                    continue;
+                };
+                match l.accept() {
+                    Ok((s, _)) if !closed2.load(Ordering::Relaxed) => serve(s, &token, &tx, &out2, &closed2),
                     Ok(_) => {}
-                    Err(e) => log::warn!("remote: accept: {e}"),
+                    Err(e) => {
+                        log::warn!("remote: accept: {e}; listening afresh");
+                        listener = None;
+                    }
                 }
                 *out2.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 *super::LOG_TAP.lock().unwrap_or_else(|e| e.into_inner()) = None;

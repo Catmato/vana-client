@@ -1967,6 +1967,7 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         script: None,
         remote: super::remote::Server::start()
             .and_then(|srv| script::Host::remote(script_api::install).map(|h| (srv, h))),
+        awake_until: None,
         script_start: None,
         script_chat: Vec::new(),
         script_zone: None,
@@ -2423,6 +2424,8 @@ struct World {
     script: Option<script::Host>,
     /// The remote control (vita/remote.rs; only with remote.txt) and its own script host.
     remote: Option<(super::remote::Server, script::Host)>,
+    /// Until when a script or remote request keeps the console out of automatic standby (sys::stay_awake).
+    awake_until: Option<Instant>,
     script_start: Option<String>,
     script_chat: Vec<String>,
     script_zone: Option<u16>,
@@ -5329,8 +5332,26 @@ impl World {
 
     /// The remote control's frame: its requests start, its coroutines run (as a script's), answers and prints go back.
     fn run_remote(&mut self, pad: Pad, shot: &mut Vec<u32>) -> Pad {
+        // A running script or a remote request in the last AWAKE_AFTER keeps the console out of standby (ticked once
+        // a second).
+        const AWAKE_AFTER: Duration = Duration::from_secs(600);
+        let now = Instant::now();
+        if self.script.is_some() {
+            self.awake_until = Some(now + AWAKE_AFTER);
+        }
+        if let Some(until) = self.awake_until {
+            if now >= until {
+                self.awake_until = None;
+            } else if self.pose_frame % 60 == 0 {
+                super::sys::stay_awake();
+            }
+        }
         let Some((srv, mut h)) = self.remote.take() else { return pad };
-        for r in srv.poll() {
+        let reqs = srv.poll();
+        if !reqs.is_empty() {
+            self.awake_until = Some(now + AWAKE_AFTER);
+        }
+        for r in reqs {
             match r {
                 super::remote::Req::Lua { id, src } => h.spawn(id, &src),
             }

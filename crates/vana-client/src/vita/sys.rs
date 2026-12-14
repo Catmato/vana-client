@@ -282,6 +282,17 @@ pub fn local_offset() -> i64 {
 }
 
 unsafe extern "C" {
+    fn sceKernelPowerTick(kind: i32) -> i32;
+}
+
+/// Restarts the system's idle timer (SCE_KERNEL_POWER_TICK_DISABLE_AUTO_SUSPEND): a script's or the remote
+/// control's pad input is ours, unseen by the system, so the console went to standby in the middle of a remote
+/// run (2026-12-13) and woke to a failed login.
+pub fn stay_awake() {
+    unsafe { sceKernelPowerTick(1) };
+}
+
+unsafe extern "C" {
     fn sceKernelChangeThreadCpuAffinityMask(thid: i32, mask: i32) -> i32;
     fn sceKernelGetThreadCpuAffinityMask(thid: i32) -> i32;
 }
