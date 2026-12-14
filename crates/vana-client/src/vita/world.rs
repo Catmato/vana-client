@@ -1681,6 +1681,22 @@ fn load_sub(index: &DatIndex, keys: &Keys, id: u32, zone: &Collision, zone_keys:
             all.push(k);
         }
     }
+    // The merge's own arrays allocate infallibly too (console run 145: Al'Taieu's interior 551 aborted inside
+    // Collision::merged after 37 zone loads, 124 MiB in use): each of its big arrays is taken at its size, all at once,
+    // and given back before the merge (which then finds those holes), or the interior doesn't load.
+    {
+        let sub = scene.collision.as_ref();
+        let t = zone.idx.len() + sub.map_or(0, |c| c.idx.len());
+        let v = zone.verts.len() + sub.map_or(0, |c| c.verts.len());
+        let mut held: Vec<Vec<u8>> = Vec::new();
+        for bytes in [t * 12, t * 12, v * 12, t * 4, t * 2, t, t, t] {
+            let mut b: Vec<u8> = Vec::new();
+            if b.try_reserve_exact(bytes).is_err() {
+                anyhow::bail!("not enough memory left to merge {t} collision triangles");
+            }
+            held.push(b);
+        }
+    }
     let merged = match scene.collision.take() {
         Some(c) => zone.merged(&c, id),
         None => zone.merged(&Collision::empty(zone.grid), id),
@@ -2174,6 +2190,12 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
                 near,
                 &seen,
                 &to_world,
+                // Front billboards: nearer than our character in third person (laid on after the characters).
+                if w.first_person {
+                    crate::render::effects::GLOW_FRONT
+                } else {
+                    w.me.as_ref().map_or(0.0, |m| (eye.distance(m.drawn) - 1.5).min(crate::render::effects::GLOW_FRONT))
+                },
             )
         };
         let tz1 = Instant::now();

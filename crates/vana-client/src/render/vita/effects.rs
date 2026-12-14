@@ -386,6 +386,13 @@ struct Wall {
 const GLOW_MIN: f32 = 0.25;
 /// How far in front of a glow's middle a wall may stand and still count as its own (pick_glows).
 const GLOW_WALL: f32 = 3.0;
+/// FRONT BILLBOARDS: a billboard sprite covering the whole view, nearer than `front_max` (draw_layer: at most
+/// GLOW_FRONT, short of our character in third person), with nothing between the eye and its plane along the view's
+/// middle and corners, lies in front of everything on screen: to the late layer (1/16), laid on last. Windurst
+/// Waters' evening `efc1`..`efc5`: ~20 sprites 90 units across, 0.4 (first person) to 3 (third) ahead of the eye
+/// beside it, whose own corners behind the tunnel's walls failed the glow test; ~20 ms of fill a frame at full size
+/// for next to nothing seen (console run 146: 36.2 ms, 16.7 with them hidden).
+pub const GLOW_FRONT: f32 = 4.0;
 
 /// Generators whose elements are not drawn, for measuring (script `test.set("fxhide", "lt17,ml11")`; "*" hides every
 /// effect, "" none). Updates still run.
@@ -637,6 +644,9 @@ pub struct EffectsGl {
     near_in: usize,
     /// This frame's glows for the layer (GLOW_LAYER), by element.
     glow: Vec<bool>,
+    /// Of those, the billboards in front of everything (GLOW_FRONT): to the late layer (1/16), laid on last.
+    front: Vec<bool>,
+    fronts: usize,
     /// Per element, its layer pick's sight tests: the faces that blocked each point last time (+ 1, 0 none) and the
     /// last outcome with the eye, the element's world middle and when (GLOW_SEEN_*: reused while neither moved).
     glow_seen: Vec<GlowSeen>,
@@ -736,6 +746,8 @@ impl EffectsGl {
             lay: (false, false),
             near_in: 0,
             glow: Vec::new(),
+            front: Vec::new(),
+            fronts: 0,
             glow_seen: Vec::new(),
             walls: Vec::new(),
             wall_on: Vec::new(),
@@ -1453,10 +1465,20 @@ impl EffectsGl {
     /// additive sprites 3-8 units from the eye there (emulator run 232).
     /// `proj`: the frame's projection (each glow's share of the screen, for the status line). Under GLOW_AUTO the glows
     /// go in only while GlowAuto's last trial found the layer faster (near shells always do).
-    fn pick_glows(&mut self, fx: &Effects, seen: &dyn Fn(Vec3, f32, &mut u32) -> bool, proj: &Mat4, view_inv: &Mat4) {
+    fn pick_glows(
+        &mut self,
+        fx: &Effects,
+        seen: &dyn Fn(Vec3, f32, &mut u32) -> bool,
+        proj: &Mat4,
+        view_inv: &Mat4,
+        front_max: f32,
+    ) {
         let n = fx.elems.len().min(self.outs.len() / OUT_WORDS);
         self.glow.clear();
         self.glow.resize(n, false);
+        self.front.clear();
+        self.front.resize(n, false);
+        self.fronts = 0;
         let glow_on = GLOW_LAYER.load(std::sync::atomic::Ordering::Relaxed);
         let near_on = NEAR_LAYER.load(std::sync::atomic::Ordering::Relaxed);
         self.stats.glow_area = 0.0;
@@ -1524,8 +1546,31 @@ impl EffectsGl {
                 // (the conflux's haze, ~8 from the eye: rejected, console runs 115-117), as for near shells.
                 [Vec3::ZERO, Vec3::new(r, r, 0.0), Vec3::new(-r, r, 0.0)].to_vec()
             };
+            // A front billboard (GLOW_FRONT): its plane at depth dz, wider than the view there.
+            let dz = -at.z;
+            let (sx, sy) = (dz / proj.x_axis.x.abs(), dz / proj.y_axis.y.abs());
+            let front = !shell
+                && matches!(fx.elems[e].as_ref().map(|c| &c.draw), Some(Draw::Sprite(_)))
+                && flags & 1 != 0
+                && flags & 0x1c0 == 0
+                && dz > 0.0
+                && dz < front_max
+                && (at.x.abs() + sx).hypot(at.y.abs() + sy) <= reach;
             let faces = &mut self.glow_seen[e].faces;
             let ok = match cached {
+                _ if front => [
+                    Vec3::ZERO,
+                    Vec3::new(sx, sy, 0.0),
+                    Vec3::new(-sx, sy, 0.0),
+                    Vec3::new(sx, -sy, 0.0),
+                    Vec3::new(-sx, -sy, 0.0),
+                ]
+                .iter()
+                .all(|&o| {
+                    let p = Vec3::new(0.0, 0.0, -dz) + o * 0.95;
+                    let mut hint = u32::MAX;
+                    seen(p, p.length(), &mut hint)
+                }),
                 Some((_, _, _, ok)) => ok,
                 None => points.iter().zip(faces.iter_mut()).all(|(&o, face)| {
                     // A near shell: nothing nearer than each point itself (console run 102 shot 1: from the stair foot
@@ -1544,7 +1589,11 @@ impl EffectsGl {
                 self.glow_seen[e].last = Some((eye, mid, Instant::now(), ok));
             }
             self.glow[e] = ok;
-            if self.glow[e] {
+            if front {
+                // Not one of Auto's glows: at 1/16 always cheaper than full size, and no owner to draw around.
+                self.front[e] = true;
+                self.fronts += 1;
+            } else if self.glow[e] {
                 if !shell {
                     area += ((reach / d.max(0.1)).powi(2) * ndc).min(1.0);
                     glows.push(e);
@@ -1843,9 +1892,10 @@ impl EffectsGl {
         near: bool,
         seen: &dyn Fn(Vec3, f32, &mut u32) -> bool,
         view_inv: &Mat4,
+        front_max: f32,
     ) -> bool {
         self.stats.reset_draw();
-        self.pick_glows(fx, seen, proj, view_inv);
+        self.pick_glows(fx, seen, proj, view_inv, front_max);
         self.lay = (weather, near);
         self.near_in = 0;
         self.composited = false;
@@ -1861,7 +1911,7 @@ impl EffectsGl {
             return false;
         }
         self.late_done = false;
-        self.late_now = self.model_glows > 0 && self.ensure_late();
+        self.late_now = (self.model_glows > 0 || self.fronts > 0) && self.ensure_late();
         let late_now = self.late_now;
         self.late_in = 0;
         for target in [1u8, 2] {
@@ -2143,7 +2193,8 @@ impl EffectsGl {
                     let to = if self.lay.0 && precip {
                         1
                     } else if shell {
-                        if self.late_in_use() && Self::model_owned(fx, c) { 2 } else { 1 }
+                        let front = self.front.get(e as usize).copied().unwrap_or(false);
+                        if self.late_in_use() && (front || Self::model_owned(fx, c)) { 2 } else { 1 }
                     } else {
                         0
                     };
