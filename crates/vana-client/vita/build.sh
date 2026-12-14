@@ -59,6 +59,28 @@ if [ ! -f "$lua_vita/liblua54.a" ]; then
 fi
 export LUA_LIB=$lua_vita LUA_LIB_NAME=lua54 LUA_LINK=static
 
+# vitaGL with its vertex layout cache (HAVE_VERTEX_LAYOUT_CACHE): the SDK's package is built without it, so every
+# draw re-derived its vertex attributes and looked up a patched vertex program (console, 2026-12-14: scenery 8-13%
+# faster, Al'Taieu's open view 12.1 -> 10.8 ms). The same commit and NO_DEBUG as vitasdk's package otherwise; built
+# once beside the target dir and linked through build.rs's VANA_VITAGL_DIR. Set VANA_VITAGL_DIR yourself to use
+# another (empty: the SDK's).
+vitagl_commit=a226645aa83088ec6824b3e2c695c9bdf5b51217
+vitagl_dir=$(dirname "$CARGO_TARGET_DIR")/vitagl-${vitagl_commit:0:7}-layoutcache
+if [ -z "${VANA_VITAGL_DIR+set}" ] && [ ! -f "$vitagl_dir/libvitaGL.a" ]; then
+    rm -rf "$vitagl_dir.src"
+    git clone -q https://github.com/Rinnegatamante/vitaGL "$vitagl_dir.src"
+    git -C "$vitagl_dir.src" checkout -q "$vitagl_commit"
+    make -C "$vitagl_dir.src" NO_DEBUG=1 HAVE_VERTEX_LAYOUT_CACHE=1 -j"$(nproc)" > "$vitagl_dir.log" 2>&1
+    mkdir -p "$vitagl_dir"
+    cp "$vitagl_dir.src/libvitaGL.a" "$vitagl_dir/"
+    rm -rf "$vitagl_dir.src"
+fi
+if [ -z "${VANA_VITAGL_DIR+set}" ]; then
+    export VANA_VITAGL_DIR=$vitagl_dir
+elif [ -z "$VANA_VITAGL_DIR" ]; then
+    unset VANA_VITAGL_DIR
+fi
+
 cp "$workspace/Cargo.lock" "$CARGO_TARGET_DIR.Cargo.lock"
 trap 'cp "$CARGO_TARGET_DIR.Cargo.lock" "$workspace/Cargo.lock"' EXIT
 cd "$crate"

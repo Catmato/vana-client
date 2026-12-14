@@ -38,6 +38,13 @@ fn vita() {
         "c",
         "m",
     ];
+    // VANA_VITAGL_DIR: a folder holding another libvitaGL.a (e.g. one built with other vitaGL Makefile flags), searched
+    // before the SDK's.
+    println!("cargo:rerun-if-env-changed=VANA_VITAGL_DIR");
+    if let Ok(dir) = std::env::var("VANA_VITAGL_DIR") {
+        println!("cargo:rerun-if-changed={dir}/libvitaGL.a");
+        println!("cargo:rustc-link-arg-bins=-L{dir}");
+    }
     println!("cargo:rustc-link-arg-bins=-Wl,--start-group");
     for l in libs {
         println!("cargo:rustc-link-arg-bins=-l{l}");
