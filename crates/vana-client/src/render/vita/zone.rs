@@ -327,6 +327,20 @@ struct Placed {
     lights: [u32; 4],
 }
 
+/// A placement's few words the selection tests (view sphere, distance to its origin), apart from its record: the
+/// console's selection reads ~1,700 candidates a frame in Western Adoulin (3.0 ms, run 135), and a Placed record (two
+/// matrices and a heap list) per test was most of it.
+#[derive(Clone, Copy)]
+struct Hot {
+    center: Vec3,
+    radius: f32,
+    origin: Vec3,
+    /// Its own draw distance (Placed.own_dist), NaN for none.
+    own: f32,
+    link: u32,
+    door: u32,
+}
+
 /// The normals' matrix: the inverse transpose of the placement's (D3D8 fixed function), scale and all: N.L / s on a
 /// placement scaled by s, as retail.
 fn normal_matrix(m: Mat4) -> Mat4 {
@@ -384,6 +398,8 @@ pub struct ZoneGpu {
     /// members' farthest draw distance skips them all (console run 082: Al'Taieu tested all 7384 a frame).
     cells: Vec<Cell>,
     placed: Vec<Placed>,
+    /// Per placement (same index), the words the selection tests.
+    hot: Vec<Hot>,
     /// The MZB's camera lists by offset (dat/zone.rs camera_lists): placement records.
     lists: HashMap<u32, Vec<u32>>,
     /// The list the mask below is for, and per placement whether it draws.
@@ -579,7 +595,18 @@ impl ZoneGpu {
             })
             .collect();
         cells.sort_by_key(|c| c.members[0]);
-        ZoneGpu { textures, models, chunks, cells, placed, lists, shown_by: Default::default() }
+        let hot = placed
+            .iter()
+            .map(|p| Hot {
+                center: p.center,
+                radius: p.radius,
+                origin: p.matrix.w_axis.truncate(),
+                own: p.own_dist.unwrap_or(f32::NAN),
+                link: p.link,
+                door: p.door,
+            })
+            .collect();
+        ZoneGpu { textures, models, chunks, cells, placed, hot, lists, shown_by: Default::default() }
     }
 
     /// The placements a camera list lets draw (FUN_1017b510: retail's potentially visible sets, picked by the
@@ -655,6 +682,9 @@ impl ZoneGpu {
         } else if let Some(a) = few {
             cand.extend_from_slice(&a.2);
         } else {
+            // Members marked in a bit set (file order without a sort; unlisted ones counted here, never tested): the
+            // console spent 0.70 ms gathering + sorting ~1,800 candidates in Western Adoulin (run 138).
+            let mut bits = vec![0u32; self.placed.len().div_ceil(32)];
             for c in &self.cells {
                 if !visible(&planes, c.center, c.radius) {
                     continue;
@@ -668,35 +698,58 @@ impl ZoneGpu {
                     out.beyond += c.members.len() as u32;
                     continue;
                 }
-                cand.extend_from_slice(&c.members);
+                match allowed.as_ref() {
+                    Some(a) => {
+                        for &i in &c.members {
+                            if a.1[i as usize] {
+                                bits[i as usize >> 5] |= 1 << (i & 31);
+                            } else {
+                                out.unlisted += 1;
+                            }
+                        }
+                    }
+                    None => {
+                        for &i in &c.members {
+                            bits[i as usize >> 5] |= 1 << (i & 31);
+                        }
+                    }
+                }
             }
-            cand.sort_unstable();
+            for (w, &word) in bits.iter().enumerate() {
+                let mut word = word;
+                while word != 0 {
+                    cand.push((w as u32) << 5 | word.trailing_zeros());
+                    word &= word - 1;
+                }
+            }
         }
+        let dbg_t1 = std::time::Instant::now(); // VITA-DEBUG
         let mut lits: Vec<[Option<PointLight>; 4]> = Vec::new();
         let mut moves: Vec<(Mat4, Mat4)> = Vec::new();
         let mut shown: Vec<Shown> = Vec::with_capacity(cand.len());
         for &i in &cand {
-            let p = &self.placed[i as usize];
-            if p.link != 0 && Some(p.link) == hide {
+            // The list first: a lookup, before the plane tests (the grid's candidates are listed already).
+            if few.is_some() || world.is_some() {
+                if allowed.as_ref().is_some_and(|a| !a.1[i as usize]) {
+                    out.unlisted += 1;
+                    continue;
+                }
+            }
+            let h = &self.hot[i as usize];
+            if h.link != 0 && Some(h.link) == hide {
                 continue;
             }
-            // The list first: a lookup, before the plane tests.
-            if allowed.as_ref().is_some_and(|a| !a.1[i as usize]) {
-                out.unlisted += 1;
-                continue;
-            }
-            let center = world.map_or(p.center, |w| w.transform_point3(p.center));
-            if !visible(&planes, center, p.radius) {
+            let center = world.map_or(h.center, |w| w.transform_point3(h.center));
+            if !visible(&planes, center, h.radius) {
                 continue;
             }
             out.placed += 1;
             // Its band for the eye's distance to its origin (the low mesh far away; none in a gap).
-            let origin = p.matrix.w_axis.truncate();
-            let d2 = world.map_or(origin, |w| w.transform_point3(origin)).distance_squared(eye);
+            let d2 = world.map_or(h.origin, |w| w.transform_point3(h.origin)).distance_squared(eye);
             // Retail's draw distance to the placement's origin (FUN_1017c9c0, as render/zone.wgsl cull_visible): its
             // own times K, a door group's within both that and the zone's D, else D (0: none).
-            let reach = match p.own_dist {
-                Some(o) if p.door != 0 && atmos.reach > 0.0 => (o * atmos.k).min(atmos.reach),
+            let reach = match (!h.own.is_nan()).then_some(h.own) {
+                Some(o) if h.door != 0 && atmos.reach > 0.0 => (o * atmos.k).min(atmos.reach),
                 Some(o) => o * atmos.k,
                 None => atmos.reach,
             };
@@ -704,6 +757,7 @@ impl ZoneGpu {
                 out.beyond += 1;
                 continue;
             }
+            let p = &self.placed[i as usize];
             let Some((k, b)) = p.bands.iter().enumerate().find(|(_, b)| d2 >= b.1 && d2 < b.2) else { continue };
             out.lowered += (k > 0) as u32;
             // Its lit lights that reach its bounding sphere (no lookups without lights).
@@ -723,7 +777,8 @@ impl ZoneGpu {
             }
             // Its matrices once a frame; a moved one's (door part, ship) world and normal matrices made here, the
             // rest use their own.
-            let m = match pose(p.door, p.part).filter(|_| p.door != 0) {
+            // A door part's pose (the closure only for doors).
+            let m = match (p.door != 0).then(|| pose(p.door, p.part)).flatten() {
                 Some(local) => p.matrix * local,
                 None => p.matrix,
             };
@@ -737,18 +792,50 @@ impl ZoneGpu {
             shown.push(Shown { i, p, models: b.0.clone(), lit, moved, passes: b.3, mvp: *vp * m });
         }
         drop(allowed);
+        let dbg_t2 = std::time::Instant::now(); // VITA-DEBUG
         // Draw order (indices into shown, not the entries moved): lamp-lit last in each pass (one program switch), by
         // chunk within (fewer buffer switches); the blend pass in file order, lamp-lit last.
-        let mut order: Vec<u32> = (0..shown.len() as u32).collect();
-        order.sort_unstable_by_key(|&k| {
-            let s = &shown[k as usize];
-            ((s.lit != u16::MAX) as u32, self.models.get(s.models.start).map_or(0, |m| m.chunk) as u32, k)
-        });
-        let mut blend_order: Vec<u32> =
-            (0..shown.len() as u32).filter(|&k| shown[k as usize].passes & Pass::Blend.bit() != 0).collect();
-        blend_order.sort_unstable_by_key(|&k| ((shown[k as usize].lit != u16::MAX) as u32, k));
+        // One integer key each (lit, chunk, index), sorted as plain u64s.
+        let mut keys: Vec<u64> = shown
+            .iter()
+            .enumerate()
+            .map(|(k, s)| {
+                let chunk = self.models.get(s.models.start).map_or(0, |m| m.chunk) as u64;
+                ((s.lit != u16::MAX) as u64) << 63 | (chunk & 0x7fff_ffff) << 32 | k as u64
+            })
+            .collect();
+        keys.sort_unstable();
+        let order: Vec<u32> = keys.iter().map(|&k| k as u32).collect();
+        // shown is in file order: unlit blended ones, then lit ones (a partition, no sort).
+        let blended = |lit: bool| {
+            shown
+                .iter()
+                .enumerate()
+                .filter(move |(_, s)| s.passes & Pass::Blend.bit() != 0 && (s.lit != u16::MAX) == lit)
+                .map(|(k, _)| k as u32)
+        };
+        let blend_order: Vec<u32> = blended(false).chain(blended(true)).collect();
         let shared = SHARED_BUFFERS.load(std::sync::atomic::Ordering::Relaxed);
         out.select_us = t_select.elapsed().as_micros() as u32;
+        // VITA-DEBUG: selection's parts (candidates, the loop, the sorts), logged every 300 draws of the zone.
+        {
+            use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+            static SEL: [AtomicU64; 4] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+            SEL[0].fetch_add((dbg_t1 - t_select).as_micros() as u64, Relaxed);
+            SEL[1].fetch_add((dbg_t2 - dbg_t1).as_micros() as u64, Relaxed);
+            SEL[2].fetch_add(dbg_t2.elapsed().as_micros() as u64, Relaxed);
+            if SEL[3].fetch_add(1, Relaxed) % 300 == 299 && world.is_none() && hide.is_some() == false {
+                let n = 300.0 * 1000.0;
+                log::info!(
+                    "scenery select ms (last 300): candidates {:.2}, loop {:.2} ({} candidates, {} shown), sorts {:.2}",
+                    SEL[0].swap(0, Relaxed) as f64 / n,
+                    SEL[1].swap(0, Relaxed) as f64 / n,
+                    cand.len(),
+                    shown.len(),
+                    SEL[2].swap(0, Relaxed) as f64 / n
+                );
+            }
+        }
         let t_passes = std::time::Instant::now();
         out.lamplit = lits.len() as u32;
         unsafe {
