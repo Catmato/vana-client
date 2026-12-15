@@ -73,16 +73,27 @@ void main(float3 position, float4 color, float2 texcoord,
 // runs only its own stage (one program with every stage behind uniform branches cost the console a lot of fill in
 // the rain, run 060). `sw`: y = vertex-alpha only (flag 0x10000000), z = blend mode byte, w = fog on (1) / black
 // fog (2) / none.
+// BRANCH-FREE (build 199): the choices that depend on the blend mode, the vertex-alpha flag and the fog are made on
+// the CPU per draw (EffectsGl::prep: sw, fogk) and the shader only blends between them; the Vita's GPU ran the
+// uniform branches per pixel (console run 154, Valkurm's sea `uma1`..`uma4`: four layers over most of the screen
+// 26-28 ms a frame, 17.2 with a stripped-down shader = the sea hidden). `sw`: y = vertex-alpha only (flag
+// 0x10000000), z = V 0: white (mode 0x49), V 1: the alpha scale (2 for mode 0x44, else 4), V 4 / 5: alpha = tf's
+// (mode 0x40). `fogk`: x = fog on, y = the fog colour's scale (0: black fog, additive). The same results as the
+// branches they replace for those 0 / 1 factors (lerp by exactly 0 or 1). V 2's order is a program of its own
+// (ORDER1: mode 0x64 or vertex-alpha only, texture x vertex colour first; build 205: blending the two orders per
+// pixel cost Valkurm's sea ~2.7 ms of its ~10, console run 163); its fog is the rest of that sea's cost (~3 ms).
 const FS: &str = r#"
 uniform sampler2D tex;
 uniform float4 tf;
 uniform float4 sw;
+uniform float2 fogk;
 uniform float3 fogColor;
+
+float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, float vFog : TEXCOORD1
 #if V == 5
-float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, float vFog : TEXCOORD1, float4 vTf : TEXCOORD2)
-#else
-float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, float vFog : TEXCOORD1)
+            , float4 vTf : TEXCOORD2
 #endif
+            )
 {
     float4 dd = vColor;
 #if V == 5
@@ -92,40 +103,33 @@ float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, float vFog : TEXCOOR
 #endif
     float3 rgb;
     float a;
-    float mode = sw.z;
 #if V == 0
     float4 t = tex2D(tex, vTex);
-    rgb = saturate(saturate(2.0f * dd.rgb * t.rgb) * 2.0f * f.rgb);
-    a = sw.y > 0.5f ? saturate(dd.a * 4.0f * f.a) : saturate(saturate(dd.a * t.a) * 4.0f * f.a);
-    if (abs(mode - 73.0f) < 0.5f) { rgb = float3(1.0f, 1.0f, 1.0f); }
+    rgb = lerp(saturate(saturate(2.0f * dd.rgb * t.rgb) * 2.0f * f.rgb), float3(1.0f, 1.0f, 1.0f), sw.z);
+    a = saturate(lerp(saturate(dd.a * t.a), dd.a, sw.y) * 4.0f * f.a);
 #elif V == 1
     rgb = saturate(2.0f * dd.rgb * f.rgb);
-    a = saturate((abs(mode - 68.0f) < 0.5f ? 2.0f : 4.0f) * dd.a * f.a);
+    a = saturate(sw.z * dd.a * f.a);
+#elif V == 2 && defined(ORDER1)
+    float4 t = tex2D(tex, vTex);
+    rgb = saturate(saturate(t.rgb * dd.rgb) * f.rgb * 4.0f);
+    a = saturate(f.a * dd.a * 4.0f);
 #elif V == 2
     float4 t = tex2D(tex, vTex);
-    if (abs(mode - 100.0f) < 0.5f || sw.y > 0.5f) {
-        rgb = saturate(saturate(t.rgb * dd.rgb) * f.rgb * 4.0f);
-        a = saturate(4.0f * dd.a * f.a);
-    } else {
-        rgb = saturate(saturate(t.rgb * f.rgb) * dd.rgb * 4.0f);
-        a = saturate(saturate(t.a * f.a) * dd.a * 4.0f);
-    }
+    rgb = saturate(saturate(t.rgb * f.rgb) * dd.rgb * 4.0f);
+    a = saturate(saturate(t.a * f.a) * dd.a * 4.0f);
 #elif V == 3
     rgb = saturate(2.0f * dd.rgb * f.rgb);
     a = saturate(4.0f * dd.a * f.a);
 #else
     float4 t = tex2D(tex, vTex);
     float3 s0 = saturate(2.0f * dd.rgb * t.rgb);
-    float s0a = sw.y > 0.5f ? dd.a : saturate(dd.a * t.a);
+    float s0a = lerp(saturate(dd.a * t.a), dd.a, sw.y);
     rgb = saturate(2.0f * s0 * f.rgb);
-    a = saturate(4.0f * s0a * f.a);
-    if (abs(mode - 64.0f) < 0.5f) { a = f.a; }
+    a = lerp(saturate(4.0f * s0a * f.a), f.a, sw.z);
 #endif
 #if V < 4
-    if (sw.w > 0.5f) {
-        float3 fc = sw.w > 1.5f ? float3(0.0f, 0.0f, 0.0f) : fogColor;
-        rgb = lerp(rgb, fc, vFog);
-    }
+    rgb = lerp(rgb, fogColor * fogk.y, vFog * fogk.x);
 #endif
     return float4(rgb, a);
 }
@@ -211,6 +215,9 @@ impl Drop for Layer {
 /// ~21 ms of GPU with six confluxes in view and ~40 with the camera inside one).
 /// Default on (user, 2026-12-12: "looks fine"; console run 122, six confluxes: 46.5 -> 30.1 ms, GPU wait 16.7 -> 0.2).
 pub static LATE_SIXTEENTH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// Programs: one a variant (0..=BATCHED), then ORDER1 (variant 2's other order).
+const ORDER1: usize = BATCHED + 1;
+const PROGS: usize = BATCHED + 2;
 /// MODEL GLOWS (a model's own generators, Owner::Actor: Walk of Echoes' conflux haze `lit0`) go to a second
 /// quarter-resolution layer laid on AFTER the characters: in the first one (laid on before them) the conflux's own
 /// crystal model covered its haze and showed dark (console run 117 shot 3). A character in front of such a glow gets
@@ -425,14 +432,21 @@ struct Prog {
     u_tf: GLint,
     u_sw: GLint,
     u_fog_color: GLint,
+    u_fogk: GLint,
 }
 
 impl Prog {
-    fn new(variant: u32) -> Result<Self> {
+    /// Program `index` (0..PROGS): variant `index`, or ORDER1 = variant 2 with its other order.
+    /// Crashed the console's shader compiler ("fatal internal error", and every compile after it failed, runs 157 /
+    /// 161): half precision in the fragment shader; a vertex shader with tf / sw uniforms and six outputs.
+    fn new(index: u32) -> Result<Self> {
+        let order1 = index == ORDER1 as u32;
+        let variant = if order1 { 2 } else { index };
+        let defs = if order1 { "#define ORDER1 1\n" } else { "" };
         let batch = variant == BATCHED as u32;
-        let vs_src = if batch { format!("#define B 1\n{VS}") } else { VS.to_string() };
+        let vs_src = format!("{}{VS}", if batch { "#define B 1\n" } else { "" });
         let vs = compile(GL_CG_VERTEX_SHADER_EXT, &vs_src, "effects vertex")?;
-        let src = format!("#define V {variant}\n{FS}");
+        let src = format!("{defs}#define V {variant}\n{}", FS);
         let fs = compile(GL_CG_FRAGMENT_SHADER_EXT, &src, "effects fragment")?;
         let prog =
             link(vs, fs, "effects", &["position", "color", "texcoord", "tfv", "zfix"][..if batch { 5 } else { 3 }])?;
@@ -446,6 +460,7 @@ impl Prog {
             u_tf: uniform(prog, "tf"),
             u_sw: uniform(prog, "sw"),
             u_fog_color: uniform(prog, "fogColor"),
+            u_fogk: uniform(prog, "fogk"),
         })
     }
 }
@@ -709,7 +724,7 @@ impl Drop for EffectsGl {
 
 impl EffectsGl {
     pub fn new() -> Result<Self> {
-        let progs = (0..=BATCHED as u32).map(Prog::new).collect::<Result<Vec<_>>>()?;
+        let progs = (0..PROGS as u32).map(Prog::new).collect::<Result<Vec<_>>>()?;
         let mut white = 0;
         let mut sprite_vbo = 0;
         unsafe {
@@ -1801,7 +1816,11 @@ impl EffectsGl {
     /// Variant `v`'s program in use (switched only when it changes) with the draw's uniforms.
     /// Program `v` with `u`; `last` holds each program's uniforms as last set (a program keeps its own), so a draw
     /// with the same ones sets none (vitaGL's uniform calls, a few per draw, added up on the console).
-    fn prep(&self, v: usize, cur: &mut usize, u: &Uniforms, last: &mut [Option<Uniforms>; BATCHED + 1]) {
+    fn prep(&self, v: usize, cur: &mut usize, u: &Uniforms, last: &mut [Option<Uniforms>; PROGS]) {
+        let (vonly, mode, fog) = (u.sw[0], u.sw[1], u.sw[2]);
+        let is = |m: f32| (mode - m).abs() < 0.5;
+        let base = v;
+        let v = if v == 2 && (is(100.0) || vonly > 0.5) { ORDER1 } else { v };
         let p = &self.progs[v];
         unsafe {
             if *cur != v {
@@ -1818,7 +1837,20 @@ impl EffectsGl {
                 glUniform4f(p.u_zfix, u.zfix[0], u.zfix[1], u.zfix[2], u.zfix[3]);
                 glUniform4f(p.u_tf, u.tf[0], u.tf[1], u.tf[2], u.tf[3]);
             }
-            glUniform4f(p.u_sw, 0.0, u.sw[0], u.sw[1], u.sw[2]);
+            let z = match base {
+                0 => is(73.0) as u32 as f32,
+                1 => {
+                    if is(68.0) {
+                        2.0
+                    } else {
+                        4.0
+                    }
+                }
+                4 | 5 => is(64.0) as u32 as f32,
+                _ => 0.0,
+            };
+            glUniform4f(p.u_sw, 0.0, (vonly > 0.5) as u32 as f32, z, 0.0);
+            glUniform2f(p.u_fogk, (fog > 0.5) as u32 as f32, if fog > 1.5 { 0.0 } else { 1.0 });
         }
     }
 
@@ -2091,7 +2123,7 @@ impl EffectsGl {
         let mut set_class = usize::MAX;
         let mut zwrite: Option<bool> = None;
         let mut cur = usize::MAX;
-        let mut last_u: [Option<Uniforms>; BATCHED + 1] = [None; BATCHED + 1];
+        let mut last_u: [Option<Uniforms>; PROGS] = [None; PROGS];
         // Sprite elements in a row with the same texture, blend and stage switches go out as ONE draw
         // (BATCHED): the Sea Serpent Grotto's glows are ~550 sprite elements a frame on a few sprites (console run
         // 075: effects draw 10.6 ms, a draw each). Anything else drawn flushes the batches first, so the order holds.

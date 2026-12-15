@@ -2358,9 +2358,12 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
                 })
                 .collect();
             log::info!(
-                "hitch: {:.1} ms: {}; net {} events {:.1} ms (slowest {:.1} ms: {}), loaded {:.1} ms (sets {}, upload {up}), sub-area {:.1} ms, others {:.1} ms, {} looks drawn first time; {} actors{quiet}",
+                "hitch: {:.1} ms: {} (zone: layer pass {:.1}, select {:.1}, GL passes {:.1}); net {} events {:.1} ms (slowest {:.1} ms: {}), loaded {:.1} ms (sets {}, upload {up}), sub-area {:.1} ms, others {:.1} ms, {} looks drawn first time; {} actors{quiet}",
                 ms(took),
                 p.join(", "),
+                ms(tz1 - tz0),
+                drawn.select_us as f64 / 1000.0,
+                drawn.passes_us as f64 / 1000.0,
                 h.net.0,
                 ms(h.net.1),
                 ms(h.slowest.1),

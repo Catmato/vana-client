@@ -65,4 +65,7 @@ pub const SPOTS: &[(&str, u16, f32, f32, f32, u8)] = &[
     ("17 ms Southern San dOria", 230, 159.5, -2.0, 158.6, 64),
     ("17 ms North Gustaberg [S]", 88, 380.0, 0.8, 147.6, 192),
     ("17 ms Windurst Walls", 239, -249.0, -2.7, -121.8, 0),
+    // User's spots (console run 151): the shore at night (GPU, shoreline wave meshes gya6 x30), Port Jeuno's crowd.
+    ("35 fps Valkurm Dunes shore (night)", 103, 268.7, 4.0, -169.7, 50),
+    ("48 fps Port Jeuno crowd", 246, -74.3, 0.0, -4.1, 70),
 ];

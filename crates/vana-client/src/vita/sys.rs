@@ -285,11 +285,12 @@ unsafe extern "C" {
     fn sceKernelPowerTick(kind: i32) -> i32;
 }
 
-/// Restarts the system's idle timer (SCE_KERNEL_POWER_TICK_DISABLE_AUTO_SUSPEND): a script's or the remote
-/// control's pad input is ours, unseen by the system, so the console went to standby in the middle of a remote
-/// run (2026-12-13) and woke to a failed login.
+/// Restarts every idle timer (SCE_KERNEL_POWER_TICK_DEFAULT: auto suspend AND the screen dimmer / screen saver):
+/// a script's or the remote control's pad input is ours, unseen by the system, so the console went to standby in
+/// the middle of a remote run (2026-12-13) and woke to a failed login; with tick 1 (suspend only) the PS TV's
+/// screen saver still dimmed the screen during remote runs (user, 2026-12-15).
 pub fn stay_awake() {
-    unsafe { sceKernelPowerTick(1) };
+    unsafe { sceKernelPowerTick(0) };
 }
 
 unsafe extern "C" {
