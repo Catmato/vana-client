@@ -2189,6 +2189,7 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
                 super::menu::layer_weather(w.shown_weather()),
                 near,
                 &seen,
+                ground.is_some_and(|g| !g.is_empty()),
                 &to_world,
                 // Front billboards: nearer than our character in third person (laid on after the characters).
                 if w.first_person {

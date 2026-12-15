@@ -285,7 +285,9 @@ pub static GLOW_AUTO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 const GLOW_SETTLE: u32 = 6;
 const GLOW_WINDOW: u32 = 30;
 const GLOW_RECHECK: Duration = Duration::from_secs(12);
-const GLOW_GONE: Duration = Duration::from_secs(2);
+/// Build 210: 2 -> 10 s (console run 167, Mhaura pirate ferry: panning lost the lanterns for a few seconds at a
+/// time, and each return started a fresh trial).
+const GLOW_GONE: Duration = Duration::from_secs(10);
 const GLOW_LEAD: f32 = 0.95;
 /// Between trials: frames averaged, and the rise over the last trial's figure for the mode in use that starts a new
 /// trial at once (no sooner than GLOW_SOON after the last), above GLOW_SLOW ms a frame (console run 109 shot 6: tried
@@ -297,11 +299,15 @@ const GLOW_SLOW: f32 = 18.0;
 /// A trial's second mode stops early when it is clearly the slower one: its frames (switch frames included) over
 /// GLOW_CUT_ALL x the first mode's mean after GLOW_CUT_FRAMES, or its settled ones over GLOW_CUT x after as many.
 /// Console run 120 (three confluxes in a row): 38 ms a frame with the layer, 185 at full size, and every recheck
-/// spent 36 frames (~6 s) at 5 fps. A one-sided outcome (loser over GLOW_CUT x) doubles the time to the next
-/// recheck, up to GLOW_RECHECK_MAX.
+/// spent 36 frames (~6 s) at 5 fps. A clear outcome (loser over GLOW_CLEAR x) doubles the time to the next
+/// recheck, up to GLOW_RECHECK_MAX (build 207, console run 164, Mhaura pirate ferry: 19-21 ms with the layer vs
+/// 26-31 without was "close" at 1.5, so every 12 s a recheck ran 15-21 slow frames).
 const GLOW_CUT_ALL: f32 = 2.0;
 const GLOW_CUT: f32 = 1.5;
-const GLOW_CUT_FRAMES: u32 = 3;
+const GLOW_CLEAR: f32 = 1.2;
+/// A trial whose modes both average under this many ms a frame ran at the display's full rate either way.
+const GLOW_FULL_RATE: f32 = 17.5;
+const GLOW_CUT_FRAMES: u32 = 5;
 const GLOW_RECHECK_MAX: Duration = Duration::from_secs(96);
 
 /// GLOW_AUTO's state: whether glows go to the layer now, the trial under way, when the next is due.
@@ -313,21 +319,34 @@ struct GlowAuto {
     gone: Option<Instant>,
     /// The last trial's mean frame ms with the layer and without.
     last: Option<(f32, f32)>,
-    /// When the last trial ended; frames summed since the last average.
+    /// When the last trial ended; frame times since the last look (their median: single spikes made means "rise",
+    /// console run 170, Port Windurst: ten trials in a minute).
     ended: Option<Instant>,
-    avg: (f32, u32),
+    avg: Vec<f32>,
     /// The time to the next recheck (GLOW_RECHECK, doubled after one-sided outcomes).
     recheck: Option<Duration>,
 }
 
 struct GlowTrial {
-    /// The mode it started in (timed first), the step (0 first mode, 1 the other), frames in this step, time summed.
+    /// The mode it started in (timed first), the step (0 first mode, 1 the other), frames in this step, each step's
+    /// settled frame times.
     first: bool,
     step: usize,
     frames: u32,
-    sum: [f32; 2],
+    times: [Vec<f32>; 2],
     /// The second step's frames, switch frames included.
-    all: f32,
+    all: Vec<f32>,
+}
+
+/// The middle value (a trial's steps are compared by their median frame: console run 169, Mhaura pirate ferry, single
+/// 40-100 ms frames in either mode made means of 3-30 frames say 32-56 ms at full size, which held 25).
+fn median(v: &[f32]) -> f32 {
+    if v.is_empty() {
+        return 0.0;
+    }
+    let mut v = v.to_vec();
+    v.sort_by(f32::total_cmp);
+    v[v.len() / 2]
 }
 
 /// The wall check (debug menu "Effects behind walls", script `wallcheck on|off`): a zone or sub-area effect on screen
@@ -1510,6 +1529,7 @@ impl EffectsGl {
         &mut self,
         fx: &Effects,
         seen: &dyn Fn(Vec3, f32, &mut u32) -> bool,
+        walls: bool,
         proj: &Mat4,
         view_inv: &Mat4,
         front_max: f32,
@@ -1527,6 +1547,9 @@ impl EffectsGl {
         if !glow_on && !near_on {
             return;
         }
+        let auto_full = GLOW_AUTO.load(std::sync::atomic::Ordering::Relaxed)
+            && !self.glow_auto.layer
+            && self.glow_auto.trial.is_none();
         // Screens covered: a glow's square, half-diagonal `reach` at depth d, in NDC is 2 (reach / d)^2 x p00 x p11
         // of NDC's 4.
         let ndc = proj.x_axis.x.abs() * proj.y_axis.y.abs() * 0.5;
@@ -1554,8 +1577,14 @@ impl EffectsGl {
             // clouds: the weather's, hundreds of units out) need the scene's depth. Al'Taieu's camera-following sheets
             // carry it ~14 units ahead: `flt5` (eisyou3, additive, 7-16 across) ~6 ms and the `kra1` sparkles ~3 ms of
             // fill at full size by the pillar (console runs 129-130).
-            let glow =
-                glow_on && (flags & SKY_FLAG == 0 || d <= NEAR_MAX) && reach >= GLOW_MIN * d && reach <= NEAR_MAX;
+            // Glows need the zone's collision for their sight tests (`walls`): the ships have none (console runs
+            // 165-166, Mhaura pirate ferry: every glow "in sight", lanterns behind the hull drawn in the layer with no
+            // depth: 31-34 ms a frame with the glow layer, 23-24 without).
+            let glow = glow_on
+                && walls
+                && (flags & SKY_FLAG == 0 || d <= NEAR_MAX)
+                && reach >= GLOW_MIN * d
+                && reach <= NEAR_MAX;
             let shell = near_on && self.near_shell(fx, e, out, mode, flags);
             if !glow && !shell {
                 continue;
@@ -1604,8 +1633,13 @@ impl EffectsGl {
                 && dz > 0.0
                 && dz < front_max
                 && (at.x.abs() + sx).hypot(at.y.abs() + sy) <= reach;
+            // Auto at full size (no trial under way) drops the glows after this loop anyway: no sight tests for them,
+            // only the count (console run 168, Mhaura pirate ferry while the camera panned: they ran every frame, the
+            // eye never still long enough for GLOW_SEEN's reuse, layer pass 7-8 ms vs 1).
+            let skip = !shell && !front && auto_full;
             let faces = &mut self.glow_seen[e].faces;
             let ok = match cached {
+                _ if skip => true,
                 _ if front => [
                     Vec3::ZERO,
                     Vec3::new(sx, sy, 0.0),
@@ -1633,7 +1667,7 @@ impl EffectsGl {
                     yes
                 }),
             };
-            if cached.is_none() {
+            if cached.is_none() && !skip {
                 self.glow_seen[e].last = Some((eye, mid, Instant::now(), ok));
             }
             self.glow[e] = ok;
@@ -1713,41 +1747,50 @@ impl EffectsGl {
         a.gone = None;
         let Some(t) = a.trial.as_mut() else {
             // Slower than the trial found for this mode: the view changed (walked into a tunnel): try again now.
-            a.avg = (a.avg.0 + ms, a.avg.1 + 1);
-            if a.avg.1 >= GLOW_AVG {
-                let mean = a.avg.0 / a.avg.1 as f32;
-                a.avg = (0.0, 0);
+            a.avg.push(ms);
+            if a.avg.len() as u32 >= GLOW_AVG {
+                let mean = median(&a.avg);
+                a.avg.clear();
                 let was = a.last.map(|(on, off)| if a.layer { on } else { off });
+                // ... and worse than the other mode was then: at 16.7 / 33.3 (vsync steps) the mode in use's median
+                // flips between the two, a "rise" every 10 s for no gain (console run 171, Port Windurst at 20:00).
+                let other = a.last.map(|(on, off)| if a.layer { off } else { on });
                 if was.is_some_and(|w| mean > w * GLOW_RISE && mean > GLOW_SLOW)
+                    && other.is_none_or(|o| mean > o)
                     && a.ended.is_none_or(|e| now - e >= GLOW_SOON)
                 {
                     (a.next, a.recheck) = (None, None);
                 }
             }
             if a.next.is_none_or(|n| now >= n) {
-                a.avg = (0.0, 0);
+                a.avg.clear();
                 // A fresh trial (new glows in view, or the view got slower) starts with the layer: full size, when it
                 // is the costly one, then comes second and stops early (GLOW_CUT).
                 if a.recheck.is_none() {
                     a.layer = true;
                 }
-                a.trial = Some(GlowTrial { first: a.layer, step: 0, frames: 0, sum: [0.0; 2], all: 0.0 });
+                a.trial = Some(GlowTrial {
+                    first: a.layer,
+                    step: 0,
+                    frames: 0,
+                    times: [Vec::new(), Vec::new()],
+                    all: Vec::new(),
+                });
             }
             return;
         };
         t.frames += 1;
         if t.frames > GLOW_SETTLE {
-            t.sum[t.step] += ms;
+            t.times[t.step].push(ms);
         }
-        let first_mean = t.sum[0] / GLOW_WINDOW as f32;
+        let first_mean = median(&t.times[0]);
         let mut cut = false;
         if t.step == 1 {
-            t.all += ms;
-            let timed = t.frames.saturating_sub(GLOW_SETTLE);
+            t.all.push(ms);
             cut = first_mean > 0.0
                 && ms > GLOW_SLOW
-                && ((t.frames >= GLOW_CUT_FRAMES && t.all / t.frames as f32 > first_mean * GLOW_CUT_ALL)
-                    || (timed >= GLOW_CUT_FRAMES && t.sum[1] / timed as f32 > first_mean * GLOW_CUT));
+                && ((t.all.len() as u32 >= GLOW_CUT_FRAMES && median(&t.all) > first_mean * GLOW_CUT_ALL)
+                    || (t.times[1].len() as u32 >= GLOW_CUT_FRAMES && median(&t.times[1]) > first_mean * GLOW_CUT));
         }
         if !cut && t.frames < GLOW_SETTLE + GLOW_WINDOW {
             return;
@@ -1757,12 +1800,7 @@ impl EffectsGl {
             a.layer = !t.first;
             return;
         }
-        let second = if cut {
-            let timed = t.frames.saturating_sub(GLOW_SETTLE);
-            if timed > 0 { t.sum[1] / timed as f32 } else { t.all / t.frames as f32 }
-        } else {
-            t.sum[1] / GLOW_WINDOW as f32
-        };
+        let second = if t.times[1].is_empty() { median(&t.all) } else { median(&t.times[1]) };
         let (on, off) = if t.first { (first_mean, second) } else { (second, first_mean) };
         let layer = on <= off * GLOW_LEAD;
         if layer != a.layer || a.last.is_none() || cut {
@@ -1773,13 +1811,15 @@ impl EffectsGl {
                 if cut { format!(" (stopped after {} frames)", t.frames) } else { String::new() }
             );
         }
-        // One-sided: the next recheck later (doubling); close: back to GLOW_RECHECK.
-        let one_sided = on.max(off) > on.min(off) * GLOW_CUT;
+        // Clear, or both at full frame rate (nothing to gain: run 167's ferry, 16.6 vs 16.7 ms rechecked every 12 s,
+        // its trials the slow frames there): the next recheck later (doubling); close: back to GLOW_RECHECK.
+        let one_sided = on.max(off) > on.min(off) * GLOW_CLEAR || on.max(off) < GLOW_FULL_RATE;
         let recheck =
             if one_sided { a.recheck.map_or(GLOW_RECHECK, |r| (r * 2).min(GLOW_RECHECK_MAX)) } else { GLOW_RECHECK };
         (a.layer, a.trial, a.next, a.last, a.recheck) =
             (layer, None, Some(now + recheck), Some((on, off)), Some(recheck));
-        (a.ended, a.avg) = (Some(now), (0.0, 0));
+        a.ended = Some(now);
+        a.avg.clear();
     }
 
     /// FX_BUDGET's cut-off, once every CUT_EVERY: the view distance of the budget's nearest shown elements (sky
@@ -1956,11 +1996,12 @@ impl EffectsGl {
         weather: bool,
         near: bool,
         seen: &dyn Fn(Vec3, f32, &mut u32) -> bool,
+        walls: bool,
         view_inv: &Mat4,
         front_max: f32,
     ) -> bool {
         self.stats.reset_draw();
-        self.pick_glows(fx, seen, proj, view_inv, front_max);
+        self.pick_glows(fx, seen, walls, proj, view_inv, front_max);
         self.lay = (weather, near);
         self.near_in = 0;
         self.composited = false;
