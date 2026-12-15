@@ -371,15 +371,167 @@ pub fn clear_frame(rgb: [f32; 3]) {
     }
 }
 
+/// The 3D scene's size in percent of W x H (100: drawn straight to the screen). Below 100 the scene goes to a smaller
+/// target, stretched to the screen (bilinear) before the HUD, which stays at full size: fewer pixels for the GPU to
+/// fill where it is the limit. VITA-DEBUG script `scenescale N` (a trial: no menu row, no automatic choice yet).
+pub static SCENE_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100);
+
+/// The scaled scene's target (made on first use, remade when the size changes).
+struct SceneTarget {
+    fbo: GLuint,
+    tex: GLuint,
+    prog: GLuint,
+    vbo: GLuint,
+    w: i32,
+    h: i32,
+}
+
+const SCENE_VS: &str = r#"
+void main(float2 position, float2 out vTex : TEXCOORD0, float4 out gl_Position : POSITION)
+{
+    gl_Position = float4(position, 0.0f, 1.0f);
+    vTex = position * 0.5f + 0.5f;
+}
+"#;
+const SCENE_FS: &str = r#"
+uniform sampler2D tex;
+float4 main(float2 vTex : TEXCOORD0) : COLOR
+{
+    return tex2D(tex, vTex);
+}
+"#;
+
+thread_local! {
+    static SCENE: std::cell::RefCell<Option<SceneTarget>> = const { std::cell::RefCell::new(None) };
+    /// This frame's scene went to the scaled target and is not on the screen yet.
+    static SCALED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The program and quad (kept when the target is remade), or the failure (logged once).
+    static SCENE_PROG: std::cell::Cell<Option<(GLuint, GLuint)>> = const { std::cell::Cell::new(None) };
+    static SCENE_FAILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The scaled target of `w` x `h`, made (or remade) as needed; false if it can't be.
+fn scene_target(w: i32, h: i32) -> bool {
+    if SCENE_FAILED.get() {
+        return false;
+    }
+    SCENE.with_borrow_mut(|t| {
+        if t.as_ref().is_some_and(|t| t.w == w && t.h == h) {
+            return true;
+        }
+        if let Some(old) = t.take() {
+            unsafe {
+                glDeleteFramebuffers(1, &old.fbo);
+                glDeleteTextures(1, &old.tex);
+            }
+        }
+        let (prog, vbo) = match SCENE_PROG.get() {
+            Some(p) => p,
+            None => {
+                let made = (|| -> Result<(GLuint, GLuint)> {
+                    let vs = compile(GL_CG_VERTEX_SHADER_EXT, SCENE_VS, "scene scale vertex")?;
+                    let fs = compile(GL_CG_FRAGMENT_SHADER_EXT, SCENE_FS, "scene scale fragment")?;
+                    let prog = link(vs, fs, "scene scale", &["position"])?;
+                    let quad: [f32; 12] = [-1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0];
+                    let mut vbo = 0;
+                    unsafe {
+                        glGenBuffers(1, &mut vbo);
+                        glBindBuffer(GL_ARRAY_BUFFER, vbo);
+                        glBufferData(GL_ARRAY_BUFFER, 48, quad.as_ptr().cast(), GL_STATIC_DRAW);
+                    }
+                    Ok((prog, vbo))
+                })();
+                match made {
+                    Ok(p) => {
+                        SCENE_PROG.set(Some(p));
+                        p
+                    }
+                    Err(e) => {
+                        log::warn!("scene scale: {e:#}; drawing at full size");
+                        SCENE_FAILED.set(true);
+                        return false;
+                    }
+                }
+            }
+        };
+        let (mut fbo, mut tex) = (0, 0);
+        let status = unsafe {
+            glGenTextures(1, &mut tex);
+            glBindTexture(GL_TEXTURE_2D, tex);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA as GLint, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, std::ptr::null());
+            glGenFramebuffers(1, &mut fbo);
+            glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+            let status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            status
+        };
+        if status != GL_FRAMEBUFFER_COMPLETE {
+            log::warn!("scene scale: framebuffer status {status:#x}; drawing at full size");
+            unsafe {
+                glDeleteFramebuffers(1, &fbo);
+                glDeleteTextures(1, &tex);
+            }
+            SCENE_FAILED.set(true);
+            return false;
+        }
+        log::info!("scene scale: {w} x {h} target made");
+        *t = Some(SceneTarget { fbo, tex, prog, vbo, w, h });
+        true
+    })
+}
+
 pub fn begin_frame(sky: [f32; 3]) {
+    let pct = SCENE_SCALE.load(std::sync::atomic::Ordering::Relaxed).clamp(25, 100) as i32;
+    let scaled = pct < 100 && scene_target((W * pct / 100) & !1, (H * pct / 100) & !1);
+    SCALED.set(scaled);
     unsafe {
+        if scaled {
+            SCENE.with_borrow(|t| {
+                let t = t.as_ref().unwrap();
+                glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+                glViewport(0, 0, t.w, t.h);
+            });
+        }
         glClearColor(sky[0], sky[1], sky[2], 1.0);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     }
 }
 
+/// The 3D scene done: a scaled one is stretched onto the screen, which the HUD then draws on. Does nothing at full
+/// size or when already done (end_frame calls it too, for frames without a HUD).
+pub fn finish_scene() {
+    if !SCALED.replace(false) {
+        return;
+    }
+    SCENE.with_borrow(|t| {
+        let Some(t) = t.as_ref() else { return };
+        unsafe {
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            glViewport(0, 0, W, H);
+            glDisable(GL_BLEND);
+            glDepthMask(GL_FALSE);
+            glDisable(GL_DEPTH_TEST);
+            glUseProgram(t.prog);
+            glBindTexture(GL_TEXTURE_2D, t.tex);
+            glBindBuffer(GL_ARRAY_BUFFER, t.vbo);
+            glDisableVertexAttribArray(1);
+            glDisableVertexAttribArray(2);
+            glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 8, std::ptr::null());
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+            glEnable(GL_DEPTH_TEST);
+            glDepthMask(GL_TRUE);
+        }
+    });
+}
+
 /// `dialog`: a system dialog (the keyboard) is up, which vitaGL updates and draws over the frame.
 pub fn end_frame(dialog: bool) {
+    finish_scene();
     unsafe { vglSwapBuffers(if dialog { GL_TRUE } else { GL_FALSE }) };
 }
 

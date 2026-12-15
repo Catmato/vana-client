@@ -2262,6 +2262,7 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         }
         let t_actors = Instant::now();
         phase(9);
+        render::finish_scene();
         w.draw_hud(&vp, eye);
         let t_hud = Instant::now();
         let cpu = cpu_start.elapsed();

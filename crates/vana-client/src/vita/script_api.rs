@@ -288,6 +288,11 @@ fn set_setting(w: &mut World, name: &str, v: &Value) {
             crate::fx::DBG_BY_INSTANCE.store(on, Relaxed);
             log::info!("fx timers {}", if on { "on" } else { "off" });
         }
+        "scenescale" => {
+            let pct = num.unwrap_or(100).clamp(25, 100) as u32;
+            crate::render::SCENE_SCALE.store(pct, Relaxed);
+            log::info!("scene scale {pct}%");
+        }
         "fxhideside" => {
             crate::render::effects::FX_HIDE_SIDE.store(text.parse().unwrap_or(0), std::sync::atomic::Ordering::Relaxed)
         }
