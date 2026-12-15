@@ -343,6 +343,10 @@ pub fn init(vsync: bool) -> Result<()> {
     if r < 0 {
         bail!("the shader compiler ur0:data/libshacccg.suprx did not load: error {:#010x}", r as u32);
     }
+    // The runtime shader compiler with fast precision on (vitaGL's default is off): console runs 176-177 (build
+    // 216) gave Valkurm's sea 23.1 -> 19.7 ms and Ru'Hmet 19.8 -> 17.0 with the same pictures; opt level 4 (unsafe)
+    // changed Ru'Hmet's picture and gained nothing more (run 175).
+    unsafe { vglSetupRuntimeShaderCompiler(3, 1, 1, 1) };
     // Its result is not success: GL_TRUE means the display could not take W x H and it fell back to its largest.
     if unsafe { vglInitExtended(0x100000, W, H, 16 << 20, MSAA_NONE) } != 0 {
         log::warn!("vitaGL: {W}x{H} not available, fell back to the display's largest size");

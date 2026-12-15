@@ -81,6 +81,9 @@ unsafe extern "C" {
     pub fn shark_install_log_cb(cb: Option<unsafe extern "C" fn(msg: *const c_char, level: i32, line: i32)>);
     pub fn shark_compile_shader(src: *const c_char, size: *mut u32, kind: i32) -> *mut c_void;
     pub fn shark_clear_output();
+    /// The shader compiler's settings for every shader compiled after it (vitaGL custom_shaders.c: opt level 0..4 =
+    /// SHARK_OPT_SLOW..UNSAFE; its defaults 3 (FAST), fastmath 1, fastprecision 0, fastint 1).
+    pub fn vglSetupRuntimeShaderCompiler(opt_level: i32, fastmath: i32, fastprecision: i32, fastint: i32);
 
     /// Returns GL_TRUE when the resolution fell back to the display's maximum, not a success flag (vgl.c).
     pub fn vglInitExtended(pool_size: i32, width: i32, height: i32, ram_threshold: i32, msaa: i32) -> GLboolean;
