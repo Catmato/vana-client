@@ -373,10 +373,11 @@ pub fn clear_frame(rgb: [f32; 3]) {
 
 /// The 3D scene's size in percent of W x H (100: drawn straight to the screen). Below 100 the scene goes to a smaller
 /// target, stretched to the screen (bilinear) before the HUD, which stays at full size: fewer pixels for the GPU to
-/// fill where it is the limit. VITA-DEBUG script `scenescale N` (a trial: no menu row, no automatic choice yet).
+/// fill where it is the limit. Set each frame by the World from the debug menu's "Scene resolution" (vita/menu.rs
+/// SCENE_MODE: a fixed size or Auto).
 pub static SCENE_SCALE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100);
 
-/// The scaled scene's target (made on first use, remade when the size changes).
+/// A scaled scene's target (made on first use of its size and kept, so Auto's steps don't remake them).
 struct SceneTarget {
     fbo: GLuint,
     tex: GLuint,
@@ -402,7 +403,9 @@ float4 main(float2 vTex : TEXCOORD0) : COLOR
 "#;
 
 thread_local! {
-    static SCENE: std::cell::RefCell<Option<SceneTarget>> = const { std::cell::RefCell::new(None) };
+    static SCENE: std::cell::RefCell<Vec<SceneTarget>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The target this frame's scene uses (index into SCENE).
+    static SCENE_CUR: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// This frame's scene went to the scaled target and is not on the screen yet.
     static SCALED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The program and quad (kept when the target is remade), or the failure (logged once).
@@ -410,20 +413,15 @@ thread_local! {
     static SCENE_FAILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// The scaled target of `w` x `h`, made (or remade) as needed; false if it can't be.
+/// The scaled target of `w` x `h` made current (made if new); false if it can't be.
 fn scene_target(w: i32, h: i32) -> bool {
     if SCENE_FAILED.get() {
         return false;
     }
     SCENE.with_borrow_mut(|t| {
-        if t.as_ref().is_some_and(|t| t.w == w && t.h == h) {
+        if let Some(i) = t.iter().position(|t| t.w == w && t.h == h) {
+            SCENE_CUR.set(i);
             return true;
-        }
-        if let Some(old) = t.take() {
-            unsafe {
-                glDeleteFramebuffers(1, &old.fbo);
-                glDeleteTextures(1, &old.tex);
-            }
         }
         let (prog, vbo) = match SCENE_PROG.get() {
             Some(p) => p,
@@ -480,7 +478,8 @@ fn scene_target(w: i32, h: i32) -> bool {
             return false;
         }
         log::info!("scene scale: {w} x {h} target made");
-        *t = Some(SceneTarget { fbo, tex, prog, vbo, w, h });
+        t.push(SceneTarget { fbo, tex, prog, vbo, w, h });
+        SCENE_CUR.set(t.len() - 1);
         true
     })
 }
@@ -492,7 +491,7 @@ pub fn begin_frame(sky: [f32; 3]) {
     unsafe {
         if scaled {
             SCENE.with_borrow(|t| {
-                let t = t.as_ref().unwrap();
+                let t = &t[SCENE_CUR.get()];
                 glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
                 glViewport(0, 0, t.w, t.h);
             });
@@ -509,7 +508,7 @@ pub fn finish_scene() {
         return;
     }
     SCENE.with_borrow(|t| {
-        let Some(t) = t.as_ref() else { return };
+        let Some(t) = t.get(SCENE_CUR.get()) else { return };
         unsafe {
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
             glViewport(0, 0, W, H);

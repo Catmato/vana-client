@@ -2046,6 +2046,7 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         spot_measure: None,
         call_at: None,
         weather_auto: super::menu::AutoWeather::new(),
+        scene_auto: super::menu::SceneAuto::new(),
         last_swap: 0.0,
         atmos_bad: false,
         time_offset: None,
@@ -2659,6 +2660,8 @@ struct World {
     /// The Auto level's frame-rate controller (menu::AutoWeather), and the last frame's wait in end_frame (GPU finish
     /// + vsync: long when the GPU made the frame late).
     weather_auto: super::menu::AutoWeather,
+    /// Auto scene resolution's controller (menu::SceneAuto), used while menu::SCENE_MODE is an Auto.
+    scene_auto: super::menu::SceneAuto,
     last_swap: f32,
     /// A non-finite env has been logged once (update_atmos keeps the last good one).
     atmos_bad: bool,
@@ -3744,6 +3747,7 @@ impl World {
             weather_fx: self.weather_fx,
             weather_auto: self.weather_auto.density,
             first_person: self.first_person,
+            scene_pct: crate::render::SCENE_SCALE.load(std::sync::atomic::Ordering::Relaxed),
             volumes: self.audio.as_ref().map(|_| self.volumes),
             emotes: &self.emote_list,
             status: &if m.page == Page::Status { self.status_lines() } else { Vec::new() },
@@ -3946,6 +3950,10 @@ impl World {
                 CHAR_CAP.store(c, std::sync::atomic::Ordering::Relaxed);
                 log::info!("characters drawn: {}", if c == 0 { "all".to_string() } else { format!("nearest {c}") });
             }
+            Item::SceneRes(m) => {
+                super::menu::SCENE_MODE.store(m, std::sync::atomic::Ordering::Relaxed);
+                log::info!("scene resolution: {}", super::menu::scene_mode_text(m));
+            }
             Item::FxBudget(b) => {
                 crate::render::effects::FX_BUDGET.store(b, std::sync::atomic::Ordering::Relaxed);
                 log::info!("effects budget: {}", if b == 0 { "none".to_string() } else { format!("{b} elements") });
@@ -4055,6 +4063,17 @@ impl World {
         if let Some(line) = self.weather_auto.step(dt, self.last_swap, self.shown_weather(), precip) {
             log::info!("{line}");
         }
+        let mode = super::menu::SCENE_MODE.load(std::sync::atomic::Ordering::Relaxed);
+        let pct = if mode >= 1000 {
+            let zone = self.zone.as_ref().map_or(0, |z| z.id as u32);
+            if let Some(line) = self.scene_auto.step(dt, self.last_swap, mode - 1000, zone) {
+                log::info!("{line}");
+            }
+            self.scene_auto.pct()
+        } else {
+            mode
+        };
+        crate::render::SCENE_SCALE.store(pct, std::sync::atomic::Ordering::Relaxed);
         let density = super::menu::level_fixed(self.weather_fx).unwrap_or(self.weather_auto.density);
         self.effects.weather_density = density;
         // Fewer drops at a lower density, each drawn stronger (1 / density: 75% x1.33, 60% x1.67; the user found
@@ -4330,7 +4349,7 @@ impl World {
         let budget = fx::FX_BUDGET.load(Relaxed);
         let cap = CHAR_CAP.load(Relaxed);
         format!(
-            "{name} ({id}) at ({:.1}, {:.1}, {:.1}) facing {dir}, camera {} (yaw {:.2}, pitch {:.2}, distance {:.1}), {:02}:{:02}{}, weather {}; effects {} drawn, {} in the layer, {} behind walls, glows {} ({}), {} model glows in the late layer; settings: walls {}, near layer {}, glow layer {}, weather {}, budget {}, characters {}, effect threads {}",
+            "{name} ({id}) at ({:.1}, {:.1}, {:.1}) facing {dir}, camera {} (yaw {:.2}, pitch {:.2}, distance {:.1}), {:02}:{:02}{}, weather {}; effects {} drawn, {} in the layer, {} behind walls, glows {} ({}), {} model glows in the late layer; settings: walls {}, near layer {}, glow layer {}, weather {}, budget {}, characters {}, effect threads {}, scene {} ({}%)",
             at.x,
             at.y,
             at.z,
@@ -4361,6 +4380,8 @@ impl World {
             if budget == 0 { "none".to_string() } else { budget.to_string() },
             if cap == 0 { "all".to_string() } else { cap.to_string() },
             fx::FX_THREADS.load(Relaxed),
+            super::menu::scene_mode_text(super::menu::SCENE_MODE.load(Relaxed)),
+            crate::render::SCENE_SCALE.load(Relaxed),
         )
     }
 

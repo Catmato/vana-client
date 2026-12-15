@@ -289,9 +289,12 @@ fn set_setting(w: &mut World, name: &str, v: &Value) {
             log::info!("fx timers {}", if on { "on" } else { "off" });
         }
         "scenescale" => {
-            let pct = num.unwrap_or(100).clamp(25, 100) as u32;
-            crate::render::SCENE_SCALE.store(pct, Relaxed);
-            log::info!("scene scale {pct}%");
+            let mode = match text.strip_prefix("auto") {
+                Some(min) => 1000 + min.parse::<u32>().unwrap_or(67).clamp(25, 100),
+                None => num.unwrap_or(100).clamp(25, 100) as u32,
+            };
+            crate::vita::menu::SCENE_MODE.store(mode, Relaxed);
+            log::info!("scene resolution: {}", crate::vita::menu::scene_mode_text(mode));
         }
         "fxhideside" => {
             crate::render::effects::FX_HIDE_SIDE.store(text.parse().unwrap_or(0), std::sync::atomic::Ordering::Relaxed)

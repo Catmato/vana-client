@@ -129,6 +129,8 @@ pub enum Item {
     CharCap(usize),
     /// The effects budget (render/vita/effects.rs FX_BUDGET; 0 = none).
     FxBudget(usize),
+    /// Scene resolution (SCENE_MODE): a fixed percent, or 1000 + Auto's lowest percent.
+    SceneRes(u32),
     /// Music (true) or sound effects volume set to this percent (VOLUMES; the game's config 10 / 9).
     Volume(bool, u8),
     /// Main menu rows that open what the action menu has: Magic (true) or Abilities (false) categories.
@@ -279,6 +281,129 @@ pub fn level_name(level: u8, auto_now: f32) -> String {
 /// Frames over 250 ms (loading, hitches) are not counted, and a slow frame counts only when the GPU made it late (its
 /// end-of-frame wait over 15 ms): console run 069 cut Jugner's rain 90% -> 35% on CPU-side slow frames (combat
 /// events, a screenshot save) while the GPU wait stayed ~9 ms.
+/// The 3D scene's resolution (render::SCENE_SCALE, set each frame by the World): below 1000 a fixed percent of
+/// 960 x 544, else Auto (SceneAuto) going no lower than (mode - 1000) percent. Debug menu "Scene resolution", script
+/// `scenescale 100|85|75|67|50|auto67|auto50`. Default full size.
+pub static SCENE_MODE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100);
+/// The menu row's choices in turn.
+pub const SCENE_MODES: [u32; 7] = [100, 85, 75, 67, 50, 1067, 1050];
+/// Auto's steps (percent), full size first.
+pub const SCENE_LEVELS: [u32; 5] = [100, 85, 75, 67, 50];
+
+/// A scene mode as the menu shows it.
+pub fn scene_mode_text(mode: u32) -> String {
+    if mode >= 1000 { format!("Auto (min {}%)", mode - 1000) } else { format!("{mode}%") }
+}
+
+/// Auto scene resolution: AutoWeather's rules on discrete steps. Each 1 s window counts the frames the GPU made
+/// late (slower than 55 fps with over 3 ms of end-of-frame wait: CPU-bound views wait under 1 ms, so a slow CPU never
+/// lowers the resolution; Windurst Waters at dusk missed 60 fps with a 6.7 ms mean wait, run 202). Over 1 in 10 late
+/// -> one step down (not below the floor), 2 windows to settle; 5 clean windows -> one step up, except back to a step
+/// that just failed for 60 s (doubling to 240 s while retries fail within 20 s). Each zone starts at full size.
+pub struct SceneAuto {
+    level: usize,
+    /// The highest step (lowest index) a climb may reach while `cap_secs` runs.
+    cap: usize,
+    cap_secs: f32,
+    hold: f32,
+    since_cap: f32,
+    settle: u32,
+    window: f32,
+    frames: u32,
+    slow: u32,
+    good: u32,
+    key: (u32, u32),
+}
+
+impl SceneAuto {
+    const SLOW: f32 = 1.0 / 55.0;
+    const GPU_WAIT: f32 = 0.003;
+
+    pub fn new() -> Self {
+        SceneAuto {
+            level: 0,
+            cap: 0,
+            cap_secs: 0.0,
+            hold: 60.0,
+            since_cap: f32::MAX,
+            settle: 0,
+            window: 0.0,
+            frames: 0,
+            slow: 0,
+            good: 0,
+            key: (u32::MAX, 0),
+        }
+    }
+
+    /// The percent in use.
+    pub fn pct(&self) -> u32 {
+        SCENE_LEVELS[self.level]
+    }
+
+    /// One frame: `dt` seconds, the last frame's end-of-frame wait `swap` (seconds), Auto's floor `min` (percent),
+    /// the zone. Returns a log line when the step changed.
+    pub fn step(&mut self, dt: f32, swap: f32, min: u32, zone: u32) -> Option<String> {
+        if self.key != (zone, min) {
+            *self = SceneAuto { key: (zone, min), ..SceneAuto::new() };
+        }
+        if dt > 0.25 {
+            return None;
+        }
+        self.window += dt;
+        self.frames += 1;
+        self.slow += (dt > Self::SLOW && swap > Self::GPU_WAIT) as u32;
+        if self.window < 1.0 {
+            return None;
+        }
+        let (frames, slow, secs) = (self.frames, self.slow, self.window);
+        (self.window, self.frames, self.slow) = (0.0, 0, 0);
+        if self.cap_secs > 0.0 {
+            self.cap_secs = (self.cap_secs - secs).max(0.0);
+            if self.cap_secs == 0.0 {
+                self.cap = 0;
+                self.since_cap = 0.0;
+            }
+        } else if self.since_cap < f32::MAX {
+            self.since_cap += secs;
+        }
+        if self.settle > 0 {
+            self.settle -= 1;
+            return None;
+        }
+        let floor = SCENE_LEVELS.iter().position(|&p| p <= min).unwrap_or(SCENE_LEVELS.len() - 1);
+        let before = self.level;
+        if slow * 10 > frames {
+            self.good = 0;
+            if self.level < floor {
+                self.hold = if self.since_cap < 20.0 { (self.hold * 2.0).min(240.0) } else { 60.0 };
+                self.level += 1;
+                self.cap = self.level;
+                self.cap_secs = self.hold;
+                self.since_cap = f32::MAX;
+                self.settle = 2;
+            }
+        } else if slow == 0 {
+            self.good += 1;
+            if self.good >= 5 && self.level > self.cap {
+                self.good = 0;
+                self.level -= 1;
+                self.settle = 2;
+            }
+        } else {
+            self.good = 0;
+        }
+        (self.level != before).then(|| {
+            format!(
+                "scene auto: {}% -> {}% ({slow} of {frames} frames late on the GPU; climb held at {}% for {:.0} s)",
+                SCENE_LEVELS[before],
+                self.pct(),
+                SCENE_LEVELS[self.cap],
+                self.cap_secs
+            )
+        })
+    }
+}
+
 pub struct AutoWeather {
     pub density: f32,
     weather: Option<u16>,
@@ -435,6 +560,8 @@ pub struct Ctx<'a> {
     pub weather_fx: u8,
     pub weather_auto: f32,
     pub first_person: bool,
+    /// The scene resolution in use (percent; Auto's current step).
+    pub scene_pct: u32,
     /// Music and sound effects volumes, percent (None: no sound output, the rows are left out).
     pub volumes: Option<(u8, u8)>,
     /// The emote names (text command table), sorted.
@@ -589,6 +716,17 @@ impl Menu {
                 v.push((
                     format!("Effects budget: {}", if fx == 0 { "None".to_string() } else { format!("{fx} elements") }),
                     Item::FxBudget(next(&crate::render::effects::FX_BUDGETS, fx)),
+                ));
+                let mode = SCENE_MODE.load(std::sync::atomic::Ordering::Relaxed);
+                let next_mode =
+                    SCENE_MODES[(SCENE_MODES.iter().position(|&m| m == mode).unwrap_or(0) + 1) % SCENE_MODES.len()];
+                v.push((
+                    format!(
+                        "Scene resolution: {}{}",
+                        scene_mode_text(mode),
+                        if mode >= 1000 { format!(" (now {}%)", c.scene_pct) } else { String::new() }
+                    ),
+                    Item::SceneRes(next_mode),
                 ));
                 let th = crate::render::effects::FX_THREADS.load(std::sync::atomic::Ordering::Relaxed);
                 v.push((
