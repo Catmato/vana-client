@@ -212,6 +212,10 @@ pub struct Stage {
     /// waits (Busy::Op) until the swap is done.
     pub area_want: Option<u16>,
     pub area_busy: bool,
+    /// Op 0x75 (FUN_10178900 from an event): sub 0 loads the area's interior id (0 unloads), sub 2 tells the
+    /// server (0x0F2 state 2); `sub_busy` while the load asked runs (the op waits).
+    pub sub_asks: Vec<(u8, u32)>,
+    pub sub_busy: bool,
     /// The event's audio for the world's sound (client/event.rs): op 0x5c music slots (slot, track, volume), music
     /// fades (ops 0x5c 0xa0 / 0xa1, 0x5d: volume, ticks), 0x5c 0xb1 the track again, Effect::Volume (mask, level,
     /// ticks) on the effect / ambient / music groups.
@@ -296,6 +300,8 @@ impl Default for Stage {
             camera_free: true,
             area_want: None,
             area_busy: false,
+            sub_asks: Vec::new(),
+            sub_busy: false,
             music_slots: Vec::new(),
             music_fades: Vec::new(),
             music_restart: false,

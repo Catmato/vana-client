@@ -1932,6 +1932,10 @@ struct Zone {
     sub_loading: Option<(u32, Receiver<Result<SubLoaded>>)>,
     /// The interior last refused for want of heap: not tried again until we step off its trigger.
     sub_refused: Option<u32>,
+    /// An event's op 0x75: the interior it asked for (0 = out), loaded before any trigger's; and whether the one
+    /// loading was asked by an event (no 0x0F2 then, FUN_10178900).
+    sub_asked: Option<u32>,
+    sub_event: bool,
     /// The door groups' swing schedulers (the zone's file, and each interior's as it loads).
     scripts: super::doors::Scripts,
     /// An event's area (op 0x34) is shown instead of the zone: the zone's own scene number, to bring it back.
@@ -1993,8 +1997,8 @@ struct AreaParts {
     light_keys: Vec<u32>,
 }
 
-/// Scene `want`'s file made ready to draw: at home the zone's interiors and lines come back with it; an area's are
-/// left out (no op 0x75 yet).
+/// Scene `want`'s file made ready to draw: its interiors (at home the zone's, in an area for the event's op 0x75)
+/// and, at home, the zone lines.
 fn area_parts(index: &DatIndex, keys: &Keys, want: u16, at_home: bool) -> Result<AreaParts> {
     let t = Instant::now();
     let fid = dat::zone::file_id(want as u32);
@@ -2011,8 +2015,7 @@ fn area_parts(index: &DatIndex, keys: &Keys, want: u16, at_home: bool) -> Result
         .map_err(|e| log::warn!("effects: area {want}: {e:#}"))
         .ok();
     drop(file);
-    let subs: Vec<Region> =
-        if at_home { scene.regions.iter().filter(|r| r.is_sub_area()).cloned().collect() } else { Vec::new() };
+    let subs: Vec<Region> = scene.regions.iter().filter(|r| r.is_sub_area()).cloned().collect();
     let collision =
         scene.collision.as_ref().filter(|_| !subs.is_empty()).and_then(|c| c.try_clone().ok().map(Arc::new));
     let ground = match scene.collision.take() {
@@ -4002,6 +4005,8 @@ impl World {
             sub: None,
             sub_loading: None,
             sub_refused: None,
+            sub_asked: None,
+            sub_event: false,
             scripts,
             home: None,
         });
@@ -4109,6 +4114,8 @@ impl World {
                     sub: None,
                     sub_loading: None,
                     sub_refused: None,
+                    sub_asked: None,
+                    sub_event: false,
                     scripts: p.scripts,
                     home: (want != home).then_some(home),
                 });
@@ -7525,7 +7532,13 @@ impl World {
     fn update_sub_area(&mut self) {
         let Some(feet) = self.me.as_ref().map(|m| m.pos) else { return };
         let Some(z) = self.zone.as_mut() else { return };
+        // The event's op 0x75 waits while its ask is pending or loading.
+        self.stage.sub_busy = z.sub_asked.is_some() || (z.sub_event && z.sub_loading.is_some());
         if z.subs.is_empty() {
+            if z.sub_asked.take().is_some() {
+                log::info!("event: this area has no interiors");
+                self.stage.sub_busy = false;
+            }
             return;
         }
         if let Some((id, rx)) = &z.sub_loading {
@@ -7574,7 +7587,9 @@ impl World {
                             log::info!("sub-area {was:?} out: the zone's ground is back; {}", super::heap_line());
                         }
                     }
-                    let _ = self.net.commands.send(NetCommand::SubMap { state: 1, id: id as u16 });
+                    if !std::mem::take(&mut z.sub_event) {
+                        let _ = self.net.commands.send(NetCommand::SubMap { state: 1, id: id as u16 });
+                    }
                     let ms = |d: Duration| d.as_secs_f64() * 1000.0;
                     let t_log = t.elapsed();
                     self.reapply_doors();
@@ -7594,24 +7609,32 @@ impl World {
                     // Not tried again until we leave its trigger (sub_refused), as a refusal for room.
                     log::warn!("sub-area {id}: {e:#}; {}", super::heap_line());
                     z.sub_refused = Some(id);
+                    z.sub_event = false;
                     self.reapply_doors();
                     self.print("Not enough memory to load this area.", [0x80, 0x80, 0x40, 0x80]);
                     return;
                 }
             }
         }
-        let Some(want) = dat::zone::sub_area_at(&z.subs, feet.to_array()) else {
+        // FUN_10178a20: one asked for (an event's), else the trigger under us (in an event's area too).
+        let asked = z.sub_asked.take();
+        let Some(want) = asked.or_else(|| dat::zone::sub_area_at(&z.subs, feet.to_array())) else {
             z.sub_refused = None;
             return;
         };
         let current = z.sub.as_ref().map(|s| s.id);
         let unload = want == 0 && current.is_some();
         if !unload && (want == 0 || current == Some(want) || !dat::zone::declares_sub_area(&z.subs, want)) {
+            if asked.is_some() {
+                log::info!("event: sub-area {want} not loaded (in already, or not this area's)");
+                self.stage.sub_busy = false;
+            }
             return;
         }
-        if z.sub_refused == Some(want) {
+        if z.sub_refused == Some(want) && asked.is_none() {
             return;
         }
+        z.sub_event = asked.is_some();
         let t = Instant::now();
         let Some(collision) = z.collision.clone() else { return };
         // The PS2's way (EmergencyCreateMcb): no load without room for it. Here: say so, and stay as we are.
@@ -7621,6 +7644,8 @@ impl World {
         if !room {
             log::warn!("sub-area {want}: needs {need:.1} MiB more heap, not loaded; {}", super::heap_line());
             z.sub_refused = Some(want);
+            z.sub_event = false;
+            self.stage.sub_busy = false;
             self.print("Not enough memory to load this area.", [0x80, 0x80, 0x40, 0x80]);
             return;
         }
@@ -7663,7 +7688,11 @@ impl World {
         match spawned {
             Ok(_) => z.sub_loading = Some((want, rx)),
             Err(e) => {
+                // Not tried again until we step off its trigger (run 242 retried every frame).
                 log::warn!("sub-area {want}: no thread: {e}");
+                z.sub_refused = Some(want);
+                z.sub_event = false;
+                self.stage.sub_busy = false;
                 self.reapply_doors();
             }
         }
@@ -7846,6 +7875,13 @@ impl World {
         self.stage = stage;
         if let Some(area) = self.stage.area_want.take() {
             self.switch_area(area);
+        }
+        for (s, id) in std::mem::take(&mut self.stage.sub_asks) {
+            if s == 2 {
+                let _ = self.net.commands.send(NetCommand::SubMap { state: 2, id: id as u16 });
+            } else if let Some(z) = self.zone.as_mut() {
+                z.sub_asked = Some(id);
+            }
         }
         self.event_motions();
         self.event_weather();

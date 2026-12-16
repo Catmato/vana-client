@@ -108,6 +108,7 @@ impl Host for VitaHost<'_> {
             Busy::Scheduler { file, tag, actor, target } => self.stage.running(*file, tag, *actor, *target),
             Busy::Op { op: 0x34 | 0x35, .. } => self.stage.area_busy || self.stage.area_want.is_some(),
             Busy::Op { op: 0x9a, .. } => self.stage.music_changing,
+            Busy::Op { op: 0x75, .. } => self.stage.sub_busy,
             // Op 0x6c: until the actor's fade is over.
             Busy::Op { op: 0x6c, actor, .. } => {
                 let id = self.wid(*actor);
@@ -193,6 +194,13 @@ impl Host for VitaHost<'_> {
                 if let Some(event_vm::Arg::Actor(a)) = args.get(1) {
                     let id = self.wid(*a);
                     self.hide(id, int(&args, 0));
+                }
+            }
+            Effect::Op { op: 0x75, sub: Some(s @ (0 | 2)), args, .. } => {
+                if let Some(id) = int(&args, 0) {
+                    log::info!("event: sub-area {id} {}", if s == 0 { "asked for" } else { "told to the server" });
+                    self.stage.sub_asks.push((s, id as u32));
+                    self.stage.sub_busy |= s == 0;
                 }
             }
             Effect::Op { op: 0x90, actor, .. } => {
