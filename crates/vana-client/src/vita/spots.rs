@@ -77,4 +77,6 @@ pub const SPOTS: &[(&str, u16, f32, f32, f32, u8)] = &[
     ("Nashmau covered path (area light)", 53, -15.9, -6.0, 7.6, 12),
     ("Nashmau covered path (overlays)", 53, -15.8, -6.0, 7.1, 64),
     ("Whitegate covered path (overlays)", 50, -80.8, 0.0, -55.0, 230),
+    // User's spot (console run 215 shot 9): frame drops from build 247's per-frame lighting of effect meshes.
+    ("Nashmau square by the covered path (lit meshes)", 53, 0.4, 0.0, -13.5, 68),
 ];

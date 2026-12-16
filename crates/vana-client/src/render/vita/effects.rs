@@ -648,6 +648,10 @@ pub struct EffectsGl {
     /// colour and the ambient (weather::Lighting dir / diffuse / ambient; the desktop's set_light, no boost). Set by
     /// World each frame; None: unlit (as before build 247).
     pub light: Option<(Vec3, Vec3, Vec3)>,
+    /// Per element slot: its lit mesh's vertices in a VBO, with the mesh and the lighting they were made for (key:
+    /// the light direction in mesh space, colour and ambient, in 1/1024 steps). Relit only when that changes (build
+    /// 247 relit every frame: Nashmau's effect meshes 2 -> 5.5 ms, console run 215).
+    lit_vbos: HashMap<usize, (u32, [i32; 9], GLuint)>,
     /// Frames updated, for HIDDEN_EVERY's stagger.
     frame: usize,
     /// By variant (0..4).
@@ -772,6 +776,7 @@ impl EffectsGl {
             sprite_vbo,
             scratch: Vec::new(),
             light: None,
+            lit_vbos: HashMap::new(),
             batch: Vec::new(),
             el: Vec::new(),
             outs: Vec::new(),
@@ -845,6 +850,9 @@ impl EffectsGl {
     /// Frees every mesh and texture (a new Effects at zone-in: the registry's ids start again).
     pub fn clear(&mut self) {
         unsafe {
+            for (_, (_, _, vbo)) in self.lit_vbos.drain() {
+                glDeleteBuffers(1, &vbo);
+            }
             for m in self.meshes.drain(..).flatten() {
                 glDeleteBuffers(1, &m.vbo);
             }
@@ -2405,41 +2413,51 @@ impl EffectsGl {
                         // arrays (few such meshes: Nashmau / Whitegate's covered-path overlays ft01 / fu01, ~420
                         // vertices; unlit they drew at full brightness, a glowing floor under a roof at night: user,
                         // console run 214 shot 5).
+                        // N.L with N through the model-view's inverse transpose (unnormalised) = n . (IT^T (-L)):
+                        // one mesh-space vector q per element, the same while the element and the light hold still
+                        // (the camera's rotation cancels), so the lit copy is cached per slot by q.
                         let lit = match self.light {
                             Some((_, col, amb)) if flags & 0x1_0000 != 0 => {
-                                let (lib, node) = fx.reg.meshes[id as usize];
-                                fx.reg.libs[lib].meshes.get(&node).map(|src| (src, col, amb))
+                                let mv = Mat4::from_cols_slice(&out[..16]);
+                                let m3 = Mat3::from_mat4(mv);
+                                let it = if m3.determinant() != 0.0 { m3.inverse().transpose() } else { Mat3::ZERO };
+                                let q = it.transpose() * -Vec3::new(out[37], out[38], out[39]);
+                                let a = crate::fx::elem::ambient_ref(amb);
+                                let k = |v: f32| (v * 1024.0).round() as i32;
+                                let key =
+                                    [k(q.x), k(q.y), k(q.z), k(col.x), k(col.y), k(col.z), k(a.x), k(a.y), k(a.z)];
+                                Some((q, col, a, key))
                             }
                             _ => None,
                         };
-                        if let Some((src, col, amb)) = lit {
-                            let mv = Mat4::from_cols_slice(&out[..16]);
-                            let m3 = Mat3::from_mat4(mv);
-                            let it = if m3.determinant() != 0.0 { m3.inverse().transpose() } else { Mat3::ZERO };
-                            let l = Vec3::new(out[37], out[38], out[39]);
-                            let a = crate::fx::elem::ambient_ref(amb);
-                            self.scratch.clear();
-                            self.scratch.extend(src.verts.iter().map(|v| {
-                                let nv = it * Vec3::from(v.normal);
-                                let s = a + col * nv.dot(-l).max(0.0);
-                                let c = |k: usize| {
-                                    ((v.rgba[k] as f32 / 255.0 * s[k]).clamp(0.0, 1.0) * 255.0).round() as u8
-                                };
-                                V { pos: v.pos, normal: v.normal, rgba: [c(0), c(1), c(2), v.rgba[3]], uv: v.uv }
-                            }));
-                            let base = self.scratch.as_ptr().cast::<u8>();
-                            let st = std::mem::size_of::<V>() as GLsizei;
-                            unsafe {
-                                glBindBuffer(GL_ARRAY_BUFFER, 0);
-                                glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, st, base.cast());
-                                glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, st, base.add(24).cast());
-                                glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, st, base.add(28).cast());
+                        let lit_vbo = lit.and_then(|(q, col, a, key)| {
+                            if let Some(&(mid, k, vbo)) = self.lit_vbos.get(&(e as usize)) {
+                                if mid == id && k == key {
+                                    return Some(vbo);
+                                }
                             }
-                        } else {
-                            unsafe {
-                                glBindBuffer(GL_ARRAY_BUFFER, m.vbo);
-                                attribs();
+                            let (lib, node) = fx.reg.meshes[id as usize];
+                            let src = fx.reg.libs[lib].meshes.get(&node)?;
+                            let verts: Vec<V> = src
+                                .verts
+                                .iter()
+                                .map(|v| {
+                                    let s = a + col * Vec3::from(v.normal).dot(q).max(0.0);
+                                    let c = |i: usize| {
+                                        ((v.rgba[i] as f32 / 255.0 * s[i]).clamp(0.0, 1.0) * 255.0).round() as u8
+                                    };
+                                    V { pos: v.pos, normal: v.normal, rgba: [c(0), c(1), c(2), v.rgba[3]], uv: v.uv }
+                                })
+                                .collect();
+                            let vbo = super::buffer(GL_ARRAY_BUFFER, as_bytes(&verts));
+                            if let Some((_, _, old)) = self.lit_vbos.insert(e as usize, (id, key, vbo)) {
+                                unsafe { glDeleteBuffers(1, &old) };
                             }
+                            Some(vbo)
+                        });
+                        unsafe {
+                            glBindBuffer(GL_ARRAY_BUFFER, lit_vbo.unwrap_or(m.vbo));
+                            attribs();
                         }
                         for &(tex, first, count) in &m.groups {
                             let variant = if m.mmb { 2 } else { 0 } + tex.is_none() as u32;
