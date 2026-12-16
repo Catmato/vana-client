@@ -209,6 +209,16 @@ fn setting_rows(c: &Ctx, v: &mut Vec<(String, Item)>) {
         format!("Near effects at quarter resolution: {}", if near { "On" } else { "Off" }),
         Item::NearLayer(!near),
     ));
+    let mode = SCENE_MODE.load(std::sync::atomic::Ordering::Relaxed);
+    let next_mode = SCENE_MODES[(SCENE_MODES.iter().position(|&m| m == mode).unwrap_or(0) + 1) % SCENE_MODES.len()];
+    v.push((
+        format!(
+            "Scene resolution: {}{}",
+            scene_mode_text(mode),
+            if mode >= 1000 { format!(" (now {}%)", c.scene_pct) } else { String::new() }
+        ),
+        Item::SceneRes(next_mode),
+    ));
     if let Some((m, e)) = c.volumes {
         v.push((format!("Music volume: {}", volume_name(m)), Item::Volume(true, next_volume(m))));
         v.push((format!("Sound effects volume: {}", volume_name(e)), Item::Volume(false, next_volume(e))));
@@ -282,9 +292,9 @@ pub fn level_name(level: u8, auto_now: f32) -> String {
 /// end-of-frame wait over 15 ms): console run 069 cut Jugner's rain 90% -> 35% on CPU-side slow frames (combat
 /// events, a screenshot save) while the GPU wait stayed ~9 ms.
 /// The 3D scene's resolution (render::SCENE_SCALE, set each frame by the World): below 1000 a fixed percent of
-/// 960 x 544, else Auto (SceneAuto) going no lower than (mode - 1000) percent. Debug menu "Scene resolution", script
-/// `scenescale 100|85|75|67|50|auto67|auto50`. Default full size.
-pub static SCENE_MODE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100);
+/// 960 x 544, else Auto (SceneAuto) going no lower than (mode - 1000) percent. Config / debug "Scene resolution", script
+/// `scenescale 100|85|75|67|50|auto67|auto50`. Default Auto (min 67%): the user's pick after console run 206.
+pub static SCENE_MODE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1067);
 /// The menu row's choices in turn.
 pub const SCENE_MODES: [u32; 7] = [100, 85, 75, 67, 50, 1067, 1050];
 /// Auto's steps (percent), full size first.
@@ -716,17 +726,6 @@ impl Menu {
                 v.push((
                     format!("Effects budget: {}", if fx == 0 { "None".to_string() } else { format!("{fx} elements") }),
                     Item::FxBudget(next(&crate::render::effects::FX_BUDGETS, fx)),
-                ));
-                let mode = SCENE_MODE.load(std::sync::atomic::Ordering::Relaxed);
-                let next_mode =
-                    SCENE_MODES[(SCENE_MODES.iter().position(|&m| m == mode).unwrap_or(0) + 1) % SCENE_MODES.len()];
-                v.push((
-                    format!(
-                        "Scene resolution: {}{}",
-                        scene_mode_text(mode),
-                        if mode >= 1000 { format!(" (now {}%)", c.scene_pct) } else { String::new() }
-                    ),
-                    Item::SceneRes(next_mode),
                 ));
                 let th = crate::render::effects::FX_THREADS.load(std::sync::atomic::Ordering::Relaxed);
                 v.push((
