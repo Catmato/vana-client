@@ -68,4 +68,7 @@ pub const SPOTS: &[(&str, u16, f32, f32, f32, u8)] = &[
     // User's spots (console run 151): the shore at night (GPU, shoreline wave meshes gya6 x30), Port Jeuno's crowd.
     ("35 fps Valkurm Dunes shore (night)", 103, 268.7, 4.0, -169.7, 50),
     ("48 fps Port Jeuno crowd", 246, -74.3, 0.0, -4.1, 70),
+    // User's request (2026-12-16): a complex zone with lots of geometry and high-level monsters; the !zone landing
+    // spot on the entrance walkway (sweep 001).
+    ("Ra'Kaznar Inner Court entrance", 276, -476.0, -520.5, 20.0, 0),
 ];
