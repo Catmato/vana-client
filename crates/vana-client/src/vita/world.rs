@@ -1707,6 +1707,17 @@ fn key_categories(list: &[(u32, String)]) -> Vec<(String, Vec<(u16, String)>)> {
     out
 }
 
+/// Status effects counted as harmful for the party list's "Debuffs first / only" (Config "Party member icons").
+/// LSB data/status_effects.yaml has no such flag: these are its erasable / waltzable effects (the curable ones) and
+/// the harmful ones nothing cures (KO, sleep, petrification, charm, doom, terror, the dazes, Geo downs...).
+const DEBUFFS: &[u16] = &[
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 28, 29, 30, 31, 128, 129,
+    130, 131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 144, 145, 146, 147, 148, 149, 156, 167, 168, 174,
+    175, 177, 186, 189, 192, 193, 194, 217, 223, 259, 260, 261, 262, 263, 291, 298, 378, 379, 380, 386, 387, 388, 389,
+    390, 391, 392, 393, 394, 395, 396, 397, 398, 399, 400, 404, 448, 449, 450, 451, 452, 473, 536, 540, 557, 558, 559,
+    560, 561, 562, 563, 564, 565, 566, 567, 571, 572, 576, 597, 630, 631,
+];
+
 /// A party list name's colour: grey in another area, orange for the alliance's leader, gold for a party's leader
 /// (`p`: its window party, 0 ours).
 fn party_colour(slots: &crate::client::party::Slots, id: u32, p: usize, here: bool) -> [u8; 4] {
@@ -2197,6 +2208,7 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         party: Default::default(),
         party_asked: false,
         invite: None,
+        party_buffs: HashMap::new(),
         jobs: None,
         stats: None,
         inv: Default::default(),
@@ -2785,6 +2797,8 @@ struct World {
     party_asked: bool,
     /// s2c 0x0DC: a pending invitation (alliance, inviter's name) until answered or the roster changes.
     invite: Option<(bool, String)>,
+    /// s2c 0x076: the other party members' status icons (0xffff none), by character id, in the server's order.
+    party_buffs: HashMap<u32, [u16; 32]>,
     /// 0x061: ((main job, level), (sub job, level)).
     jobs: Option<((u8, u8), (u8, u8))>,
     /// Our items (s2c 0x01C / 0x01E / 0x01F / 0x020 / 0x050; client/items.rs Inventory): (container, index) ->
@@ -3511,6 +3525,8 @@ impl World {
                 self.party_names();
             }
             NetEvent::PartyAttr(u) => self.party.attr(&u),
+            // s2c 0x076 carries the whole party (us left out) each time.
+            NetEvent::PartyEffects(rows) => self.party_buffs = rows.into_iter().collect(),
             // s2c 0x0DC: an invitation; the line in the log, then the menu asks (client/partymenu.rs invited).
             NetEvent::Invite { anon, kind, name, .. } => {
                 log::info!("party: invited by {name} (kind {kind}, anon {anon})");
@@ -4305,6 +4321,10 @@ impl World {
             Item::WallCheck(on) => {
                 crate::render::effects::WALL_CHECK.store(on, std::sync::atomic::Ordering::Relaxed);
                 log::info!("effects behind walls left out: {}", if on { "on" } else { "off" });
+            }
+            Item::PartyIcons(n) => {
+                super::menu::PARTY_ICONS.store(n, std::sync::atomic::Ordering::Relaxed);
+                log::info!("party member icons: {}", super::menu::PARTY_ICON_NAMES[n as usize % 4]);
             }
             Item::NearLayer(on) => {
                 crate::render::effects::NEAR_LAYER.store(on, std::sync::atomic::Ordering::Relaxed);
@@ -5481,6 +5501,43 @@ impl World {
 
     /// Our cast's bar (magic.rs draw_cast_bar: the fraction done), centred above the log; it goes at the finish
     /// (category 4) or an interrupt, else a second past its time.
+    /// A party member's status icons (s2c 0x076) left of their panel: 16 px, two rows of 8 from the panel outward
+    /// (`right` = the strip's right edge, `top` its first row), in the server's order or with debuffs first / only
+    /// (Config "Party member icons"); past 16 the last cell shows "+N". 0x076 has no times, as retail's list.
+    fn member_icons(&self, hud: &mut Hud, id: u32, right: f32, top: f32) {
+        use super::menu::{PARTY_ICONS, PARTY_ICONS_DEBUFFS_FIRST, PARTY_ICONS_DEBUFFS_ONLY, PARTY_ICONS_OFF};
+        let mode = PARTY_ICONS.load(std::sync::atomic::Ordering::Relaxed);
+        let Some(row) = self.party_buffs.get(&id).filter(|_| mode != PARTY_ICONS_OFF) else { return };
+        let mut list: Vec<u16> = row.iter().copied().filter(|&i| i != 0xffff).collect();
+        match mode {
+            PARTY_ICONS_DEBUFFS_FIRST => list.sort_by_key(|i| !DEBUFFS.contains(i)),
+            PARTY_ICONS_DEBUFFS_ONLY => list.retain(|i| DEBUFFS.contains(i)),
+            _ => {}
+        }
+        const SIZE: f32 = 16.0;
+        const STEP: f32 = 17.0;
+        const SHOWN: usize = 16;
+        let more = list.len().saturating_sub(SHOWN);
+        for (k, &icon) in list.iter().take(if more > 0 { SHOWN - 1 } else { SHOWN }).enumerate() {
+            let (x, y) = (right - STEP * (k % 8 + 1) as f32, top + STEP * (k / 8) as f32);
+            if !hud.has_icon(icon)
+                && let Some((w, h, px)) = self.status_file.as_deref().and_then(|f| dat::statusinfo::icon(f, icon))
+            {
+                hud.add_icon(icon, w, h, &px);
+            }
+            if !hud.icon(icon, x, y, SIZE, 255) {
+                hud.rect(x, y, SIZE, SIZE, [80, 80, 80, 200]);
+            }
+        }
+        if more > 0 {
+            let (x, y) = (right - STEP * 8.0, top + STEP);
+            let text = format!("+{}", more + 1);
+            hud.rect(x, y, SIZE, SIZE, [10, 10, 30, 200]);
+            let w = hud.say_width(&text);
+            hud.say(&text, (x + SIZE / 2.0 - w / 2.0).round(), y, WHITE);
+        }
+    }
+
     fn draw_cast_bar(&mut self, hud: &mut Hud) {
         let Some((start, secs, spell)) = self.cast_bar else { return };
         let f = start.elapsed().as_secs_f32() / secs;
@@ -8165,7 +8222,7 @@ impl World {
                     if (4..20).contains(&wx) {
                         let b = [0u8, 5, 3, 2, 1, 4, 6, 7][((wx - 4) / 2) as usize];
                         let id = 0xf000 + b as u16;
-                        // Drawn into the atlas once (again if a full atlas started over); a shape that draws
+                        // Drawn into the atlas once (again if its cell went to another icon); a shape that draws
                         // nothing is not tried again.
                         let size = match self.weather_badges[b as usize] {
                             Some(None) => None,
@@ -8236,6 +8293,7 @@ impl World {
             let hp = m.hp.to_string();
             let w = hud.say_width(&hp);
             hud.say(&hp, px + pw - 8.0 - w, my + 19.0, WHITE);
+            self.member_icons(&mut hud, m.id, px - 4.0, my + 2.0);
         }
         // The alliance's other parties above it (retail's alliance windows): each a compact panel of its members, two
         // columns of three, name and HP bar.

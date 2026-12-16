@@ -70,6 +70,10 @@ pub struct Hud {
     icon_tex: GLuint,
     icon_px: Vec<u8>,
     icon_ids: Vec<u16>,
+    /// Each cell's last use (icon_draws when drawn): a full atlas replaces the one used longest ago.
+    icon_used: Vec<u32>,
+    /// Bumped by every draw(): cells used since the last draw are never replaced.
+    icon_draws: u32,
     icon_dirty: bool,
     icons: Vec<Vert>,
     vbo: GLuint,
@@ -116,6 +120,8 @@ impl Hud {
             icon_tex,
             icon_px: vec![0; ICON_SIZE * ICON_H * 4],
             icon_ids: Vec::new(),
+            icon_used: Vec::new(),
+            icon_draws: 1,
             icon_dirty: true,
             icons: Vec::new(),
             vbo,
@@ -185,28 +191,42 @@ impl Hud {
         self.icon_ids.contains(&id)
     }
 
-    /// A status icon's RGBA pixels (at most 32 x 32) into the atlas; a full atlas starts over.
-    pub fn add_icon(&mut self, id: u16, w: u32, h: u32, rgba: &[u8]) {
-        if self.icon_ids.len() >= ICON_GRID * ICON_GRID {
-            self.icon_ids.clear();
-            self.icon_px[..ICON_SIZE * ICON_SIZE * 4].fill(0);
-        }
-        let cell = self.icon_ids.len();
+    /// A status icon's RGBA pixels (at most 32 x 32) into the atlas. A full atlas replaces the icon used longest
+    /// ago; when every cell was used since the last draw (64 icons on screen) it is left out (false) and the caller
+    /// draws its stand-in, so a crowded frame doesn't overwrite icons already placed.
+    pub fn add_icon(&mut self, id: u16, w: u32, h: u32, rgba: &[u8]) -> bool {
+        let cell = if self.icon_ids.len() < ICON_GRID * ICON_GRID {
+            self.icon_ids.push(id);
+            self.icon_used.push(0);
+            self.icon_ids.len() - 1
+        } else {
+            let (cell, &used) = self.icon_used.iter().enumerate().min_by_key(|&(_, &u)| u).unwrap();
+            if used >= self.icon_draws {
+                return false;
+            }
+            self.icon_ids[cell] = id;
+            cell
+        };
         let (cx, cy) = (cell % ICON_GRID * ICON_CELL, cell / ICON_GRID * ICON_CELL);
+        for y in 0..ICON_CELL {
+            let at = ((cy + y) * ICON_SIZE + cx) * 4;
+            self.icon_px[at..at + ICON_CELL * 4].fill(0);
+        }
         let (w, h) = ((w as usize).min(ICON_CELL), (h as usize).min(ICON_CELL));
         for y in 0..h {
             let src = &rgba[y * w * 4..(y + 1) * w * 4];
             let at = ((cy + y) * ICON_SIZE + cx) * 4;
             self.icon_px[at..at + w * 4].copy_from_slice(src);
         }
-        self.icon_ids.push(id);
         self.icon_dirty = true;
+        true
     }
 
     /// An icon that changes (the item info window's): replaced in its cell when it is there, else added.
     pub fn set_icon(&mut self, id: u16, w: u32, h: u32, rgba: &[u8]) {
         let Some(cell) = self.icon_ids.iter().position(|&i| i == id) else {
-            return self.add_icon(id, w, h, rgba);
+            self.add_icon(id, w, h, rgba);
+            return;
         };
         let (cx, cy) = (cell % ICON_GRID * ICON_CELL, cell / ICON_GRID * ICON_CELL);
         let (w, h) = ((w as usize).min(ICON_CELL), (h as usize).min(ICON_CELL));
@@ -269,6 +289,7 @@ impl Hud {
                 out[d..d + 4].copy_from_slice(&px[s..s + 4]);
             }
         }
+        // Left out when the atlas is full this frame: has_icon stays false, so the caller tries again.
         self.add_icon(id, cell, cell, &out);
         Some((w, h))
     }
@@ -276,6 +297,7 @@ impl Hud {
     /// A status icon (added before) at (x, y), `size` pixels square, `alpha` 0..255; false when it isn't there.
     pub fn icon(&mut self, id: u16, x: f32, y: f32, size: f32, alpha: u8) -> bool {
         let Some(cell) = self.icon_ids.iter().position(|&i| i == id) else { return false };
+        self.icon_used[cell] = self.icon_draws;
         let (f, g) = (ICON_CELL as f32 / ICON_SIZE as f32, ICON_CELL as f32 / ICON_H as f32);
         let (u, v) = ((cell % ICON_GRID) as f32 * f, (cell / ICON_GRID) as f32 * g);
         Self::quad(&mut self.icons, x, y, size, size, [u, v, u + f, v + g], half([255, 255, 255, alpha]));
@@ -336,6 +358,7 @@ impl Hud {
 
     /// Draws this frame's rectangles, then its text, over the scene; clears them for the next.
     pub fn draw(&mut self) {
+        self.icon_draws += 1;
         unsafe {
             glDisable(GL_DEPTH_TEST);
             glDisable(GL_CULL_FACE);

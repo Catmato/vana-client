@@ -144,6 +144,8 @@ pub enum Item {
     WeatherFx(u8),
     /// Effect shells round the camera drawn at quarter resolution (render::effects::NEAR_LAYER).
     NearLayer(bool),
+    /// Party members' status icons (PARTY_ICONS): the setting to change to.
+    PartyIcons(u8),
     /// Effects behind walls left out (render::effects::WALL_CHECK) or drawn.
     WallCheck(bool),
     /// Threads the effects' element update runs on (render::effects::FX_THREADS).
@@ -257,6 +259,11 @@ fn setting_rows(c: &Ctx, v: &mut Vec<(String, Item)>) {
         ),
         Item::SceneRes(next_mode),
     ));
+    let icons = PARTY_ICONS.load(std::sync::atomic::Ordering::Relaxed);
+    v.push((
+        format!("Party member icons: {}", PARTY_ICON_NAMES[icons as usize % 4]),
+        Item::PartyIcons((icons + 1) % 4),
+    ));
     if let Some((m, e)) = c.volumes {
         v.push((format!("Music volume: {}", volume_name(m)), Item::Volume(true, next_volume(m))));
         v.push((format!("Sound effects volume: {}", volume_name(e)), Item::Volume(false, next_volume(e))));
@@ -332,6 +339,16 @@ pub fn level_name(level: u8, auto_now: f32) -> String {
 /// The 3D scene's resolution (render::SCENE_SCALE, set each frame by the World): below 1000 a fixed percent of
 /// 960 x 544, else Auto (SceneAuto) going no lower than (mode - 1000) percent. Config / debug "Scene resolution", script
 /// `scenescale 100|85|75|67|50|auto67|auto50`. Default Auto (min 67%): the user's pick after console run 206.
+/// Party members' status icons beside their panels (Config "Party member icons"): PARTY_ICONS_* in turn. Default
+/// all in the server's (retail's) order (user: a red mage needs to see buffs as much as debuffs).
+pub static PARTY_ICONS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(PARTY_ICONS_RETAIL);
+pub const PARTY_ICONS_RETAIL: u8 = 0;
+pub const PARTY_ICONS_DEBUFFS_FIRST: u8 = 1;
+pub const PARTY_ICONS_DEBUFFS_ONLY: u8 = 2;
+pub const PARTY_ICONS_OFF: u8 = 3;
+/// The row's names, by setting.
+pub const PARTY_ICON_NAMES: [&str; 4] = ["Retail order", "Debuffs first", "Debuffs only", "Off"];
+
 pub static SCENE_MODE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1067);
 /// The menu row's choices in turn.
 pub const SCENE_MODES: [u32; 7] = [100, 85, 75, 67, 50, 1067, 1050];
