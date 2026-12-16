@@ -71,6 +71,6 @@ pub const SPOTS: &[(&str, u16, f32, f32, f32, u8)] = &[
     // User's request (2026-12-16): a complex zone with lots of geometry and high-level monsters; the !zone landing
     // spot on the entrance walkway (sweep 001).
     ("Ra'Kaznar Inner Court entrance", 276, -476.0, -520.5, 20.0, 0),
-    // User's spot (console run 208 shot 11): central, monsters near, zone effects (the waterfall).
-    ("Ra'Kaznar Inner Court centre", 276, -251.6, -490.5, 180.0, 172),
+    // User's spot (console run 208 shot 13, first person): central, monsters near, zone effects (the waterfalls).
+    ("Ra'Kaznar Inner Court centre", 276, -251.2, -490.5, 179.7, 228),
 ];
