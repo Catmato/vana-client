@@ -360,6 +360,12 @@ impl Stage {
         }
     }
 
+    /// A zone change: the scheduler files kept so far go (read again when an event wants them).
+    pub fn forget_files(&mut self) {
+        self.files.clear();
+        self.files.shrink_to_fit();
+    }
+
     /// The reader's files in; what waited for them runs (at the tick they came: retail also loads before playing).
     fn take_files(&mut self, index: &Arc<DatIndex>) {
         let mut came = false;

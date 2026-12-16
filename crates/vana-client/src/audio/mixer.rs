@@ -250,8 +250,12 @@ fn bin(trash: &Option<SyncSender<Box<Decoder>>>, dec: Box<Decoder>) {
 impl Mixer {
     pub fn new(rx: Receiver<Cmd>, rate: u32, status: Arc<Status>) -> Self {
         let (trash, bin_rx) = std::sync::mpsc::sync_channel::<Box<Decoder>>(64);
-        let trash = std::thread::Builder::new()
-            .name("audio-free".into())
+        let b = std::thread::Builder::new().name("audio-free".into());
+        // The Vita: std's default stack is 2 MiB a thread, taken from the few MiB the system keeps past vitaGL's pool;
+        // dropping a decoder needs little.
+        #[cfg(target_os = "vita")]
+        let b = b.stack_size(64 << 10);
+        let trash = b
             .spawn(move || {
                 for d in bin_rx {
                     drop(d)

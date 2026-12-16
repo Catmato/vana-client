@@ -2823,7 +2823,8 @@ fn new_effects(index: &Arc<DatIndex>, keys: &Arc<Keys>) -> crate::fx::Effects {
     // One loader thread for this Effects' files (it ends when the Effects goes at the next zone-in), not one each:
     // a crowd's files at once ran the Vita out of threads (console run 070, "failed to spawn thread").
     let (jobs, queue) = std::sync::mpsc::channel::<crate::fx::LoadJob>();
-    match std::thread::Builder::new().name("fx-load".into()).spawn(move || {
+    // 1 MiB, not std's default 2 MiB a thread (the system keeps only a few MiB past vitaGL's pool).
+    match std::thread::Builder::new().name("fx-load".into()).stack_size(1 << 20).spawn(move || {
         super::sys::pin("fx-load", 0b110);
         for job in queue {
             job();
@@ -3411,6 +3412,14 @@ impl World {
                 // collision was built: console run 073, Ru'Hmet without collision after Zi'Tah).
                 self.event_files.clear();
                 self.event_prefetch = None;
+                // Caches that would otherwise sit in the middle of the next zone's big blocks (console run 246's heap
+                // map): the loader's sound effects, the event scheduler files, the NPC names (read before the next
+                // scene now, so they land low).
+                if let Some(a) = self.audio.as_mut() {
+                    a.forget_effects();
+                }
+                self.stage.forget_files();
+                self.npc_names = HashMap::new();
                 log::info!("zone dropped ({sets} battle sets freed); {}", super::heap_line());
             }
             NetEvent::Entity(u) => {
@@ -3905,6 +3914,8 @@ impl World {
         self.stage.weather_full = false;
         // Where the heap stands first: running out of it aborts without a word (run 012, Quicksand Caves).
         log::info!("loading zone {zone} (scene {scene_no}); {}", super::heap_line());
+        // Before the scene's big blocks: kept for the zone's life, they would otherwise split the heap above them.
+        self.npc_names = dat::npc::zone_names(&self.index, zone);
         let t = Instant::now();
         let id = dat::zone::file_id(scene_no as u32);
         let file = self.index.read(id).with_context(|| format!("zone {zone}'s scene {scene_no}, file id {id}"))?;
@@ -3978,7 +3989,6 @@ impl World {
             if ground.is_empty() { "none" } else { "yes" },
             super::heap_line()
         );
-        self.npc_names = dat::npc::zone_names(&self.index, zone);
         // The zone's event scripts and dialogue, read off the main thread for the first talk (event::Files).
         self.event_files.clear();
         let (tx, rx) = channel();

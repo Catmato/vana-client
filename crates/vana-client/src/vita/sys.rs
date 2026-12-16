@@ -209,7 +209,12 @@ struct MallInfo {
 /// The heap: (in use, taken from the system), MiB.
 pub fn heap_mib() -> (f64, f64) {
     let m = unsafe { mallinfo() };
-    (m.uordblks as f64 / 1048576.0, m.arena as f64 / 1048576.0)
+    let mut used = m.uordblks as f64 / 1048576.0;
+    // newlib counts the big-block region as one block in use: what is in use inside it instead.
+    if let Some((size, in_use, ..)) = super::alloc::region_stats() {
+        used += in_use - size;
+    }
+    (used, m.arena as f64 / 1048576.0)
 }
 
 /// The heap's free space inside what it has taken: (free chunks, MiB). Many chunks for the MiB = fragmented: a big
@@ -310,7 +315,11 @@ pub fn cpu_mask() -> i32 {
 pub fn pin(name: &str, cores: u8) {
     let before = cpu_mask();
     let r = unsafe { sceKernelChangeThreadCpuAffinityMask(0, ((cores & 7) as i32) << 16) };
-    log::info!("thread {name}: CPU mask {before:#x} -> {:#x} (result {r:#x})", cpu_mask());
+    let (main, ..) = free_mib();
+    log::info!(
+        "thread {name}: CPU mask {before:#x} -> {:#x} (result {r:#x}); system free: main {main:.2} MiB",
+        cpu_mask()
+    );
 }
 
 /// The system's text-entry dialog (SceImeDialog, a common dialog: vitaGL draws it over our frame while the swap is

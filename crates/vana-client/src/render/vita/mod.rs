@@ -773,7 +773,8 @@ static SHOTS: std::sync::OnceLock<Option<std::sync::mpsc::Sender<(std::path::Pat
 fn spawn_screenshots() -> Option<std::sync::mpsc::Sender<(std::path::PathBuf, Vec<u8>)>> {
     let (tx, rx) = std::sync::mpsc::channel::<(std::path::PathBuf, Vec<u8>)>();
     // The PNG encoding and the write to the card took ~2 s a shot on the main thread (run 001): on a thread.
-    let spawned = std::thread::Builder::new().name("screenshot".into()).spawn(move || {
+    // 1 MiB, not std's default 2 MiB a thread (the system keeps only a few MiB past vitaGL's pool).
+    let spawned = std::thread::Builder::new().name("screenshot".into()).stack_size(1 << 20).spawn(move || {
         // Off the main thread's core: unpinned, the encoding (1-2 s of CPU) could run on core 0 at the main thread's
         // priority and stall the game shortly after each shot (user, 2026-12-11; the same as run 039's loaders).
         crate::vita::sys::pin("screenshot", 0b110);

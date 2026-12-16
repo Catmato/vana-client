@@ -860,13 +860,17 @@ impl EffectsGl {
                 glDeleteTextures(1, &t);
             }
         }
-        self.el.clear();
-        self.outs.clear();
-        self.back.clear();
-        self.parts.clear();
-        self.keys.clear();
-        self.culled.clear();
-        self.sprite_gl.clear();
+        // Given back, not just emptied: the element words grow to 8 MiB in a busy zone, and a block kept across the
+        // zone change splits the heap's free space (console run 246).
+        for v in [&mut self.el, &mut self.back] {
+            *v = Vec::new();
+        }
+        for v in [&mut self.outs, &mut self.parts] {
+            *v = Vec::new();
+        }
+        self.keys = Vec::new();
+        self.culled = Vec::new();
+        self.sprite_gl = Vec::new();
         (self.cut, self.cut_at) = (f32::INFINITY, None);
         self.stats = FxStats::default();
     }

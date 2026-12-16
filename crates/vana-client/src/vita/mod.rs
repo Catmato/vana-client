@@ -23,6 +23,7 @@
 //! no world shown, START held two seconds logs out.
 
 mod actions;
+pub mod alloc;
 mod autotest;
 mod chat;
 mod cutscene;
@@ -229,11 +230,29 @@ fn start_log(root: &Path) -> u32 {
     run
 }
 
+/// The heap's two sides (alloc.rs): newlib's small blocks, the region's big ones.
+#[global_allocator]
+static ALLOC: alloc::Split = alloc::Split;
+
 pub fn heap_line() -> String {
     let (used, taken) = sys::heap_mib();
     let (main, cdram, phycont) = sys::free_mib();
+    // The region's largest piece or newlib's, whichever is bigger.
+    let big = alloc::newlib_largest_mib().max(alloc::region_stats().map_or(0.0, |s| s.2));
+    let region = match alloc::region_stats() {
+        Some((size, used, free, pieces, blocks)) => {
+            let spilled = alloc::SPILLED.each_ref().map(|s| s.load(std::sync::atomic::Ordering::Relaxed));
+            format!(
+                " (big blocks {used:.1} of {size:.0} in {blocks}, largest free {free:.1} in {pieces} pieces; spilled \
+                 {} big to newlib, {} small to the region)",
+                spilled[0], spilled[1]
+            )
+        }
+        None => " (no big-block region)".into(),
+    };
     format!(
-        "heap {used:.1} MiB in use of {taken:.1}; system free: main {main:.1}, CDRAM {cdram:.1}, phycont {phycont:.1}"
+        "heap {used:.1} MiB in use of {taken:.1}{region}, largest free block {big:.1}; system free: main {main:.2}, \
+         CDRAM {cdram:.1}, phycont {phycont:.1}"
     )
 }
 

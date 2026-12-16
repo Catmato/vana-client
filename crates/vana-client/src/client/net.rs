@@ -1926,17 +1926,20 @@ pub fn spawn(login: MapLogin, account: String, codec: Codec, gm_window: bool) ->
     let st = stats.clone();
     let hooks = Arc::new(AtomicU8::new(0));
     let hk = hooks.clone();
-    std::thread::Builder::new()
-        .name("zone-net".into())
-        .spawn(move || {
-            // The Vita: off the main thread's core (vita/sys.rs pin).
-            #[cfg(target_os = "vita")]
-            crate::vita::sys::pin("zone-net", 0b110);
-            if let Err(e) = run(login, &account, &codec, &events_tx, &commands_rx, &shared, &st, &hk) {
-                let _ = events_tx.send(NetEvent::Error(format!("{e:#}")));
-            }
-        })
-        .expect("spawning the network thread");
+    let b = std::thread::Builder::new().name("zone-net".into());
+    // The Vita: std's default stack is 2 MiB a thread, taken from the few MiB the system keeps past vitaGL's pool
+    // (vita/sys.rs pin logs what is left).
+    #[cfg(target_os = "vita")]
+    let b = b.stack_size(1 << 20);
+    b.spawn(move || {
+        // The Vita: off the main thread's core (vita/sys.rs pin).
+        #[cfg(target_os = "vita")]
+        crate::vita::sys::pin("zone-net", 0b110);
+        if let Err(e) = run(login, &account, &codec, &events_tx, &commands_rx, &shared, &st, &hk) {
+            let _ = events_tx.send(NetEvent::Error(format!("{e:#}")));
+        }
+    })
+    .expect("spawning the network thread");
     NetHandle { events, commands, me, stats, hooks }
 }
 

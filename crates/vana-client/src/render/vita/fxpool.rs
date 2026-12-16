@@ -62,6 +62,8 @@ impl Pool {
                 let s = shared.clone();
                 std::thread::Builder::new()
                     .name(format!("fx-worker{core}"))
+                    // std's default is 2 MiB a thread from the system's few MiB; the element update needs little.
+                    .stack_size(256 << 10)
                     .spawn(move || {
                         crate::vita::sys::pin(&format!("fx-worker{core}"), 1 << core);
                         let r = unsafe { sceKernelChangeThreadPriority(0, PRIORITY) };

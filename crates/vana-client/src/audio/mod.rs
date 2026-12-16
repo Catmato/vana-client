@@ -144,10 +144,12 @@ impl Audio {
                 let (tx, req) = channel();
                 let ls = status.clone();
                 let again = tx.clone();
-                std::thread::Builder::new()
-                    .name("audio-load".into())
-                    .spawn(move || loader(ffxi_dir, req, again, mixer_tx, ls))
-                    .ok()?;
+                let b = std::thread::Builder::new().name("audio-load".into());
+                // The Vita: std's default stack is 2 MiB a thread, taken from the few MiB the system keeps past
+                // vitaGL's pool.
+                #[cfg(target_os = "vita")]
+                let b = b.stack_size(1 << 20);
+                b.spawn(move || loader(ffxi_dir, req, again, mixer_tx, ls)).ok()?;
                 Some(Self {
                     tx,
                     status,
@@ -360,6 +362,12 @@ impl Audio {
     }
 
     /// Stop now (0) or fade out over 60 Hz ticks.
+    /// The loader's cached sound effects go (read again when played).
+    #[cfg(target_os = "vita")]
+    pub fn forget_effects(&mut self) {
+        let _ = self.tx.send(Req::Forget);
+    }
+
     pub fn voice_stop(&mut self, handle: u32, ticks: i32) {
         log::debug!("voice {handle:#x}: stop over {ticks}");
         self.send(Cmd::SeStop { handle, ticks });
@@ -668,6 +676,9 @@ enum Req {
         handle: u32,
         limit: u8,
     },
+    /// The sound effects kept so far go (the PS Vita, at a zone change: their blocks spread through the heap).
+    #[cfg(target_os = "vita")]
+    Forget,
     /// A streamed track's next window (format::Stream): read into `slot`.
     Fill {
         path: Arc<PathBuf>,
@@ -746,6 +757,10 @@ fn decoder(bytes: Arc<[u8]>, what: &str, id: u32) -> Option<Box<format::Decoder>
 /// Reads sound files off the UI thread, keeping command order (effects cached, SeCache).
 /// `again` puts requests back on its own queue (a streamed track's read-ahead).
 fn loader(dir: PathBuf, rx: Receiver<Req>, again: Sender<Req>, tx: Sender<Cmd>, status: Arc<Status>) {
+    // The PS Vita keeps this thread's blocks (sound files: their lifetimes follow what plays) out of its big-block
+    // region, where one left playing across a zone change split the space Ru'Hmet's collision needed (run 252).
+    #[cfg(target_os = "vita")]
+    crate::vita::alloc::keep_in_newlib();
     // Mod packs change on restart, so the roots are listed once (each lookup read the config).
     let roots = format::sound_dirs(&dir);
     let mut effects = SeCache::default();
@@ -783,6 +798,11 @@ fn loader(dir: PathBuf, rx: Receiver<Req>, again: Sender<Req>, tx: Sender<Cmd>, 
             Req::Music { id, level } => read(format::music_in(&dir, &roots, id), "music", id)
                 .and_then(|bytes| decoder(bytes, "music", id))
                 .map(|dec| Cmd::PlayBgm { id, dec, level, ticks: 0 }),
+            #[cfg(target_os = "vita")]
+            Req::Forget => {
+                effects = SeCache::default();
+                None
+            }
             Req::Fill { path, at, len, slot, since } => {
                 let waited = since.elapsed();
                 let w = format::read_window(&path, at, len);
