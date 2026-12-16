@@ -34,6 +34,15 @@ enum Pass {
 
 fn pass_of(mesh: &str, blending: u16) -> (Pass, f32) {
     let cut = mesh.starts_with('_');
+    // Shadow models ('msk' meshes: 7 in the install, Aht Urhgan towns; e.g. Nashmau's msk_path_frm, a dark box
+    // round a covered path's frame lying on the floor): the PS2 client keeps them apart (KO_MapLocation::DrawParts
+    // -> AddShadowCache) and draws them after the solid scenery and doors, before the transparent models
+    // (KO_BgDraw -> DrawShadowModel -> DrawShadowBGModel), alpha blended (GS ALPHA 0x44: (Cs - Cd) x As + Cd;
+    // solid scenery uses 0x80_00000064, a fixed 1.0). Drawn solid they were hard-edged dark patches on the floor that
+    // came and went with the camera (tied in depth with it; console run 209 shots 9-11).
+    if mesh.starts_with("msk") {
+        return (Pass::Blend, 0.0);
+    }
     if blending & 0x8000 != 0 {
         (Pass::Blend, if cut { 96.0 / 255.0 } else { 0.0 })
     } else if cut {
@@ -295,12 +304,17 @@ impl Programs {
             match pass {
                 Pass::Opaque | Pass::Cutout => {
                     glDisable(GL_BLEND);
+                    glDisable(GL_POLYGON_OFFSET_FILL);
                     glDepthMask(GL_TRUE);
                 }
                 Pass::Blend => {
                     glEnable(GL_BLEND);
                     glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
                     glDepthMask(GL_FALSE);
+                    // Pulled toward the eye, as the desktop's blended scenery (depth bias -8): decals and shadow
+                    // models lie on the surfaces under them and must not tie with them.
+                    glEnable(GL_POLYGON_OFFSET_FILL);
+                    glPolygonOffset(-1.0, -8.0);
                 }
             }
             let (plain, lamp) = self.of(pass);
@@ -1050,6 +1064,7 @@ impl ZoneGpu {
         unsafe {
             glDisable(GL_CULL_FACE);
             glDisable(GL_BLEND);
+            glDisable(GL_POLYGON_OFFSET_FILL);
             glDepthMask(GL_TRUE);
         }
         out.passes_us = t_passes.elapsed().as_micros() as u32;

@@ -32,6 +32,7 @@ pub const GL_CW: GLenum = 0x0900;
 pub const GL_CCW: GLenum = 0x0901;
 pub const GL_BACK: GLenum = 0x0405;
 pub const GL_CULL_FACE: GLenum = 0x0B44;
+pub const GL_POLYGON_OFFSET_FILL: GLenum = 0x8037;
 pub const GL_DEPTH_TEST: GLenum = 0x0B71;
 pub const GL_BLEND: GLenum = 0x0BE2;
 pub const GL_TEXTURE_2D: GLenum = 0x0DE1;
@@ -100,6 +101,7 @@ unsafe extern "C" {
     pub fn glEnable(cap: GLenum);
     pub fn glDisable(cap: GLenum);
     pub fn glDepthFunc(func: GLenum);
+    pub fn glPolygonOffset(factor: GLfloat, units: GLfloat);
     pub fn glDepthMask(flag: GLboolean);
     pub fn glBlendFunc(s: GLenum, d: GLenum);
     pub fn glBlendFuncSeparate(s_rgb: GLenum, d_rgb: GLenum, s_a: GLenum, d_a: GLenum);
