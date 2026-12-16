@@ -534,39 +534,58 @@ pub fn end_frame(dialog: bool) {
     unsafe { vglSwapBuffers(if dialog { GL_TRUE } else { GL_FALSE }) };
 }
 
-/// The back buffer as a PNG (call before end_frame); written on a thread of its own.
+/// The back buffer as a PNG (call before end_frame); written on the screenshot thread.
 pub fn screenshot(path: &Path) {
     let mut px = vec![0u8; (W * H * 4) as usize];
     unsafe { glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, px.as_mut_ptr().cast()) };
+    let sent = SHOTS.get_or_init(spawn_screenshots).as_ref().map(|tx| tx.send((path.to_path_buf(), px)));
+    if !matches!(sent, Some(Ok(()))) {
+        log::warn!("screenshot {}: no screenshot thread", path.display());
+    }
+}
+
+/// The screenshot thread's queue, made with the first shot. One thread for the run, the shots in turn: a thread a
+/// shot failed with "No more processes" when a shot came while the last one was still being written (console runs
+/// 211, 220, 221: the console's thread limit is close).
+static SHOTS: std::sync::OnceLock<Option<std::sync::mpsc::Sender<(std::path::PathBuf, Vec<u8>)>>> =
+    std::sync::OnceLock::new();
+
+fn spawn_screenshots() -> Option<std::sync::mpsc::Sender<(std::path::PathBuf, Vec<u8>)>> {
+    let (tx, rx) = std::sync::mpsc::channel::<(std::path::PathBuf, Vec<u8>)>();
     // The PNG encoding and the write to the card took ~2 s a shot on the main thread (run 001): on a thread.
-    let path = path.to_path_buf();
     let spawned = std::thread::Builder::new().name("screenshot".into()).spawn(move || {
         // Off the main thread's core: unpinned, the encoding (1-2 s of CPU) could run on core 0 at the main thread's
         // priority and stall the game shortly after each shot (user, 2026-12-11; the same as run 039's loaders).
         crate::vita::sys::pin("screenshot", 0b110);
-        // GL rows run bottom to top.
-        let row = (W * 4) as usize;
-        let mut flipped = Vec::with_capacity(px.len());
-        for y in (0..H as usize).rev() {
-            flipped.extend_from_slice(&px[y * row..(y + 1) * row]);
-        }
-        drop(px);
-        let result = (|| -> Result<()> {
-            let f = std::io::BufWriter::new(std::fs::File::create(&path)?);
-            let mut e = png::Encoder::new(f, W as u32, H as u32);
-            e.set_color(png::ColorType::Rgba);
-            e.set_depth(png::BitDepth::Eight);
-            e.set_compression(png::Compression::Fast);
-            e.write_header()?.write_image_data(&flipped)?;
-            Ok(())
-        })();
-        match result {
-            Ok(()) => log::info!("screenshot: {}", path.display()),
-            Err(e) => log::warn!("screenshot {}: {e:#}", path.display()),
+        for (path, px) in rx {
+            // GL rows run bottom to top.
+            let row = (W * 4) as usize;
+            let mut flipped = Vec::with_capacity(px.len());
+            for y in (0..H as usize).rev() {
+                flipped.extend_from_slice(&px[y * row..(y + 1) * row]);
+            }
+            drop(px);
+            let result = (|| -> Result<()> {
+                let f = std::io::BufWriter::new(std::fs::File::create(&path)?);
+                let mut e = png::Encoder::new(f, W as u32, H as u32);
+                e.set_color(png::ColorType::Rgba);
+                e.set_depth(png::BitDepth::Eight);
+                e.set_compression(png::Compression::Fast);
+                e.write_header()?.write_image_data(&flipped)?;
+                Ok(())
+            })();
+            match result {
+                Ok(()) => log::info!("screenshot: {}", path.display()),
+                Err(e) => log::warn!("screenshot {}: {e:#}", path.display()),
+            }
         }
     });
-    if let Err(e) = spawned {
-        log::warn!("screenshot thread: {e}");
+    match spawned {
+        Ok(_) => Some(tx),
+        Err(e) => {
+            log::warn!("screenshot thread: {e}");
+            None
+        }
     }
 }
 

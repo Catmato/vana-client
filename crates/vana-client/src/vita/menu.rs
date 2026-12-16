@@ -79,6 +79,15 @@ pub enum Page {
     Time,
     /// s2c 0x0F9 type 1: someone offers a raise.
     Raise,
+    /// Party (client/partymenu.rs, cut down): invite the target, leave, disband, remove a member, hand over the lead.
+    /// The world builds its rows (World::party_rows).
+    Party,
+    PartyKick,
+    PartyLeader,
+    /// s2c 0x0DC: an invitation to a party (`alliance` false) or an alliance; the world builds the rows.
+    Invite {
+        alliance: bool,
+    },
     /// The Mog House door with no exit bit (client/mod.rs open_mogdoor: Confirm::LeaveRoom); `city`: a nation's
     /// house, where the moogle asks.
     LeaveRoom {
@@ -97,6 +106,18 @@ pub enum Item {
     HomePoint,
     Logout,
     Raise(bool),
+    /// c2s 0x06E: invite (UniqueNo, ActIndex) into our party.
+    PartyInvite(u32, u16),
+    /// c2s 0x06F: leave the party.
+    PartyLeave,
+    /// c2s 0x070: break up the party (leader only).
+    PartyDisband,
+    /// c2s 0x071: remove the named member (leader only).
+    PartyKick(String),
+    /// c2s 0x077 change 0: the named member leads.
+    PartyLeader(String),
+    /// c2s 0x074: an invitation answered (true: join).
+    Join(bool),
     /// Out of the Mog House to where we came in (0x05E 'zmrq' mode 0).
     LeaveRoom,
     Close,
@@ -108,7 +129,6 @@ pub enum Item {
     /// Weather effects level, an index into WEATHER_LEVELS (retail's Misc. setting 0x3b is on / off: density 1 / 0;
     /// the Vita adds 25 / 50 / 60 / 75% and Auto (by weather) for fill rate). The weather generators' particles only; the sky stays.
     WeatherFx(u8),
-    /// The weather drawn at quarter resolution (on / off).
     /// Effect shells round the camera drawn at quarter resolution (render::effects::NEAR_LAYER).
     NearLayer(bool),
     /// Effects behind walls left out (render::effects::WALL_CHECK) or drawn.
@@ -615,6 +635,11 @@ impl Menu {
             Page::Weather => "Weather (this client only)",
             Page::Time => "Time of day (this client only)",
             Page::Raise => "You are offered a raise.",
+            Page::Party => "Party",
+            Page::PartyKick => "Remove a member",
+            Page::PartyLeader => "Hand over the lead",
+            Page::Invite { alliance: false } => "Party invitation",
+            Page::Invite { alliance: true } => "Alliance invitation",
             // client/mod.rs: lobby message 0x0c 0x2e / 0x2f (the desktop's fallback text).
             Page::LeaveRoom { city: true } => "Moogle: Heading outside, kupo?",
             Page::LeaveRoom { city: false } => "Exit your Mog House?",
@@ -639,6 +664,7 @@ impl Menu {
                         3 => Item::Page(Page::Items),
                         2 => Item::Cats(true),
                         4 => Item::Cats(false),
+                        5 => Item::Page(Page::Party),
                         _ => Item::NotYet(name),
                     };
                     v.push((name.into(), item));
@@ -663,7 +689,11 @@ impl Menu {
                 .collect(),
             Page::Status => c.status.iter().map(|l| (l.clone(), Item::Line)).collect(),
             // The world builds these (World::menu_rows).
-            Page::Items
+            Page::Party
+            | Page::PartyKick
+            | Page::PartyLeader
+            | Page::Invite { .. }
+            | Page::Items
             | Page::Equipment
             | Page::EquipFor(_)
             | Page::KeyItems

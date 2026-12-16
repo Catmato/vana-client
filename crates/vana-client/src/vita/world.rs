@@ -2180,6 +2180,9 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         script_sends: VecDeque::new(),
         script_sent: None,
         vitals: None,
+        party: Default::default(),
+        party_asked: false,
+        invite: None,
         jobs: None,
         stats: None,
         inv: Default::default(),
@@ -2762,6 +2765,12 @@ struct World {
     glyph_at: [Option<i16>; 36],
     /// 0x0DF: (hp, mp, tp, hp%, mp%).
     vitals: Option<(u32, u32, u32, u8, u8)>,
+    /// The party / alliance roster (client/party.rs: s2c 0x0C8 / 0x0DD / 0x0E2 / 0x0DF), and whether a member with
+    /// no name has asked c2s 0x076 for the list since the last table (client/mod.rs party_asked).
+    party: crate::client::party::Roster,
+    party_asked: bool,
+    /// s2c 0x0DC: a pending invitation (alliance, inviter's name) until answered or the roster changes.
+    invite: Option<(bool, String)>,
     /// 0x061: ((main job, level), (sub job, level)).
     jobs: Option<((u8, u8), (u8, u8))>,
     /// Our items (s2c 0x01C / 0x01E / 0x01F / 0x020 / 0x050; client/items.rs Inventory): (container, index) ->
@@ -3099,6 +3108,7 @@ impl World {
                     p.y = y;
                 }
                 let look = self.request(look_of(look));
+                self.party.refresh_self(char_id, index, &name, zone);
                 self.me = Some(Me {
                     id: char_id,
                     pos: p,
@@ -3468,6 +3478,36 @@ impl World {
                 if self.actors.contains_key(&target) {
                     self.set_target(Some(target));
                     self.battle_target = Some(target);
+                }
+            }
+            // The party roster (client/party.rs); a member with no name asks for the list once a table.
+            NetEvent::PartyTable(entries) => {
+                log::info!("party: table of {} ({:?})", entries.len(), entries.iter().map(|e| e.0).collect::<Vec<_>>());
+                self.party.table(&entries);
+                self.party_asked = false;
+                if self.invite.is_some() && self.party.slots().leaders[0] != 0 {
+                    // Joined (or a party formed round us): the invitation is spent.
+                    self.invite = None;
+                }
+                self.party_names();
+            }
+            NetEvent::PartyList(u, create) => {
+                let me = self.my_id();
+                self.party.list(&u, me, create);
+                self.party_names();
+            }
+            NetEvent::PartyAttr(u) => self.party.attr(&u),
+            // s2c 0x0DC: an invitation; the line in the log, then the menu asks (client/partymenu.rs invited).
+            NetEvent::Invite { anon, kind, name, .. } => {
+                log::info!("party: invited by {name} (kind {kind}, anon {anon})");
+                if matches!(kind, 0 | 5) {
+                    let what = if kind == 0 { "party" } else { "alliance" };
+                    let who = if anon & 2 != 0 { "Someone".to_string() } else { name.clone() };
+                    self.print(&format!("{who} invites you to join their {what}."), [0xff, 0xc0, 0x80, 0xff]);
+                    self.invite = Some((kind != 0, name));
+                    if self.menu.is_none() {
+                        self.menu = Some(Menu::new(Page::Invite { alliance: kind != 0 }));
+                    }
                 }
             }
             // s2c 0x0F9 type 1: a raise is offered; the menu asks (client/mod.rs answer_raise).
@@ -3961,6 +4001,7 @@ impl World {
                 ];
             }
             Page::KeyDesc(id) => return self.key_desc_rows(id),
+            Page::Party | Page::PartyKick | Page::PartyLeader | Page::Invite { .. } => return self.party_rows(m.page),
             _ => {}
         }
         m.items(&menu::Ctx {
@@ -4130,6 +4171,33 @@ impl World {
             Item::Raise(yes) => {
                 self.menu = None;
                 self.answer_raise(yes);
+            }
+            // client/partymenu.rs enter: 0x06E invite (kind 0), 0x06F leave, 0x070 disband (leader only), 0x071
+            // remove by name, 0x077 change 0 = the lead, 0x074 the answer to an invitation.
+            Item::PartyInvite(id, index) => {
+                self.menu = None;
+                self.party_packet(0x06E, crate::client::party::invite_body(id, index, 0));
+            }
+            Item::PartyLeave => {
+                self.menu = None;
+                self.party_packet(0x06F, vec![0, 0, 0, 0]);
+            }
+            Item::PartyDisband => {
+                self.menu = None;
+                self.party_packet(0x070, vec![0, 0, 0, 0]);
+            }
+            Item::PartyKick(name) => {
+                self.menu = None;
+                self.party_packet(0x071, crate::client::party::kick_body(0, &name));
+            }
+            Item::PartyLeader(name) => {
+                self.menu = None;
+                self.party_packet(0x077, crate::client::party::change_body(&name, 0, 0));
+            }
+            Item::Join(yes) => {
+                self.menu = None;
+                self.invite = None;
+                self.party_packet(0x074, vec![yes as u8, 0, 0, 0]);
             }
             Item::LeaveRoom => {
                 self.menu = None;
@@ -4637,6 +4705,107 @@ impl World {
     }
 
     /// c2s 0x01A on ourselves, action 0x0D, StatusId 0 accept / 1 decline (client/mod.rs send_menu_answer).
+    /// FUN_100e9550: a listed member with no name asks for the roster (c2s 0x076), once per table. Not for trusts
+    /// (ActIndex >= 0x700): LSB sends their names in the 0x0DD right after its table, and answers 0x076 with a table
+    /// that leaves them out (CParty::ReloadPartyMembers: CPartyDefinePacket without loadTrust), which removed them
+    /// as soon as they were listed (console run 219).
+    fn party_names(&mut self) {
+        let nameless = self.party.members().skip(1).any(|m| m.name.is_empty() && m.index < 0x700);
+        if nameless && !self.party_asked {
+            self.party_asked = true;
+            let _ = self.net.commands.send(NetCommand::GroupListReq);
+        }
+    }
+
+    /// The party window's table with us from our own state (name, vitals and jobs as our panel shows them).
+    fn party_slots(&self) -> crate::client::party::Slots {
+        let mut me = self.party.own().clone();
+        if me.id == 0 {
+            me.id = self.my_id();
+        }
+        me.name = self.my_name.clone();
+        if let Some((hp, mp, tp, hpp, mpp)) = self.vitals {
+            (me.hp, me.mp, me.tp, me.hpp, me.mpp) = (hp, mp, tp, hpp, mpp);
+        }
+        self.party.slots_with(&me)
+    }
+
+    /// The Party menu's rows (client/partymenu.rs PRTY1 / PRTY2 / PRTY3, cut to what the Vita does now): answering an
+    /// invitation, inviting the target, leaving, and the leader's rows.
+    fn party_rows(&self, page: Page) -> Vec<(String, Item)> {
+        let slots = self.party_slots();
+        let me = self.my_id();
+        let leader = slots.leaders[0] != 0 && slots.leaders[0] == me;
+        // Our party's members other than us: (name, trust).
+        let others: Vec<(String, bool)> = slots.slots[..6]
+            .iter()
+            .flatten()
+            .filter(|m| m.id != me && !m.name.is_empty())
+            .map(|m| (m.name.clone(), m.index >= 0x700))
+            .collect();
+        match page {
+            Page::Invite { alliance } => {
+                let name = self.invite.as_ref().map_or("?".to_string(), |i| i.1.clone());
+                let what = if alliance { "alliance" } else { "party" };
+                // No text row first: the cursor starts on row 0 (an invitation opens the menu by itself).
+                vec![
+                    (format!("Join {name}'s {what}"), Item::Join(true)),
+                    ("Decline".into(), Item::Join(false)),
+                    ("Decide later (START, Party)".into(), Item::Close),
+                ]
+            }
+            // Players only: a trust is released from the action menu (Release), as retail.
+            Page::PartyKick => {
+                others.into_iter().filter(|(_, trust)| !trust).map(|(n, _)| (n.clone(), Item::PartyKick(n))).collect()
+            }
+            Page::PartyLeader => {
+                others.into_iter().filter(|(_, trust)| !trust).map(|(n, _)| (n.clone(), Item::PartyLeader(n))).collect()
+            }
+            _ => {
+                let mut v = Vec::new();
+                if let Some((alliance, name)) = &self.invite {
+                    let what = if *alliance { "alliance" } else { "party" };
+                    v.push((format!("Join {name}'s {what}"), Item::Join(true)));
+                    v.push((format!("Decline {name}'s invitation"), Item::Join(false)));
+                }
+                // Invite: a player targeted, not us, not already with us; solo or as the leader.
+                let pc = self
+                    .target
+                    .and_then(|id| self.actors.get(&id).map(|a| (id, a)))
+                    .filter(|(id, a)| a.kind == EntityKind::Player && *id != me);
+                let in_party = |id: u32| slots.slots.iter().flatten().any(|m| m.id == id);
+                let may_invite = slots.leaders[0] == 0 || leader;
+                let mut hint = None;
+                match pc {
+                    Some((id, a)) if may_invite && !in_party(id) => {
+                        v.push((format!("Invite {}", a.name), Item::PartyInvite(id, a.index)))
+                    }
+                    // The hint goes last: the cursor starts on row 0, which must be a choice.
+                    _ if may_invite => hint = Some(("Invite: target a player first".to_string(), Item::Line)),
+                    _ => {}
+                }
+                if slots.leaders[0] != 0 {
+                    if leader && others.iter().any(|o| !o.1) {
+                        v.push(("Remove a member".into(), Item::Page(Page::PartyKick)));
+                        v.push(("Hand over the lead".into(), Item::Page(Page::PartyLeader)));
+                    }
+                    v.push(("Leave the party".into(), Item::PartyLeave));
+                    if leader {
+                        v.push(("Disband the party".into(), Item::PartyDisband));
+                    }
+                }
+                v.extend(hint);
+                v
+            }
+        }
+    }
+
+    /// A party packet (client/partymenu.rs packet).
+    fn party_packet(&mut self, id: u16, body: Vec<u8>) {
+        log::info!("party: c2s 0x{id:03X} {body:02x?}");
+        let _ = self.net.commands.send(NetCommand::Packet { id, body });
+    }
+
     fn answer_raise(&mut self, yes: bool) {
         let Some(me) = &self.me else { return };
         log::info!("raise {}", if yes { "accepted" } else { "declined" });
@@ -6192,6 +6361,8 @@ impl World {
             me: id.is_some() && id == Some(self.my_id()),
             hostile: a.is_some_and(|a| a.mob),
             npc: a.is_some_and(|a| a.kind == EntityKind::Npc && !a.mob),
+            trust: a.is_some_and(|a| a.marks.trust),
+            our_trust: a.is_some_and(|a| a.marks.trust) && id.is_some_and(|t| self.party.members().any(|m| m.id == t)),
         }
     }
 
@@ -6390,6 +6561,16 @@ impl World {
                 self.actmenu = None;
                 self.disengage();
             }
+            // combat.rs: Talk with 1 in the action's parameter (c2s 0x01A @0x0C); LSB releases the trust.
+            cmd::RELEASE => {
+                self.actmenu = None;
+                if let Some((id, index)) = self.target.and_then(|t| self.actors.get(&t).map(|a| (t, a.index))) {
+                    let mut body = crate::client::net::action_body(id, index, 0);
+                    body[8..12].copy_from_slice(&1u32.to_le_bytes());
+                    log::info!("party: releasing trust {id:#x}");
+                    let _ = self.net.commands.send(NetCommand::Packet { id: 0x01A, body });
+                }
+            }
             0xa | cmd::CHECK => {
                 self.actmenu = None;
                 self.check();
@@ -6584,8 +6765,12 @@ impl World {
     }
 
     /// An NPC (id high byte 1, not the Mog House door 0x1000000), not a monster (target.rs talks_to).
+    /// Not a trust: LSB takes any Talk on our trust as its release (packet_system.cpp 0x01A action 0), and retail
+    /// offers trusts no Talk (the action menu's Release does it).
     fn talks_to(&self, id: u32) -> bool {
-        id >> 24 == 1 && id != 0x0100_0000 && self.actors.get(&id).is_some_and(|a| a.kind == EntityKind::Npc && !a.mob)
+        id >> 24 == 1
+            && id != 0x0100_0000
+            && self.actors.get(&id).is_some_and(|a| a.kind == EntityKind::Npc && !a.mob && !a.marks.trust)
     }
 
     /// c2s 0x01A action 0 (Talk) on the target; the server answers with an event or a zone line (client/event.rs
@@ -7927,10 +8112,60 @@ impl World {
         // Our panel, bottom right: name and jobs, HP and MP bars, TP.
         let (pw, ph) = (230.0, 76.0);
         let (px, py) = (sw - pw - 8.0, sh - ph - 8.0);
-        // The target's above it: its name, and the HP gauge of a monster or player.
+        // Our party above it (retail's party window, bottom right): the other members bottom-up in the roster's
+        // order, each with name, jobs, HP / MP bars, HP and TP; members in another zone greyed.
+        let slots = self.party_slots();
+        let my_zone = self.party.own().zone;
+        let mut top = py;
+        for s in (1..6).rev() {
+            let Some(m) = &slots.slots[s] else { continue };
+            let mh = 38.0;
+            let my = top - mh - 4.0;
+            top = my;
+            hud.panel(px, my, pw, mh, 1.0);
+            let here = slots.here(s, my_zone).is_some();
+            let lead = slots.leaders[0] == m.id;
+            let colour = match (here, lead) {
+                (false, _) => [150, 150, 150, 255],
+                (true, true) => [255, 230, 140, 255],
+                _ => WHITE,
+            };
+            let name = if m.name.is_empty() { "..." } else { m.name.as_str() };
+            hud.say(name, px + 8.0, my + 3.0, colour);
+            if m.jobs[0] != 0 {
+                let job = |j: u8| JOBS.get(j as usize).copied().unwrap_or("?");
+                let (mj, ml, sj, sl) = (m.jobs[0], m.jobs[1], m.jobs[2], m.jobs[3]);
+                let text = match (ml, sj) {
+                    (0, 0) => job(mj).to_string(),
+                    (0, _) => format!("{}/{}", job(mj), job(sj)),
+                    (_, 0) => format!("{}{ml}", job(mj)),
+                    _ => format!("{}{ml}/{}{sl}", job(mj), job(sj)),
+                };
+                let w = hud.say_width(&text);
+                hud.say(&text, px + pw - 8.0 - w, my + 3.0, [200, 210, 255, 255]);
+            }
+            if !here {
+                hud.say("(another area)", px + 8.0, my + 19.0, [150, 150, 150, 255]);
+                continue;
+            }
+            let (bx, bw) = (px + 8.0, 130.0);
+            hud.rect(bx, my + 23.0, bw, 5.0, [40, 40, 40, 220]);
+            hud.rect(bx, my + 23.0, bw * m.hpp.min(100) as f32 / 100.0, 5.0, [230, 120, 110, 255]);
+            hud.rect(bx, my + 30.0, bw, 4.0, [40, 40, 40, 220]);
+            hud.rect(bx, my + 30.0, bw * m.mpp.min(100) as f32 / 100.0, 4.0, [120, 170, 240, 255]);
+            if m.tp > 0 {
+                let tp = m.tp.to_string();
+                let c = if m.tp >= 1000 { [230, 220, 120, 255] } else { [170, 170, 170, 255] };
+                hud.say(&tp, bx + bw + 6.0, my + 19.0, c);
+            }
+            let hp = m.hp.to_string();
+            let w = hud.say_width(&hp);
+            hud.say(&hp, px + pw - 8.0 - w, my + 19.0, WHITE);
+        }
+        // The target's above them: its name, and the HP gauge of a monster or player.
         if let Some((a, _)) = &target {
             let th = if a.mob || a.kind == EntityKind::Player { 34.0 } else { 22.0 };
-            let ty = py - th - 6.0;
+            let ty = top - th - 6.0;
             hud.panel(px, ty, pw, th, 1.0);
             hud.say(self.shown_name(a), px + 8.0, ty + 3.0, self.name_colour(a));
             if th > 22.0 {
@@ -7945,7 +8180,9 @@ impl World {
         // The chat log, bottom left beside the panel.
         self.log.draw(&mut hud, 8.0, sh - 8.0, px - 16.0);
         hud.panel(px, py, pw, ph, 1.0);
-        hud.say(&self.my_name, px + 8.0, py + 4.0, WHITE);
+        // Gold while we lead a party, as a leader in the list above.
+        let leading = slots.leaders[0] != 0 && slots.leaders[0] == self.my_id() && slots.counts[0] > 1;
+        hud.say(&self.my_name, px + 8.0, py + 4.0, if leading { [255, 230, 140, 255] } else { WHITE });
         if let Some(((mj, ml), (sj, sl))) = self.jobs {
             let job = |j: u8| JOBS.get(j as usize).copied().unwrap_or("?");
             let text = if sj != 0 { format!("{}{ml}/{}{sl}", job(mj), job(sj)) } else { format!("{}{ml}", job(mj)) };

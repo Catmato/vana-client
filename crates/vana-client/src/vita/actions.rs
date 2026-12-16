@@ -236,11 +236,18 @@ pub struct TargetInfo {
     pub hostile: bool,
     /// An NPC that is not a monster.
     pub npc: bool,
+    /// A trust (0x00E mark), and one of ours (in our party: trusts are their caller's, the leader's).
+    pub trust: bool,
+    pub our_trust: bool,
 }
 
 /// combat.rs layout (FUN_1012b4b0): engaged 6; by the target, hostile 4, an NPC 0, us or a player 2, none 0; riding the
 /// odd one.
 pub fn layout(t: &TargetInfo, status: u8) -> usize {
+    // A trust: the owned-character layout 7 (combat.rs layout's charm branch, ahead of the engaged test).
+    if t.trust && !t.me {
+        return 7;
+    }
     if status == 1 {
         return 6;
     }
@@ -257,7 +264,15 @@ pub fn layout(t: &TargetInfo, status: u8) -> usize {
 /// The command rows now (actmenu::menu_rows with what is known; ally, ownership and teams are not tracked here).
 pub fn commands(t: &TargetInfo, status: u8) -> Vec<u8> {
     let l = layout(t, status);
-    let f = Facts { target: t.id, me: t.me, riding: l & 1 == 1 && l != 7, mounted: status == 0x55, ..Facts::default() };
+    let f = Facts {
+        target: t.id,
+        me: t.me,
+        riding: l & 1 == 1 && l != 7,
+        mounted: status == 0x55,
+        owned: t.trust,
+        our_trust: t.our_trust,
+        ..Facts::default()
+    };
     actmenu::menu_rows(l, &f)
 }
 
@@ -294,7 +309,19 @@ pub fn command_name(c: u8) -> &'static str {
 
 /// The commands the Vita carries out; the others show dimmed.
 pub fn command_done(c: u8) -> bool {
-    matches!(c, cmd::ATTACK | cmd::DISENGAGE | 7 | cmd::MAGIC | 0xa | cmd::CHECK | cmd::SWITCH_TARGET | 0x19 | 0xf)
+    matches!(
+        c,
+        cmd::ATTACK
+            | cmd::DISENGAGE
+            | 7
+            | cmd::MAGIC
+            | 0xa
+            | cmd::CHECK
+            | cmd::SWITCH_TARGET
+            | 0x19
+            | 0xf
+            | cmd::RELEASE
+    )
 }
 
 pub fn magic_type_name(ty: u16) -> &'static str {
