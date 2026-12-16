@@ -27,9 +27,9 @@ in the same commit that removes the code.
 - **autotest.txt** (`vita/autotest.rs`) and the `autotest.lua` start (`AUTO_LUA_DELAY`, `World::run_script`'s
   autotest path).
 - **The Lua `test` table** (`vita/script.rs`): pad injection, `test.set`, measurements, `test.record`
-  (`run_NNN_results.jsonl`), `test.shot`, spots, `test.quit`. Decide first whether Lua scripting stays as a
-  feature (macros, mods); if it does, keep `game` / `chat` / `events` and drop only `test`. Update
-  `docs/vita-scripts.md` to match.
+  (`run_NNN_results.jsonl`), `test.shot`, spots, `test.quit`. LUA SCRIPTING ITSELF STAYS as a feature (decided
+  2026-12-16): keep the runtime, `game` / `chat` / `events`, `/lua run|stop|list` and the scripts list; drop only
+  `test`. Rewrite `docs/vita-scripts.md` for players (no test API).
 - **Test spots** (`vita/spots.rs`, the debug menu's "Test spots", `test.spot`) and the spot / L2-turn measurement
   around them: `spot_arrived`, `spot_tick`, the "Measured:" line and its `<call14>` sound (`ready_call`). Keep the
   L2 quarter turn itself if wanted (decide).
@@ -66,8 +66,8 @@ The main menu's first row is the debug menu. For 1.0, remove it, or keep a slimm
   (also in the main menu), first-person view (handhelds have no L3).
 - GM-only: "GM commands", "Warp (!zone)". Show them only to GM accounts, or drop them.
 - Decide: "Check target" (retail checks from the target's menu; the Vita has no other way yet).
-- Remove: "Scripts (Lua)" (unless scripting stays), "Test spots", the
-  remote-control row, and every switch in section 3.
+- Keep: "Scripts (Lua)" (scripting is a feature): move it out of the debug menu if the debug menu goes.
+- Remove: "Test spots", the remote-control row, and every switch in section 3.
 - Decide: "Weather (this client only)" and "Time of day (this client only)": test tools, but players may like
   them.
 
@@ -81,11 +81,15 @@ The main menu's first row is the debug menu. For 1.0, remove it, or keep a slimm
 - Keep: the run log itself, the watchdog lines, hitch lines (rate-limited), warnings and errors, the build number
   on the first line.
 
-## 6. HUD extras added for testing (decide)
+## 6. HUD extras added for testing
 
-- The build number under the FPS counter ("dev" without `VANA_BUILD`). Release builds always set it.
-- The FPS counter, the distance-to-target counter, the zone id after the zone name, and the Vana'diel time and
-  weather badge in the corner. Probably keep some as a Config option, off by default.
+Decided (2026-12-16):
+- Build number under the FPS counter: debug only. Remove it from the HUD (the run log's first line keeps it).
+- FPS counter: a Config option for every player (new setting).
+- Zone name (the banner after a zone-in and the corner name): a Config option for every player (new setting).
+- Zone id after the zone name ("Selbina (248)"): remove.
+
+Still to decide: the distance-to-target counter, and the Vana'diel time and weather badge in the corner.
 
 ## 7. Settings and files
 
