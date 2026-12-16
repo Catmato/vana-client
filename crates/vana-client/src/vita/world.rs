@@ -7875,6 +7875,8 @@ impl World {
             }
             return;
         }
+        // Lit effect meshes (flag 0x10000) take the zone's light, as the desktop's set_light (no boost on the Vita).
+        self.fx_gl.light = Some((l.dir, l.diffuse, l.ambient));
         self.atmos = Atmos {
             clear: clear.to_array(),
             fog: l.fog.to_array(),
