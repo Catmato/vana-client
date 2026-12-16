@@ -85,6 +85,8 @@ impl Host for VitaHost<'_> {
     fn busy(&mut self, b: &Busy) -> bool {
         match b {
             Busy::Scheduler { file, tag, actor, target } => self.stage.running(*file, tag, *actor, *target),
+            Busy::Op { op: 0x34 | 0x35, .. } => self.stage.area_busy || self.stage.area_want.is_some(),
+            Busy::Op { op: 0x9a, .. } => self.stage.music_changing,
             _ => false,
         }
     }
@@ -113,6 +115,29 @@ impl Host for VitaHost<'_> {
                     self.stage.area_want = Some(*v as u16);
                 }
             }
+            // FUN_100b5070: sub 0..7 music slot = val@2; 0x80..0x87 the same with a volume (client/event.rs).
+            Effect::Op { op: 0x5c, sub: Some(sub), args, .. } if sub < 8 || (0x80..0x88).contains(&sub) => {
+                let int = |i: usize| match args.get(i) {
+                    Some(event_vm::Arg::Int(v)) => Some(*v),
+                    _ => None,
+                };
+                if let Some(id) = int(1) {
+                    let vol = if sub >= 0x80 { int(2).unwrap_or(0x7f) } else { 0x7f };
+                    self.stage.music_slots.push(((sub & 7) as u16, id as u16, vol.clamp(0, 0xff) as u16));
+                }
+            }
+            Effect::Op { op: 0x5c, sub: Some(0xa0 | 0xa1), args, .. } => {
+                if let (Some(event_vm::Arg::Int(v)), Some(event_vm::Arg::Int(t))) = (args.get(1), args.get(2)) {
+                    self.stage.music_fades.push((*v, *t));
+                }
+            }
+            Effect::Op { op: 0x5c, sub: Some(0xb1), .. } => self.stage.music_restart = true,
+            Effect::Op { op: 0x5d, args, .. } => {
+                if let (Some(event_vm::Arg::Int(v)), Some(event_vm::Arg::Int(t))) = (args.first(), args.get(1)) {
+                    self.stage.music_fades.push((*v, *t));
+                }
+            }
+            Effect::Volume { mask, level, ticks } => self.stage.volumes.push((mask, level, ticks)),
             Effect::HideBuffs => self.stage.buffs_hidden = true,
             Effect::Position { op: 0x36 | 0x37, actor, .. } => {
                 let id = self.wid(actor);

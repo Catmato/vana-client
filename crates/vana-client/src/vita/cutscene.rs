@@ -198,8 +198,19 @@ pub struct Stage {
     level: ([f32; 3], [f32; 3], f32, f32),
     /// Op 0x46's camera mode: free (true, ours) until the script takes it (false).
     pub camera_free: bool,
-    /// Op 0x34 / 0x35: the scene (area) the script asks for; the world swaps it in (World::switch_area).
+    /// Op 0x34 / 0x35: the scene (area) the script asks for; the world swaps it in (World::switch_area). The op
+    /// waits (Busy::Op) until the swap is done.
     pub area_want: Option<u16>,
+    pub area_busy: bool,
+    /// The event's audio for the world's sound (client/event.rs): op 0x5c music slots (slot, track, volume), music
+    /// fades (ops 0x5c 0xa0 / 0xa1, 0x5d: volume, ticks), 0x5c 0xb1 the track again, Effect::Volume (mask, level,
+    /// ticks) on the effect / ambient / music groups.
+    pub music_slots: Vec<(u16, u16, u16)>,
+    pub music_fades: Vec<(i32, i32)>,
+    pub music_restart: bool,
+    pub volumes: Vec<(i32, f32, f32)>,
+    /// The music is changing (op 0x9a waits on it), from the sound each frame.
+    pub music_changing: bool,
     /// Op 0x46 sub 1: the status icons hidden until the event ends.
     pub buffs_hidden: bool,
     /// Bound actors' drawn bodies, by world id (ours by our id).
@@ -230,6 +241,12 @@ impl Default for Stage {
             level: ([1.0; 3], [1.0; 3], 0.0, 0.0),
             camera_free: true,
             area_want: None,
+            area_busy: false,
+            music_slots: Vec::new(),
+            music_fades: Vec::new(),
+            music_restart: false,
+            volumes: Vec::new(),
+            music_changing: false,
             buffs_hidden: false,
             poses: HashMap::new(),
             snap: HashSet::new(),

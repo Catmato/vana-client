@@ -1878,6 +1878,59 @@ fn heap_room(need: f64) -> bool {
     used + need + 8.0 <= sys::_newlib_heap_size_user as f64 / 1048576.0
 }
 
+/// Heap an event area loaded beside the scene in use needs (else it is read after the scene is freed).
+const AREA_ROOM_MIB: f64 = 48.0;
+
+/// An event area's scene read and parsed off the main thread (World::switch_area): all but the GPU upload.
+struct AreaParts {
+    scene: dat::zone::ZoneScene,
+    scripts: super::doors::Scripts,
+    weather: Option<dat::weather::ZoneWeather>,
+    lamps: Vec<Lamp>,
+    lib: Option<crate::fx::lib::Library>,
+    ground: Ground,
+    lines: Vec<Region>,
+    subs: Vec<Region>,
+    collision: Option<Arc<Collision>>,
+    light_keys: Vec<u32>,
+}
+
+/// Scene `want`'s file made ready to draw: at home the zone's interiors and lines come back with it; an area's are
+/// left out (no op 0x75 yet).
+fn area_parts(index: &DatIndex, keys: &Keys, want: u16, at_home: bool) -> Result<AreaParts> {
+    let t = Instant::now();
+    let fid = dat::zone::file_id(want as u32);
+    let file = index.read(fid).with_context(|| format!("event area {want}, file id {fid}"))?;
+    let read = t.elapsed();
+    let mut scene = dat::zone::load_scene(keys, &file)?;
+    for w in &scene.warnings {
+        log::warn!("event area {want}: {w}");
+    }
+    let scripts = super::doors::Scripts::parse(&file);
+    let weather = dat::weather::ZoneWeather::parse(&file).ok();
+    let lamps = lamps::scan(&file, &format!("area {want}"));
+    let lib = crate::fx::lib::Library::load(fid, crate::fx::lib::hollow(&file, &[0x1c]))
+        .map_err(|e| log::warn!("effects: area {want}: {e:#}"))
+        .ok();
+    drop(file);
+    let subs: Vec<Region> =
+        if at_home { scene.regions.iter().filter(|r| r.is_sub_area()).cloned().collect() } else { Vec::new() };
+    let collision =
+        scene.collision.as_ref().filter(|_| !subs.is_empty()).and_then(|c| c.try_clone().ok().map(Arc::new));
+    let ground = match scene.collision.take() {
+        Some(c) => Ground::from_collision_owned(c, &scene.light_keys),
+        None => Ground::build(&scene),
+    };
+    let lines: Vec<Region> = if at_home {
+        scene.regions.iter().filter(|r| r.name.starts_with(['z', 'Z']) && r.name.len() == 8).cloned().collect()
+    } else {
+        Vec::new()
+    };
+    let light_keys = std::mem::take(&mut scene.light_keys);
+    log::info!("event area: scene {want} read in {read:.1?}, made ready in {:.1?}", t.elapsed());
+    Ok(AreaParts { scene, scripts, weather, lamps, lib, ground, lines, subs, collision, light_keys })
+}
+
 /// client/subarea.rs load without the desktop renderer: the file of sub-area `id`, its collision merged into the zone's
 /// (the zone's stand-ins for it dropped), its light keys after the zone's.
 fn load_sub(index: &DatIndex, keys: &Keys, id: u32, zone: &Collision, zone_keys: &[u32]) -> Result<SubLoaded> {
@@ -2289,6 +2342,8 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         my_race: 0,
         event: None,
         stage: Default::default(),
+        area_loading: None,
+        event_ending: false,
         event_pending: None,
         event_wait: None,
         event_files: HashMap::new(),
@@ -2956,6 +3011,10 @@ struct World {
     /// Cutscene staging (vita/cutscene.rs): the events' scheduler tasks, camera, fades and bound actors' bodies. It
     /// outlives an event, as retail's scheduler tasks do (a fade started near the end runs on).
     stage: super::cutscene::Stage,
+    /// An event area's scene being read off the main thread (World::switch_area): which scene, its result.
+    area_loading: Option<(u16, Receiver<Result<AreaParts>>)>,
+    /// The event is done but held (World::run_event) while its swap back to the zone's scene loads.
+    event_ending: bool,
     event_pending: Option<EventStart>,
     /// The pending event's wait for its bound actors (client/event.rs actors_ready): since when, the indexes asked
     /// for with c2s 0x016, the re-ask timer in ticks.
@@ -3203,6 +3262,9 @@ impl World {
                     self.event_mem = e.memory();
                 }
                 self.event_pending = None;
+                self.event_ending = false;
+                self.area_loading = None;
+                self.stage.area_busy = false;
                 self.waiting_since = Instant::now();
                 self.zone = None;
                 self.me = None;
@@ -3713,6 +3775,12 @@ impl World {
     /// Zone `zone`'s scene `scene` (its own map number, or a Mog House's).
     fn load_zone(&mut self, zone: u16, scene_no: u16) -> Result<()> {
         render::clear_frame(LOADING);
+        // An event area still being read belongs to the zone we leave.
+        self.area_loading = None;
+        self.stage.area_busy = false;
+        if std::mem::take(&mut self.event_ending) {
+            self.event = None;
+        }
         // Where the heap stands first: running out of it aborts without a word (run 012, Quicksand Caves).
         log::info!("loading zone {zone} (scene {scene_no}); {}", super::heap_line());
         let t = Instant::now();
@@ -3822,85 +3890,107 @@ impl World {
     }
 
     /// Event op 0x34 / 0x35 (client/mod.rs switch_area): area `area` drawn instead of the zone, or the zone's id
-    /// bringing its own scene back. The Vita has no room for both: the scene in use is freed first and the other
-    /// read on the main thread (the scripts fade to black around it). The effects keep the event's tasks
-    /// (Effects::switch_zone with area set); the zone's library stays registered, so coming back reuses it.
+    /// bringing its own scene back. The scene is read and parsed on a thread while the one in use stays drawn
+    /// (behind the script's fade) and the op waits (Busy::Op); without heap for both, the scene in use is freed first
+    /// and the other read here. The effects keep the event's tasks (Effects::switch_zone with area set); the zone's
+    /// library stays registered, so coming back reuses it.
     fn switch_area(&mut self, area: u16) {
-        let Some(old) = self.zone.take() else { return };
-        let home = old.home.unwrap_or(old.scene);
-        let want = if area == old.id { home } else { area };
-        if want == old.scene {
-            self.zone = Some(old);
+        let Some(z) = self.zone.as_ref() else {
+            self.stage.area_busy = false;
+            return;
+        };
+        let home = z.home.unwrap_or(z.scene);
+        let want = if area == z.id { home } else { area };
+        if want == z.scene || self.area_loading.as_ref().is_some_and(|(w, _)| *w == want) {
+            self.stage.area_busy = self.area_loading.is_some();
             return;
         }
+        self.stage.area_busy = true;
+        log::info!("event area: scene {want} for zone {} (home scene {home}); {}", z.id, super::heap_line());
+        let (index, keys) = (self.index.clone(), self.keys.clone());
+        let at_home = want == home;
+        // Room for both scenes at once (a town's and a cutscene's: ~15-30 MiB each on the console, run 233).
+        if heap_room(AREA_ROOM_MIB) {
+            let (tx, rx) = channel();
+            let (index, keys) = (index.clone(), keys.clone());
+            let spawned = std::thread::Builder::new().name("event-area".into()).stack_size(1 << 20).spawn(move || {
+                super::sys::pin("event-area", 0b110);
+                let _ = tx.send(area_parts(&index, &keys, want, at_home));
+            });
+            if spawned.is_ok() {
+                self.area_loading = Some((want, rx));
+                return;
+            }
+        }
+        log::info!("event area: scene {want} read on the main thread (no heap for two scenes)");
+        let old = self.zone.take();
+        if old.as_ref().is_some_and(|z| z.sub.is_some()) {
+            self.effects.drop_sub_area();
+        }
+        let (id, mog_door) = old.as_ref().map_or((0, None), |z| (z.id, z.mog_door));
+        drop(old);
         let t = Instant::now();
-        let (id, mog_door) = (old.id, old.mog_door);
+        let parts = area_parts(&self.index, &self.keys, want, at_home);
+        self.install_area(id, mog_door, home, want, parts, t);
+    }
+
+    /// The area loading off the main thread, once it is in.
+    fn pump_area(&mut self) {
+        let Some((want, rx)) = &self.area_loading else { return };
+        let want = *want;
+        let parts = match rx.try_recv() {
+            Ok(p) => p,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => Err(anyhow::anyhow!("its thread ended")),
+        };
+        self.area_loading = None;
+        let Some(old) = self.zone.take() else { return };
+        let (id, mog_door, home) = (old.id, old.mog_door, old.home.unwrap_or(old.scene));
         if old.sub.is_some() {
             self.effects.drop_sub_area();
         }
+        let t = Instant::now();
         drop(old);
-        log::info!("event area: scene {want} for zone {id} (home scene {home}); {}", super::heap_line());
-        let loaded = (|| -> Result<Zone> {
-            let fid = dat::zone::file_id(want as u32);
-            let file = self.index.read(fid).with_context(|| format!("event area {want}, file id {fid}"))?;
-            let mut scene = dat::zone::load_scene(&self.keys, &file)?;
-            for w in &scene.warnings {
-                log::warn!("event area {want}: {w}");
-            }
-            let scripts = super::doors::Scripts::parse(&file);
-            let weather = dat::weather::ZoneWeather::parse(&file).ok();
-            let lamps = lamps::scan(&file, &format!("area {want}"));
-            let file = crate::fx::lib::hollow(&file, &[0x1c]);
-            match crate::fx::lib::Library::load(fid, file) {
-                Ok(lib) => {
+        self.install_area(id, mog_door, home, want, parts, t);
+    }
+
+    /// The new scene on the GPU and in use (or, if it failed, the zone's own scene again).
+    fn install_area(
+        &mut self,
+        id: u16,
+        mog_door: Option<Vec3>,
+        home: u16,
+        want: u16,
+        parts: Result<AreaParts>,
+        t: Instant,
+    ) {
+        match parts {
+            Ok(mut p) => {
+                if let Some(lib) = p.lib.take() {
                     self.effects.load_area(lib);
                 }
-                Err(e) => log::warn!("effects: area {want}: {e:#}"),
-            }
-            let gpu = ZoneGpu::upload(&scene);
-            scene.meshes = Vec::new();
-            scene.textures = Vec::new();
-            scene.placements = Vec::new();
-            // At home the zone's interiors come back with its triggers; an area's are left out (no op 0x75 yet).
-            let at_home = want == home;
-            let subs: Vec<Region> =
-                if at_home { scene.regions.iter().filter(|r| r.is_sub_area()).cloned().collect() } else { Vec::new() };
-            let collision =
-                scene.collision.as_ref().filter(|_| !subs.is_empty()).and_then(|c| c.try_clone().ok().map(Arc::new));
-            let ground = match scene.collision.take() {
-                Some(c) => Ground::from_collision_owned(c, &scene.light_keys),
-                None => Ground::build(&scene),
-            };
-            let lines: Vec<Region> = if at_home {
-                scene.regions.iter().filter(|r| r.name.starts_with(['z', 'Z']) && r.name.len() == 8).cloned().collect()
-            } else {
-                Vec::new()
-            };
-            let light_keys = std::mem::take(&mut scene.light_keys);
-            Ok(Zone {
-                id,
-                scene: want,
-                mog_door,
-                weather,
-                gpu,
-                ground,
-                lines,
-                subs,
-                collision,
-                ground_keys: light_keys.clone(),
-                light_keys,
-                lamps,
-                sub: None,
-                sub_loading: None,
-                sub_refused: None,
-                scripts,
-                home: (!at_home).then_some(home),
-            })
-        })();
-        match loaded {
-            Ok(z) => {
-                log::info!("event area: scene {want} in after {:.1?}; {}", t.elapsed(), super::heap_line());
-                self.zone = Some(z);
+                let gpu = ZoneGpu::upload(&p.scene);
+                drop(p.scene);
+                self.zone = Some(Zone {
+                    id,
+                    scene: want,
+                    mog_door,
+                    weather: p.weather,
+                    gpu,
+                    ground: p.ground,
+                    lines: p.lines,
+                    subs: p.subs,
+                    collision: p.collision,
+                    ground_keys: p.light_keys.clone(),
+                    light_keys: p.light_keys,
+                    lamps: p.lamps,
+                    sub: None,
+                    sub_loading: None,
+                    sub_refused: None,
+                    scripts: p.scripts,
+                    home: (want != home).then_some(home),
+                });
+                log::info!("event area: scene {want} in, swapped in {:.1?}; {}", t.elapsed(), super::heap_line());
             }
             Err(e) => {
                 log::warn!("event area {want}: {e:#}; the zone's scene again");
@@ -3909,6 +3999,7 @@ impl World {
                 }
             }
         }
+        self.stage.area_busy = false;
         self.effects.set_weather(dat::weather::weather_tag(self.shown_weather()), 0.0);
         self.cam_list = 0;
         self.reapply_doors();
@@ -4847,6 +4938,11 @@ impl World {
             myroom: self.myroom.is_some_and(|r| r.map != 0x2d4),
             basket: false,
         };
+        // The event's music slots first, so this frame's choice takes them; then its fades and volumes.
+        for (slot, id, vol) in std::mem::take(&mut self.stage.music_slots) {
+            log::info!("event music: slot {slot} = {id} (volume {vol})");
+            self.music.set_slot_vol(slot, id, vol);
+        }
         if let Some(c) = self.music.select(cx) {
             log::info!("music: {c:?}");
             if c.clear {
@@ -4854,6 +4950,17 @@ impl World {
             }
             a.change_music(c.id, c.vol, c.vol, c.fade_in, 0x3c, c.save);
         }
+        for (mask, level, ticks) in std::mem::take(&mut self.stage.volumes) {
+            log::info!("event volume: mask {mask:#x} to {level} over {ticks} ticks");
+            a.event_volume(mask, level, ticks);
+        }
+        for (v, t) in std::mem::take(&mut self.stage.music_fades) {
+            a.music_fade(v, t);
+        }
+        if std::mem::take(&mut self.stage.music_restart) {
+            a.restart_music();
+        }
+        self.stage.music_changing = a.music_changing();
         a.update(dt);
     }
 
@@ -7407,6 +7514,16 @@ impl World {
     /// Starts an event the server asked for once the zone is here (ending at once one the zone's file has no script
     /// for), then runs the one going: its packets out, its lines into the log.
     fn run_event(&mut self, dt: f32) {
+        self.pump_area();
+        // A finished event whose scene swap home is still loading keeps the screen (no HUD, no input) until it is in.
+        if self.event_ending {
+            if self.area_loading.is_some() {
+                self.stage.step(&self.index, dt * 60.0);
+                return;
+            }
+            self.event_ending = false;
+            self.event = None;
+        }
         if self.event.is_none()
             && self.zone.is_some()
             && let Some(s) = self.event_pending.take()
@@ -7512,6 +7629,10 @@ impl World {
             if let Some(z) = self.zone.as_ref().filter(|z| z.home.is_some()) {
                 let id = z.id;
                 self.switch_area(id);
+            }
+            if self.area_loading.is_some() {
+                self.event = Some(e);
+                self.event_ending = true;
             }
         } else {
             self.event = Some(e);
