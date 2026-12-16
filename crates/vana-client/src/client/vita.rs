@@ -14,6 +14,9 @@ pub mod iteminfo;
 pub mod myroom;
 pub mod net;
 pub mod party;
+// The name plate icons (the target window's glyph is the desktop's).
+#[allow(dead_code)]
+pub mod plate;
 pub mod widescan;
 pub mod wire;
 

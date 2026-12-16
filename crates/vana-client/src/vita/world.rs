@@ -410,6 +410,161 @@ fn spawn_item_recs(names: Option<Arc<dat::names::Names>>) -> (Sender<u16>, Recei
     (tx, rx)
 }
 
+/// An actor's plate inputs (client/mod.rs entity_plate).
+fn actor_plate(id: u32, a: &Actor) -> crate::client::plate::Plate {
+    crate::client::plate::Plate {
+        pc: id >> 24 == 0,
+        npc: id >> 24 == 1,
+        marks: a.marks,
+        extra: a.plate_extra,
+        monstrosity: a.monstrosity,
+        sync: a.sync,
+        mon_stat: a.sub[0],
+    }
+}
+
+/// A name plate centred on `cx` with its text's top at `top`: the icon bytes before the name (client/plate.rs prefix)
+/// and the job master stars above it, laid out as render/screens.rs push_name_plate / push_plate_stars at scale 1
+/// (FUN_10086210 / FUN_10086900): a glyph 15 x 15 (corner extent - 1), badges after the first at 0.8 overlapping it,
+/// a rank's stars at half size; icons in 0x80808080 or the linkshell's colour (the pearl). Without the glyphs (not
+/// read yet) the name alone.
+fn draw_plate(
+    hud: &mut Hud,
+    glyph_at: &[Option<i16>; 36],
+    p: &crate::client::plate::Plate,
+    name: &str,
+    cx: f32,
+    top: f32,
+    color: [u8; 4],
+) {
+    enum G {
+        Space,
+        Icon(u8),
+    }
+    let (prefix, icon) = crate::client::plate::prefix(p);
+    let slot = |c: u8| (0x8e..=0xb1).contains(&c).then(|| (c - 0x8e) as usize);
+    let mut glyphs = Vec::new();
+    for &c in &prefix {
+        match c {
+            0xc8..=0xcd => {
+                glyphs.push(G::Icon(0xa9));
+                glyphs.extend((0..(c - 0xc8) % 3).map(|_| G::Icon(0xaa)));
+            }
+            0xac => glyphs.extend([G::Icon(0xac), G::Icon(0xad)]),
+            0x8e..=0xb1 => glyphs.push(G::Icon(c)),
+            b' ' => glyphs.push(G::Space),
+            _ => {}
+        }
+    }
+    if glyphs.iter().any(|g| matches!(g, G::Icon(c) if slot(*c).is_none_or(|s| glyph_at[s].is_none()))) {
+        glyphs.clear();
+    }
+    const GW: f32 = 15.0;
+    let space = hud.say_width(" ");
+    let mut total = 0.0f32;
+    let mut sizes = Vec::with_capacity(glyphs.len());
+    for (i, g) in glyphs.iter().enumerate() {
+        sizes.push(match *g {
+            G::Space => {
+                total += space;
+                [space, 0.0]
+            }
+            G::Icon(0xad) => [GW, GW],
+            G::Icon(_) if i == 0 => {
+                total += GW;
+                [GW, GW]
+            }
+            G::Icon(0x8e..=0xa8) => {
+                total += (GW / 2.0).trunc();
+                [(GW * 0.8).trunc(), (GW * 0.8).trunc()]
+            }
+            G::Icon(0xaa) => {
+                let s = [(GW / 2.0).trunc(), (GW / 2.0).trunc()];
+                total = (total + s[0] / 2.0).trunc();
+                s
+            }
+            G::Icon(_) => {
+                total += GW;
+                [GW, GW]
+            }
+        });
+    }
+    let name_w = hud.say_width(name);
+    total += name_w;
+    let x0 = (cx - total / 2.0).round();
+    let ps2 = |v: u32| ((v & 0xff) * 2).min(255) as u8;
+    let tint = [ps2(icon >> 16), ps2(icon >> 8), ps2(icon), 255];
+    let mut pen = 0.0f32;
+    for (i, (g, [w, h])) in glyphs.iter().zip(sizes).enumerate() {
+        match *g {
+            G::Space => pen += w,
+            G::Icon(c) => {
+                let Some(s) = slot(c) else { continue };
+                let off = glyph_at[s].unwrap_or(0) as f32;
+                let (k, dx, dy, adv) = match c {
+                    0xad => (0.5, -2.0 - w, -2.0, 0.0),
+                    _ if i == 0 => (1.0, 0.0, 0.0, w),
+                    0x8e..=0xa8 => (0.8, -(w / 2.0), h / 2.0, w * 0.625),
+                    0xaa => (1.0, -w, h, w / 2.0),
+                    _ => (1.0, 0.0, 0.0, w),
+                };
+                hud.glyph(s, x0 + pen + dx, top + off + dy, w * k + 1.0, h * k + 1.0, tint);
+                pen += adv;
+            }
+        }
+    }
+    hud.say(name, x0 + pen, top, color);
+    if crate::client::plate::stars(p)
+        && let Some(s) = slot(0xad).filter(|&s| glyph_at[s].is_some())
+    {
+        let (x, y) = (cx.round(), top - 16.0);
+        for (l, t, r, b) in [(-14.5, 5.0, -7.5, 12.0), (-7.5, -2.0, 7.5, 13.0), (7.5, 5.0, 14.5, 12.0)] {
+            hud.glyph(s, x + l, y + t, r - l, b - t, [255; 4]);
+        }
+    }
+}
+
+/// The name plate glyphs (client/plate.rs bytes 0x8e..0xb1: "font    fontshp" sprite byte - 0x20, 16 x 16 cells of
+/// "menu    ustatshd", as screens::push_name_plate draws them) read from the lobby UI file and its companions on a
+/// short-lived thread: (byte, the cell's top corner y, PLATE_GLYPH square RGBA). The files' images are dropped there.
+fn spawn_plate_glyphs(index: Arc<DatIndex>) -> Receiver<Vec<(u8, i16, Vec<u8>)>> {
+    let (tx, rx) = channel();
+    let _ = std::thread::Builder::new().name("plate-glyphs".into()).stack_size(256 << 10).spawn(move || {
+        super::sys::pin("plate-glyphs", 0b110);
+        let t = Instant::now();
+        let parse = |id: u32| index.read(id).ok().and_then(|f| dat::ui::UiFile::parse(&f).ok());
+        let Some(mut ui) = parse(dat::ui::LOBBY_US) else {
+            log::warn!("name plate glyphs: the lobby UI file did not load");
+            return;
+        };
+        for &c in dat::ui::companions(dat::ui::LOBBY_US) {
+            if let Some(f) = parse(c) {
+                ui.absorb(f, true);
+            }
+        }
+        const LIB: &str = "font    fontshp";
+        let g = crate::render::hud::PLATE_GLYPH;
+        let mut out = Vec::new();
+        for b in 0x8eu8..=0xb1 {
+            let k = b as usize - 0x20;
+            let top = ui.lib(LIB).and_then(|l| l.sprites.get(k)).and_then(|s| s.cells.first()).map(|c| c.corners[0][1]);
+            let (Some(top), Some((w, h, px))) = (top, ui.sprite_rgba(LIB, k)) else { continue };
+            // 16 x 16 as drawn (0xac's second cell makes it 17: its top-left 16 kept).
+            let mut cell = vec![0u8; g * g * 4];
+            for y in 0..g.min(h as usize) {
+                for x in 0..g.min(w as usize) {
+                    let (s, d) = ((y * w as usize + x) * 4, (y * g + x) * 4);
+                    cell[d..d + 4].copy_from_slice(&px[s..s + 4]);
+                }
+            }
+            out.push((b, top, cell));
+        }
+        log::info!("name plate glyphs: {} read in {:.0?}", out.len(), t.elapsed());
+        let _ = tx.send(out);
+    });
+    rx
+}
+
 /// An effect file's motions on the caster: its `main` scheduler's op 0x05 motions, op 0x03 calls into the file's
 /// own schedulers followed (they keep the actors: fx tasks op 0x03); calls the file doesn't have (`stnm`, `mdam`,
 /// `proc`: the hit and its lines) and ops on actor 2 (0x09) are left out. Its own motion chunks come too (parsed
@@ -1190,6 +1345,12 @@ struct Actor {
     /// Synergy Furnaces' `ids0` sets it while idle: console run 099 shot 11, their glows always on before).
     init_done: bool,
     gens_off: bool,
+    /// Name plate icons (client/plate.rs): 0x00D / 0x00E mask 0x04's marks and plate bytes, the Monstrosity word
+    /// (radar .2) and 0x067's level sync byte.
+    marks: crate::client::net::Marks,
+    plate_extra: crate::client::net::PlateExtra,
+    monstrosity: u16,
+    sync: u8,
 }
 
 /// Our own character: the physics position (30 Hz steps), the one before, the time into the next step.
@@ -1946,7 +2107,7 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         fx_plan_jobs: spawn_fx_plans(index.clone()),
         item_jobs: spawn_item_recs(names.clone()),
         item_asked: Default::default(),
-        loader: spawn_loader(index),
+        loader: spawn_loader(index.clone()),
         trash: spawn_trash(),
         cam: Cam { yaw: 0.0, pitch: 0.35, dist: 6.0 },
         invert_y: s.invert_y,
@@ -1992,6 +2153,10 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         places,
         areas,
         my_name: String::new(),
+        my_plate: Default::default(),
+        my_sync: 0,
+        plate_glyphs: Some(spawn_plate_glyphs(index.clone())),
+        glyph_at: [None; 36],
         script: None,
         remote: super::remote::Server::start()
             .and_then(|srv| script::Host::remote(script_api::install).map(|h| (srv, h))),
@@ -2575,6 +2740,14 @@ struct World {
     places: Option<dat::names::DMsg>,
     areas: Option<dat::msg::Messages>,
     my_name: String,
+    /// Our name plate's icons: 0x00A's flags, then 0x037's (client/net.rs SelfPlate), and 0x067's level sync byte.
+    my_plate: crate::client::net::SelfPlate,
+    my_sync: u8,
+    /// The name plate glyphs (font fontshp, client/plate.rs bytes 0x8e..0xb1) read on a thread at start: until they
+    /// are in the HUD's atlas, plates show the name only.
+    plate_glyphs: Option<std::sync::mpsc::Receiver<Vec<(u8, i16, Vec<u8>)>>>,
+    /// Per glyph byte - 0x8e: its slot's top offset from the name's top (corner y), None not loaded.
+    glyph_at: [Option<i16>; 36],
     /// 0x0DF: (hp, mp, tp, hp%, mp%).
     vitals: Option<(u32, u32, u32, u8, u8)>,
     /// 0x061: ((main job, level), (sub job, level)).
@@ -2862,8 +3035,10 @@ impl World {
                 game_time,
                 weather,
                 music,
+                plate,
                 ..
             } => {
+                self.my_plate = plate;
                 self.clock = Some((game_time, Instant::now()));
                 // The zone's music slots (client/mod.rs: 0x00A MusicNum; the Mog House's slot 6).
                 self.music.zone_in(music);
@@ -3053,7 +3228,20 @@ impl World {
                     sub_flag: false,
                     init_done: false,
                     gens_off: false,
+                    marks: Default::default(),
+                    plate_extra: Default::default(),
+                    monstrosity: 0,
+                    sync: 0,
                 });
+                if let Some(m) = u.marks {
+                    a.marks = m;
+                }
+                if let Some(p) = u.plate {
+                    a.plate_extra = p;
+                }
+                if let Some((_, _, m)) = u.radar {
+                    a.monstrosity = m;
+                }
                 if let Some(s) = u.sub_anim {
                     a.sub[0] = s;
                 }
@@ -3192,6 +3380,7 @@ impl World {
             }
             NetEvent::SelfStatus { speed, status, icons, plate, .. } => {
                 self.frozen = plate.frozen;
+                self.my_plate = plate;
                 if icons != self.buffs {
                     let has = |l: &[u16; 32], id: u16| l.contains(&id);
                     let gained: Vec<u16> =
@@ -3237,7 +3426,13 @@ impl World {
             }
             NetEvent::Chat { kind, attr, data, from, text } => self.on_chat(kind, attr, data, &from, &text),
             // s2c 0x067 kind 2 on us: whose Mog House we are in and whether its 2F is unlocked (client/mod.rs).
-            NetEvent::CharSync { id, owner, floors, .. } if id == self.my_id() => {
+            NetEvent::CharSync { id, sync, .. } if id != self.my_id() => {
+                if let Some(a) = self.actors.get_mut(&id) {
+                    a.sync = sync;
+                }
+            }
+            NetEvent::CharSync { id, owner, floors, sync, .. } if id == self.my_id() => {
+                self.my_sync = sync;
                 if self.mh != (owner, floors) {
                     log::info!("char sync: Mog House owner {owner:#x}, 2F {floors}");
                     self.mh = (owner, floors);
@@ -6885,6 +7080,20 @@ impl World {
         }
     }
 
+    /// Ours, from 0x00A / 0x037 and our 0x067 (client/mod.rs self_plate).
+    fn self_plate(&self) -> crate::client::plate::Plate {
+        let p = &self.my_plate;
+        crate::client::plate::Plate {
+            pc: true,
+            npc: false,
+            marks: p.marks,
+            extra: p.extra,
+            monstrosity: p.monstrosity,
+            sync: self.my_sync,
+            mon_stat: 0,
+        }
+    }
+
     fn my_id(&self) -> u32 {
         self.me.as_ref().map_or(0, |m| m.id)
     }
@@ -7542,6 +7751,20 @@ impl World {
     /// Name plates, the zone's name and our status panel, over the scene.
     fn draw_hud(&mut self, vp: &Mat4, eye: Vec3) {
         let Some(mut hud) = self.hud.take() else { return };
+        if let Some(rx) = &self.plate_glyphs {
+            match rx.try_recv() {
+                Ok(glyphs) => {
+                    for (b, top, px) in glyphs {
+                        let slot = (b - 0x8e) as usize;
+                        hud.set_glyph(slot, &px);
+                        self.glyph_at[slot] = Some(top);
+                    }
+                    self.plate_glyphs = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.plate_glyphs = None,
+                Err(_) => {}
+            }
+        }
         let (sw, sh) = (render::W as f32, render::H as f32);
         let to_screen = |p: Vec3| to_screen(vp, p, 1.1);
 
@@ -7553,7 +7776,7 @@ impl World {
         if sight.len() > self.actors.len() * 2 + 16 {
             sight.retain(|id, _| self.actors.contains_key(id));
         }
-        let mut plates: Vec<(f32, &str, Vec3, [u8; 4])> = Vec::new();
+        let mut plates: Vec<(f32, &str, Vec3, [u8; 4], crate::client::plate::Plate)> = Vec::new();
         for (id, a) in &self.actors {
             let Some(m) = self.model(&a.look) else { continue };
             if a.name.is_empty() || a.name.starts_with('_') || a.no_plate || a.untargetable || a.object || !m.shown {
@@ -7584,7 +7807,7 @@ impl World {
             if hidden {
                 continue;
             }
-            plates.push((d, &a.name, head, self.name_colour(a)));
+            plates.push((d, &a.name, head, self.name_colour(a), actor_plate(*id, a)));
         }
         if let Some(me) = &self.me
             && let Some(m) = self.model(&me.look)
@@ -7592,13 +7815,12 @@ impl World {
             && !self.first_person
         {
             let head = head_of(&m, me.drawn, me.motion.graph_size);
-            plates.push(((head - eye).length(), &self.my_name, head, WHITE));
+            plates.push(((head - eye).length(), &self.my_name, head, WHITE, self.self_plate()));
         }
         plates.sort_by(|a, b| b.0.total_cmp(&a.0));
-        for (_, name, head, color) in plates {
+        for (_, name, head, color, p) in plates {
             if let Some((x, y)) = to_screen(head) {
-                let w = hud.say_width(name);
-                hud.say(name, (x - w / 2.0).round(), (y - 16.0).round(), color);
+                draw_plate(&mut hud, &self.glyph_at, &p, name, x, (y - 16.0).round(), color);
             }
         }
         self.plate_sight = sight;
@@ -7613,9 +7835,9 @@ impl World {
         {
             let color = self.name_colour(a);
             let name = self.shown_name(a);
-            let w = hud.say_width(name);
             let (x, y) = (x.round(), (y - 16.0).round());
-            hud.say(name, (x - w / 2.0).round(), y, color);
+            let id = self.target.unwrap_or(0);
+            draw_plate(&mut hud, &self.glyph_at, &actor_plate(id, a), name, x, y, color);
             let t = self.banner_at.map_or(0.0, |t| t.elapsed().as_secs_f32());
             let alpha = (200.0 + 55.0 * (t * 5.0).sin()) as u8;
             let bob = (t * 4.0).sin() * 2.0;

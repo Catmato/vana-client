@@ -27,6 +27,9 @@ const MAX_QUADS: usize = 4096;
 const ICON_CELL: usize = 32;
 const ICON_GRID: usize = 8;
 const ICON_SIZE: usize = ICON_CELL * ICON_GRID;
+/// The atlas's height: the status cells, then name plate glyphs (16 x 16, ICON_SIZE / PLATE_GLYPH a row) below them.
+const ICON_H: usize = 2 * ICON_SIZE;
+pub const PLATE_GLYPH: usize = 16;
 
 const VS: &str = r#"
 void main(float2 position, float2 texcoord, float4 color,
@@ -111,7 +114,7 @@ impl Hud {
             atlas_alpha,
             white,
             icon_tex,
-            icon_px: vec![0; ICON_SIZE * ICON_SIZE * 4],
+            icon_px: vec![0; ICON_SIZE * ICON_H * 4],
             icon_ids: Vec::new(),
             icon_dirty: true,
             icons: Vec::new(),
@@ -186,7 +189,7 @@ impl Hud {
     pub fn add_icon(&mut self, id: u16, w: u32, h: u32, rgba: &[u8]) {
         if self.icon_ids.len() >= ICON_GRID * ICON_GRID {
             self.icon_ids.clear();
-            self.icon_px.fill(0);
+            self.icon_px[..ICON_SIZE * ICON_SIZE * 4].fill(0);
         }
         let cell = self.icon_ids.len();
         let (cx, cy) = (cell % ICON_GRID * ICON_CELL, cell / ICON_GRID * ICON_CELL);
@@ -273,10 +276,36 @@ impl Hud {
     /// A status icon (added before) at (x, y), `size` pixels square, `alpha` 0..255; false when it isn't there.
     pub fn icon(&mut self, id: u16, x: f32, y: f32, size: f32, alpha: u8) -> bool {
         let Some(cell) = self.icon_ids.iter().position(|&i| i == id) else { return false };
-        let f = ICON_CELL as f32 / ICON_SIZE as f32;
-        let (u, v) = ((cell % ICON_GRID) as f32 * f, (cell / ICON_GRID) as f32 * f);
-        Self::quad(&mut self.icons, x, y, size, size, [u, v, u + f, v + f], half([255, 255, 255, alpha]));
+        let (f, g) = (ICON_CELL as f32 / ICON_SIZE as f32, ICON_CELL as f32 / ICON_H as f32);
+        let (u, v) = ((cell % ICON_GRID) as f32 * f, (cell / ICON_GRID) as f32 * g);
+        Self::quad(&mut self.icons, x, y, size, size, [u, v, u + f, v + g], half([255, 255, 255, alpha]));
         true
+    }
+
+    /// A name plate glyph (PLATE_GLYPH square RGBA) into slot `slot` of the rows below the status cells.
+    pub fn set_glyph(&mut self, slot: usize, rgba: &[u8]) {
+        let per = ICON_SIZE / PLATE_GLYPH;
+        let (gx, gy) = (slot % per * PLATE_GLYPH, ICON_SIZE + slot / per * PLATE_GLYPH);
+        if gy + PLATE_GLYPH > ICON_H || rgba.len() < PLATE_GLYPH * PLATE_GLYPH * 4 {
+            return;
+        }
+        for y in 0..PLATE_GLYPH {
+            let at = ((gy + y) * ICON_SIZE + gx) * 4;
+            self.icon_px[at..at + PLATE_GLYPH * 4]
+                .copy_from_slice(&rgba[y * PLATE_GLYPH * 4..(y + 1) * PLATE_GLYPH * 4]);
+        }
+        self.icon_dirty = true;
+    }
+
+    /// Glyph `slot` drawn at (x, y), w x h pixels, in `rgba` (0..255; 255 = the glyph's own colour).
+    pub fn glyph(&mut self, slot: usize, x: f32, y: f32, w: f32, h: f32, rgba: [u8; 4]) {
+        let per = ICON_SIZE / PLATE_GLYPH;
+        let (u, v) = (
+            (slot % per * PLATE_GLYPH) as f32 / ICON_SIZE as f32,
+            (ICON_SIZE + slot / per * PLATE_GLYPH) as f32 / ICON_H as f32,
+        );
+        let (du, dv) = (PLATE_GLYPH as f32 / ICON_SIZE as f32, PLATE_GLYPH as f32 / ICON_H as f32);
+        Self::quad(&mut self.icons, x, y, w, h, [u, v, u + du, v + dv], half(rgba));
     }
 
     /// Plain text (UTF-8, ASCII mostly), as `text`.
@@ -320,7 +349,7 @@ impl Hud {
         }
         if self.icon_dirty && !self.icons.is_empty() {
             self.icon_dirty = false;
-            let n = ICON_SIZE as i32;
+            let (n, nh) = (ICON_SIZE as i32, ICON_H as i32);
             unsafe {
                 glBindTexture(GL_TEXTURE_2D, self.icon_tex);
                 glTexImage2D(
@@ -328,7 +357,7 @@ impl Hud {
                     0,
                     GL_RGBA as GLint,
                     n,
-                    n,
+                    nh,
                     0,
                     GL_RGBA,
                     GL_UNSIGNED_BYTE,
