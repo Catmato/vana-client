@@ -31,8 +31,9 @@ in the same commit that removes the code.
   2026-12-16): keep the runtime, `game` / `chat` / `events`, `/lua run|stop|list` and the scripts list; drop only
   `test`. Rewrite `docs/vita-scripts.md` for players (no test API).
 - **Test spots** (`vita/spots.rs`, the debug menu's "Test spots", `test.spot`) and the spot / L2-turn measurement
-  around them: `spot_arrived`, `spot_tick`, the "Measured:" line and its `<call14>` sound (`ready_call`). Keep the
-  L2 quarter turn itself if wanted (decide).
+  around them: `spot_arrived`, `spot_tick`, the "Measured:" line and its `<call14>` sound (`ready_call`), and the
+  L2 + D-pad quarter turn (`World::turn_to`; a debug feature, decided 2026-12-16). Take it out of docs/vita.md's
+  controls table and vita/mod.rs's pad notes too.
 - **Per-frame sample for scripts** (`script::Sample`, filled in `world.rs` `run` while a script or the remote runs).
 
 ## 3. A/B switches and their second code paths (remove the switch; keep the winning path)
@@ -91,8 +92,8 @@ Decided (2026-12-16):
 
 ## 7. Settings and files
 
-- `vita/mod.rs`: the `login.txt` fallback (the proof-of-concept's login file). Decide whether `vita.txt` alone is
-  enough for 1.0.
+- Login: the whole login process gets reworked near the end of the project (decided 2026-12-16); the
+  `login.txt` fallback (`vita/mod.rs`, the proof-of-concept's login file) is part of that.
 - `vita/build.sh`: the custom vitaGL build (`VANA_VITAGL_DIR`) stays, but the escape hatches for test builds
   (pointing it at other vitaGL variants) can go from the docs.
 - Make sure release builds use the path-remapped release recipe, so no build-machine home paths ship in the eboot.
