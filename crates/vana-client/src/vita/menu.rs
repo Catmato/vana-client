@@ -127,6 +127,7 @@ pub enum Item {
     SceneryShared(bool),
     /// Small static scenery merged into groups (render/vita/zone.rs MERGE) or drawn one by one (A/B test).
     SceneryMerge(bool),
+    Overlays(bool),
     /// Characters drawn at most (world.rs CHAR_CAP; 0 = all).
     CharCap(usize),
     /// The effects budget (render/vita/effects.rs FX_BUDGET; 0 = none).
@@ -715,6 +716,8 @@ impl Menu {
                 ));
                 let merge = crate::render::zone::MERGE.load(std::sync::atomic::Ordering::Relaxed);
                 v.push((format!("Scenery merge: {}", if merge { "On" } else { "Off" }), Item::SceneryMerge(!merge)));
+                let ov = crate::render::effects::OVERLAYS.load(std::sync::atomic::Ordering::Relaxed);
+                v.push((format!("Scenery overlays: {}", if ov { "On" } else { "Off" }), Item::Overlays(!ov)));
                 let next = |list: &[usize], now: usize| {
                     list[(list.iter().position(|&v| v == now).unwrap_or(0) + 1) % list.len()]
                 };

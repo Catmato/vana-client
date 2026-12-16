@@ -282,6 +282,10 @@ fn set_setting(w: &mut World, name: &str, v: &Value) {
             crate::render::zone::AREA_LIGHT.store(on, Relaxed);
             log::info!("area light {}", if on { "on" } else { "off" });
         }
+        "overlays" => {
+            crate::render::effects::OVERLAYS.store(on, Relaxed);
+            log::info!("scenery overlays {}", if on { "on" } else { "off" });
+        }
         "scenemerge" => {
             crate::render::zone::MERGE.store(on, Relaxed);
             log::info!("scenery merge {}", if on { "on" } else { "off" });

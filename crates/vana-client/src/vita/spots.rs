@@ -75,4 +75,5 @@ pub const SPOTS: &[(&str, u16, f32, f32, f32, u8)] = &[
     ("Ra'Kaznar Inner Court centre", 276, -251.2, -490.5, 179.7, 228),
     // User's spot (console run 208 shots 14-15): a covered path's walls (area env ev01) beside doors lit by the zone's.
     ("Nashmau covered path (area light)", 53, -15.9, -6.0, 7.6, 12),
+    ("Nashmau covered path (shadow models)", 53, -15.8, -6.0, 7.1, 64),
 ];

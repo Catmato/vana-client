@@ -354,6 +354,11 @@ fn median(v: &[f32]) -> f32 {
 /// eye is not drawn and updates as a hidden one. Retail draws them (its only switches are generator ops 0x0a, a
 /// distance, and 0x15, a view box: PS2 YmGenerater::Idle); the Sea Serpent Grotto runs ~25 torches of ~15 sprites
 /// each, a third of its elements from generators over 200 units off through the rock (zone DAT 276).
+/// The effects laid on the scenery (flag 0x8000000: Nashmau's covered-path light `ft01` / `fu01`, Port San d'Oria's
+/// tunnel walls `ent2`, Zi'Tah's crystal glow `la67`) drawn (default) or left out: debug menu "Scenery overlays",
+/// script `overlays on|off`, to compare with retail.
+pub static OVERLAYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 pub static WALL_CHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 /// The wall check's time a frame: generators are taken in turn until it is spent (a collision ray costs more the
 /// longer it is), so a full pass takes as many frames as it needs.
@@ -2133,6 +2138,15 @@ impl EffectsGl {
         // The projection's near / far, for the depth bias's moved planes (GL: z row = -(f+n)/(f-n), -2fn/(f-n)).
         let (za, zb) = (proj.z_axis.z, proj.w_axis.z);
         let (near, far) = (zb / (za - 1.0), zb / (za + 1.0));
+        // Retail draws every effect with D3DRS_ZBIAS 15 (FUN_10045950; the desktop: render/effects.rs ZBIAS, Wine's
+        // d3d8 mapping glPolygonOffset(-15, -15)). Its slope term keeps the overlays laid on the scenery in front at
+        // grazing views, which OVERLAY_NUDGE alone did not: Nashmau's covered-path overlays `ft01` / `fu01` (copies
+        // of the frame and floor, meshes f_f1 / f_f2) lost to the floor in hard-edged patches that came and went
+        // with the camera (console runs 208-211; read as dark shadows).
+        unsafe {
+            glEnable(GL_POLYGON_OFFSET_FILL);
+            glPolygonOffset(-15.0, -15.0);
+        }
         let pc = proj.to_cols_array();
         unsafe {
             for p in &self.progs {
@@ -2272,6 +2286,7 @@ impl EffectsGl {
             // less the flushes it made (counted apart).
             let mut last_kind = 4usize;
             let mut flush_mark = 0u64;
+            let overlays = OVERLAYS.load(std::sync::atomic::Ordering::Relaxed);
             for &(_, e) in &items {
                 let now = Instant::now();
                 split[last_kind] += ((now - t_el).as_micros() as u64).saturating_sub(split[3] - flush_mark);
@@ -2280,6 +2295,9 @@ impl EffectsGl {
                     continue;
                 }
                 let Some(c) = fx.elems[e as usize].as_ref() else { continue };
+                if !overlays && self.el[e as usize * w::WORDS + w::FLAGS] & 0x800_0000 != 0 {
+                    continue;
+                }
                 // The weather's precipitation (retail's roofed test: flags 4 / 0x4000000, rain, snow, dust), not its sky
                 // (flag 0x400000, sky ordering: clouds, sun, moon, stars, flares), which needs the scene's depth.
                 let fl = self.el[e as usize * w::WORDS + w::FLAGS];
@@ -2554,6 +2572,7 @@ impl EffectsGl {
             glBlendEquation(GL_FUNC_ADD);
             glDepthMask(GL_TRUE);
             glDisable(GL_BLEND);
+            glDisable(GL_POLYGON_OFFSET_FILL);
         }
         if in_layer {
             unsafe { glEnable(GL_DEPTH_TEST) };

@@ -3991,6 +3991,10 @@ impl World {
                 crate::render::effects::NEAR_LAYER.store(on, std::sync::atomic::Ordering::Relaxed);
                 log::info!("near effects at quarter resolution {}", if on { "on" } else { "off" });
             }
+            Item::Overlays(on) => {
+                crate::render::effects::OVERLAYS.store(on, std::sync::atomic::Ordering::Relaxed);
+                log::info!("scenery overlays {}", if on { "on" } else { "off" });
+            }
             Item::SceneryMerge(on) => {
                 crate::render::zone::MERGE.store(on, std::sync::atomic::Ordering::Relaxed);
                 log::info!("scenery merge {}", if on { "on" } else { "off" });
