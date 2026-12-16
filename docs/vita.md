@@ -77,7 +77,7 @@ A USB keyboard does not type on a PS TV.
 
 ## Not there yet
 
-Party, trade, search, linkshells, synthesis, the map, missions and quests menus, bazaar, macros, character
+Alliances, party status icons, trade, search, linkshells, synthesis, the map, missions and quests menus, bazaar, macros, character
 creation, cutscene staging (event dialogue shows, actors are not moved), some effect kinds (distortion, rings,
 flares, morphs). Long zone loads (a few seconds, up to ~12 in the biggest zones) freeze the screen while they run.
 
