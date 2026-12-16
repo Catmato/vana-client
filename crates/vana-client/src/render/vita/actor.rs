@@ -46,11 +46,12 @@ const FS: &str = r#"
 uniform sampler2D tex;
 uniform float alphaRef;
 uniform float3 fogColor;
+uniform float fade;
 float4 main(float2 vTex : TEXCOORD0, float3 vLight : TEXCOORD1, float vFog : TEXCOORD2)
 {
     float4 c = tex2D(tex, vTex);
     if (c.a <= alphaRef) discard;
-    return float4(lerp(saturate(c.rgb * vLight * 2.0f), fogColor, vFog), 1.0f);
+    return float4(lerp(saturate(c.rgb * vLight * 2.0f), fogColor, vFog), fade);
 }
 "#;
 
@@ -66,6 +67,9 @@ pub struct Program {
     light_color: GLint,
     lamp_dir: GLint,
     lamp_color: GLint,
+    fade: GLint,
+    /// The fade set last (1 = opaque, blending off).
+    faded: std::cell::Cell<f32>,
     /// Toward the characters' light, world space (set by begin).
     to_light: std::cell::Cell<Vec3>,
 }
@@ -91,6 +95,8 @@ impl Program {
             light_color: uniform(prog, "lightColor"),
             lamp_dir: uniform(prog, "lampDir"),
             lamp_color: uniform(prog, "lampColor"),
+            fade: uniform(prog, "fade"),
+            faded: std::cell::Cell::new(1.0),
             to_light: std::cell::Cell::new(SUN),
         })
     }
@@ -110,14 +116,36 @@ impl Program {
             glDepthMask(GL_TRUE);
             glDisable(GL_CULL_FACE);
             glUniform1f(self.alpha_ref, 0.25);
+            glUniform1f(self.fade, 1.0);
+            self.faded.set(1.0);
             for i in 0..6 {
                 glEnableVertexAttribArray(i);
             }
         }
     }
 
+    /// The next characters' alpha (an event's op 0x6c fade): below 1 they blend over what is drawn, depth still
+    /// written; 1 is opaque again.
+    pub fn set_fade(&self, a: f32) {
+        let a = a.clamp(0.0, 1.0);
+        if (a - self.faded.get()).abs() < 1.0 / 512.0 {
+            return;
+        }
+        unsafe {
+            glUniform1f(self.fade, a);
+            if a < 1.0 {
+                glEnable(GL_BLEND);
+                glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            } else {
+                glDisable(GL_BLEND);
+            }
+        }
+        self.faded.set(a);
+    }
+
     /// After them: the zone's program takes three attributes.
     pub fn end(&self) {
+        self.set_fade(1.0);
         unsafe {
             for i in 3..6 {
                 glDisableVertexAttribArray(i);

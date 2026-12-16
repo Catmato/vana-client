@@ -84,6 +84,19 @@ impl VitaHost<'_> {
         if a == PLAYER { self.who.me } else { a }
     }
 
+    fn hide(&mut self, id: u32, v: Option<i32>) {
+        log::info!("event actor {id:#x}: {}", if v == Some(0) { "shown" } else { "hidden" });
+        match v {
+            Some(0) => {
+                self.stage.hidden.remove(&id);
+            }
+            Some(_) => {
+                self.stage.hidden.insert(id);
+            }
+            None => {}
+        }
+    }
+
     fn fx_who(&self, a: u32) -> crate::fx::sched::Who {
         if a == 0 { crate::fx::sched::Who::None } else { crate::fx::sched::Who::Actor(self.wid(a)) }
     }
@@ -95,6 +108,11 @@ impl Host for VitaHost<'_> {
             Busy::Scheduler { file, tag, actor, target } => self.stage.running(*file, tag, *actor, *target),
             Busy::Op { op: 0x34 | 0x35, .. } => self.stage.area_busy || self.stage.area_want.is_some(),
             Busy::Op { op: 0x9a, .. } => self.stage.music_changing,
+            // Op 0x6c: until the actor's fade is over.
+            Busy::Op { op: 0x6c, actor, .. } => {
+                let id = self.wid(*actor);
+                self.stage.fades.contains_key(&id)
+            }
             // FUN_100b5210: the motion's files still load (the world starts it once they are in).
             Busy::MotionLoad { actor, .. } => {
                 let id = self.wid(*actor);
@@ -158,6 +176,30 @@ impl Host for VitaHost<'_> {
                 }
             }
             Effect::Volume { mask, level, ticks } => self.stage.volumes.push((mask, level, ticks)),
+            // FUN_100b5800: from the model's alpha to u8 val@5 over val@7 frames (0x80 = opaque).
+            Effect::ActorFade { actor, alpha, frames } => {
+                let id = self.wid(actor);
+                let from = self.stage.alpha.get(&id).copied().unwrap_or(128.0);
+                let (target, n) = (alpha.clamp(0, 0xff) as f32, frames.max(1) as f32);
+                log::info!("event fade: {id:#x} alpha {from} -> {target} over {n} ticks");
+                self.stage.fades.insert(id, (target, (target - from) / n, n));
+            }
+            // Ops 0x22 / 0x4e: u8@1 = 1 hides the actor while the event runs, 0 shows it; 0x90 hides it.
+            Effect::Op { op: 0x22, actor, args, .. } => {
+                let id = self.wid(actor);
+                self.hide(id, int(&args, 0));
+            }
+            Effect::Op { op: 0x4e, args, .. } => {
+                if let Some(event_vm::Arg::Actor(a)) = args.get(1) {
+                    let id = self.wid(*a);
+                    self.hide(id, int(&args, 0));
+                }
+            }
+            Effect::Op { op: 0x90, actor, .. } => {
+                let id = self.wid(actor);
+                log::info!("event actor {id:#x}: hidden (op 0x90)");
+                self.stage.hidden.insert(id);
+            }
             // FUN_100b8710: the hour val@1 held (minute 0); weather val@3 at once, also with hour 0xff.
             Effect::Op { op: 0x77, args, .. } => {
                 if let (Some(h), Some(wt)) = (int(&args, 0), int(&args, 1)) {
@@ -453,6 +495,11 @@ impl Event {
             self.idle_since = None;
         }
         (std::mem::take(&mut self.ui.sends), std::mem::take(&mut self.ui.log), done)
+    }
+
+    /// The actors the event binds, as the world's ids.
+    pub fn bound(&self, me: u32) -> Vec<u32> {
+        self.rt.actors().map(|(a, _)| if a == PLAYER { me } else { a }).collect()
     }
 
     /// The VM's M / G registers and name slots, kept between events.

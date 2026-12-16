@@ -231,6 +231,13 @@ pub struct Stage {
     pub motion_stops: Vec<u32>,
     /// Filled by the world each frame: actors whose event scheduler `name` is loading or still playing (op 0x53).
     pub motion_busy: HashMap<u32, String>,
+    /// Bound actors the script hides (ops 0x22 / 0x4e with 1, 0x90; +0x120 bit 17), from the start those the server
+    /// had hidden.
+    pub hidden: HashSet<u32>,
+    /// Bound actors' model alpha (0x80 = opaque) and op 0x6c's fades toward a target: (target, step a tick, ticks
+    /// left; FUN_100b5800 / actmotion.rs Fade).
+    pub alpha: HashMap<u32, f32>,
+    pub fades: HashMap<u32, (f32, f32, f32)>,
     /// Op 0x46 sub 1: the status icons hidden until the event ends.
     pub buffs_hidden: bool,
     /// Bound actors' drawn bodies, by world id (ours by our id).
@@ -288,6 +295,9 @@ impl Default for Stage {
             idles: Vec::new(),
             motion_stops: Vec::new(),
             motion_busy: HashMap::new(),
+            hidden: HashSet::new(),
+            alpha: HashMap::new(),
+            fades: HashMap::new(),
             buffs_hidden: false,
             poses: HashMap::new(),
             snap: HashSet::new(),
@@ -478,6 +488,18 @@ impl Stage {
     /// The frame's ticks pass, then the scheduler ops due run.
     pub fn step(&mut self, index: &Arc<DatIndex>, ticks: f32) {
         self.tick += ticks;
+        // Actor fades (actmotion.rs Fade::tick): the target once the ticks are used up.
+        self.fades.retain(|id, (target, step, left)| {
+            *left -= ticks;
+            let a = self.alpha.entry(*id).or_insert(128.0);
+            if *left < 0.0 {
+                *a = *target;
+                false
+            } else {
+                *a += *step * ticks;
+                true
+            }
+        });
         self.take_files(index);
         self.advance();
     }

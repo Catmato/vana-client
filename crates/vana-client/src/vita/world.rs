@@ -1407,6 +1407,9 @@ struct Actor {
     /// No name plate: the server's hide bit (0x00E mask 4, @0x2B bit 0x20), an untargetable NPC, or an object (a
     /// door, lift, ship or fixed model id: the 0x00E look handler's +0x128 bit 3). client/mod.rs's plate filter.
     no_plate: bool,
+    /// The server's hide or sleep bit (0x00D / 0x00E status @0x20 bits 1 / 2: Entity::server_hidden): not drawn,
+    /// no plate, not a target, unless an event binds it (then its script decides: Stage.hidden).
+    server_hidden: bool,
     untargetable: bool,
     object: bool,
     /// The ActIndex (the target the server is told of).
@@ -3438,6 +3441,7 @@ impl World {
                     look: None,
                     anim: Anim::default(),
                     no_plate: false,
+                    server_hidden: false,
                     untargetable: false,
                     object: false,
                     index: u.index,
@@ -3505,6 +3509,9 @@ impl World {
                 }
                 if let Some((_, b3)) = u.hp_bits {
                     a.no_plate = b3;
+                }
+                if u.mask & 7 != 0 {
+                    a.server_hidden = u.status & 6 != 0;
                 }
                 if let Some(t) = u.untargetable {
                     a.untargetable = t;
@@ -4846,6 +4853,28 @@ impl World {
                 _ => {}
             }
         }
+        // Scheduler ops 0x29 / 0x2a / 0xa0 / 0x88 / 0xb1 / 0xb2 (fx ColorOp, client/mod.rs): the model colour's alpha
+        // toward its target (the RGB tint not drawn yet). Read for bound actors only (World::actor_alpha).
+        for op in std::mem::take(&mut self.effects.fades) {
+            use crate::fx::ColorOp;
+            let (id, argb, ticks) = match op {
+                ColorOp::Drive { actor, argb, ticks } => (actor, argb, ticks),
+                ColorOp::Snap(actor, argb) => (actor, argb, 0.0),
+                ColorOp::Freeze(actor) => {
+                    self.stage.fades.remove(&actor);
+                    continue;
+                }
+            };
+            let target = (argb >> 24) as f32;
+            if ticks <= 0.0 {
+                self.stage.fades.remove(&id);
+                self.stage.alpha.insert(id, target);
+            } else {
+                let from = self.stage.alpha.get(&id).copied().unwrap_or(128.0);
+                let n = ticks.round().max(1.0);
+                self.stage.fades.insert(id, (target, (target - from) / n, n));
+            }
+        }
         // An event scheduler's op 0x05 / 0x28 on an actor the event binds (outside events, and for others, the
         // Vita's own motions stand: the actions' are played by World::action_motion).
         let motions = std::mem::take(&mut self.effects.motions);
@@ -5006,7 +5035,6 @@ impl World {
     fn drop_fx_outputs(&mut self) {
         let e = &mut self.effects;
         e.motions.clear();
-        e.fades.clear();
         e.self_moves.clear();
         e.anchor_points.clear();
         e.gens_off.clear();
@@ -6559,6 +6587,16 @@ impl World {
             }
         }
         self.chars_capped = capped.len();
+        // Hidden or faded actors (World::actor_alpha): not drawn at 0, blended below 1.
+        let me_id = self.me.as_ref().map(|m| m.id);
+        let alphas: HashMap<u32, f32> = self
+            .actors
+            .keys()
+            .copied()
+            .chain(me_id)
+            .map(|id| (id, self.actor_alpha(id)))
+            .filter(|(_, a)| *a < 1.0)
+            .collect();
         let mut my_eye = None;
         let mut draw = |m: &Model,
                         set: Option<&MotionSet>,
@@ -6574,7 +6612,9 @@ impl World {
             let anims = anim.step(m, set, motion, moved, dt);
             t[0] += t0.elapsed();
             let scale = m.ch.scale(motion.graph_size);
+            let fade = alphas.get(&salt).copied().unwrap_or(1.0);
             if !m.shown
+                || fade <= 0.0
                 || capped.contains(&salt)
                 || (pos - eye).length() > char_far
                 || !render::visible(&planes, pos + Vec3::new(0.0, -scale, 0.0), 3.0 * scale)
@@ -6624,6 +6664,7 @@ impl World {
             }
             let t2 = Instant::now();
             let lamp = if points.is_empty() { None } else { lamp_at(pos, pos - Vec3::Y * scale) };
+            prog.set_fade(fade);
             let (d, _) = prog.draw(&m.gpu, vp, &actor_matrix(pos, face, scale), &anim.posed, rows, lamp);
             first += seen.insert(m as *const Model as usize) as u32;
             t[1] += t2 - t1;
@@ -7724,6 +7765,25 @@ impl World {
             match started {
                 Some(e) => {
                     log::info!("event {:#x} running", s.event);
+                    // FUN_100bb300 -> FUN_1008cda0: a bound actor the server hides starts the event hidden; model
+                    // colours back to opaque.
+                    self.stage.hidden.clear();
+                    self.stage.alpha.clear();
+                    self.stage.fades.clear();
+                    let my_id = self.my_id();
+                    for id in e.bound(my_id) {
+                        let hid = if id == my_id {
+                            self.my_plate.hide
+                        } else {
+                            self.actors.get(&id).is_some_and(|a| a.server_hidden)
+                        };
+                        if hid {
+                            self.stage.hidden.insert(id);
+                        }
+                    }
+                    if !self.stage.hidden.is_empty() {
+                        log::info!("event {:#x}: {} bound actors start hidden", s.event, self.stage.hidden.len());
+                    }
                     // The event takes the screen and the buttons: open menus close.
                     self.actmenu = None;
                     self.menu = None;
@@ -7803,6 +7863,9 @@ impl World {
                 a.end_event(true);
             }
             self.stage.clock = None;
+            self.stage.hidden.clear();
+            self.stage.alpha.clear();
+            self.stage.fades.clear();
             if self.stage.weather.take().is_some() {
                 self.effects.set_weather(dat::weather::weather_tag(self.shown_weather()), 0.0);
             }
@@ -7931,6 +7994,26 @@ impl World {
         true
     }
 
+    /// How an actor (or we) is drawn: 0 hidden, else its alpha (1 opaque). A bound actor follows its event's
+    /// script (ops 0x22 / 0x4e / 0x90, op 0x6c's fade); others the server's hide bits (client/event.rs HideRule).
+    fn actor_alpha(&self, id: u32) -> f32 {
+        let bound = self.event.is_some() && self.stage.poses.contains_key(&id);
+        let hidden = if bound {
+            self.stage.hidden.contains(&id)
+        } else if self.me.as_ref().is_some_and(|m| m.id == id) {
+            self.my_plate.hide && self.event.is_none()
+        } else {
+            self.actors.get(&id).is_some_and(|a| a.server_hidden)
+        };
+        if hidden {
+            0.0
+        } else if bound {
+            self.stage.alpha.get(&id).map_or(1.0, |a| (a / 128.0).clamp(0.0, 1.0))
+        } else {
+            1.0
+        }
+    }
+
     /// An actor's (or our) motion state.
     fn anim_of(&mut self, id: u32) -> Option<&mut Anim> {
         if self.me.as_ref().is_some_and(|m| m.id == id) {
@@ -8046,7 +8129,7 @@ impl World {
                 // test, only the plate does.
                 let door = a.door != 0;
                 let m = self.model(&a.look);
-                if a.untargetable || a.target_off {
+                if a.untargetable || a.target_off || self.actor_alpha(id) <= 0.0 {
                     return None;
                 }
                 if !door {
@@ -8863,7 +8946,14 @@ impl World {
         let mut plates: Vec<(f32, &str, Vec3, [u8; 4], crate::client::plate::Plate)> = Vec::new();
         for (id, a) in &self.actors {
             let Some(m) = self.model(&a.look) else { continue };
-            if a.name.is_empty() || a.name.starts_with('_') || a.no_plate || a.untargetable || a.object || !m.shown {
+            if a.name.is_empty()
+                || a.name.starts_with('_')
+                || a.no_plate
+                || a.untargetable
+                || a.object
+                || !m.shown
+                || self.actor_alpha(*id) <= 0.0
+            {
                 continue;
             }
             if self.target == Some(*id) {
