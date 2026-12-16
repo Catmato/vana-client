@@ -1707,6 +1707,20 @@ fn key_categories(list: &[(u32, String)]) -> Vec<(String, Vec<(u16, String)>)> {
     out
 }
 
+/// A party list name's colour: grey in another area, orange for the alliance's leader, gold for a party's leader
+/// (`p`: its window party, 0 ours).
+fn party_colour(slots: &crate::client::party::Slots, id: u32, p: usize, here: bool) -> [u8; 4] {
+    if !here {
+        [150, 150, 150, 255]
+    } else if slots.alliance_leader == id && slots.counts[1] + slots.counts[2] > 0 {
+        [255, 170, 90, 255]
+    } else if slots.leaders[p] == id {
+        [255, 230, 140, 255]
+    } else {
+        WHITE
+    }
+}
+
 /// Greyed rows (not usable now).
 const GREY: [u8; 4] = [128, 128, 128, 255];
 
@@ -3505,7 +3519,9 @@ impl World {
                     let who = if anon & 2 != 0 { "Someone".to_string() } else { name.clone() };
                     self.print(&format!("{who} invites you to join their {what}."), [0xff, 0xc0, 0x80, 0xff]);
                     self.invite = Some((kind != 0, name));
-                    if self.menu.is_none() {
+                    // Not over an event: LSB refuses the answer (c2s 0x074) while we are in one and keeps the
+                    // invitation pending, which blocks every new one (emulator run 296); START, Party has it.
+                    if self.menu.is_none() && self.event.is_none() && self.event_pending.is_none() {
                         self.menu = Some(Menu::new(Page::Invite { alliance: kind != 0 }));
                     }
                 }
@@ -4001,7 +4017,12 @@ impl World {
                 ];
             }
             Page::KeyDesc(id) => return self.key_desc_rows(id),
-            Page::Party | Page::PartyKick | Page::PartyLeader | Page::Invite { .. } => return self.party_rows(m.page),
+            Page::Party
+            | Page::PartyKick
+            | Page::PartyLeader
+            | Page::AllianceKick
+            | Page::AllianceLeader
+            | Page::Invite { .. } => return self.party_rows(m.page),
             _ => {}
         }
         m.items(&menu::Ctx {
@@ -4193,6 +4214,33 @@ impl World {
             Item::PartyLeader(name) => {
                 self.menu = None;
                 self.party_packet(0x077, crate::client::party::change_body(&name, 0, 0));
+            }
+            // The same packets with kind 5 (client/partymenu.rs PRTY4 / PRTY7; LSB packet_system.cpp 0x06E..0x071).
+            Item::AllianceInvite(id, index) => {
+                self.menu = None;
+                self.party_packet(0x06E, crate::client::party::invite_body(id, index, 5));
+            }
+            Item::AllianceLeave => {
+                self.menu = None;
+                self.party_packet(0x06F, vec![5, 0, 0, 0]);
+            }
+            Item::AllianceDisband => {
+                self.menu = None;
+                self.party_packet(0x070, vec![5, 0, 0, 0]);
+            }
+            Item::AllianceKick(name) => {
+                self.menu = None;
+                self.party_packet(0x071, crate::client::party::kick_body(5, &name));
+            }
+            Item::AllianceLeader(name) => {
+                self.menu = None;
+                // Kind 5 with change 1 (LSB 0x077_group_change2.cpp: SetAllianceLeader needs Kind Alliance; Kind 0 is
+                // refused as "Invalid operation", console run 225).
+                self.party_packet(0x077, crate::client::party::change_body(&name, 5, 1));
+            }
+            Item::Join(_) if self.event.is_some() || self.event_pending.is_some() => {
+                self.menu = None;
+                self.print("Finish the conversation first, then answer (START, Party).", [0x80, 0x80, 0x80, 0x80]);
             }
             Item::Join(yes) => {
                 self.menu = None;
@@ -4743,6 +4791,16 @@ impl World {
             .filter(|m| m.id != me && !m.name.is_empty())
             .map(|m| (m.name.clone(), m.index >= 0x700))
             .collect();
+        // The alliance: the other parties' leaders by name, whether we are in one and lead it.
+        let in_alliance = slots.slots[6..].iter().any(|m| m.is_some());
+        let leads_alliance = in_alliance && slots.alliance_leader == me;
+        let other_leaders: Vec<String> = slots.leaders[1..]
+            .iter()
+            .filter(|&&id| id != 0)
+            .filter_map(|&id| slots.slots[6..].iter().flatten().find(|m| m.id == id))
+            .map(|m| m.name.clone())
+            .filter(|n| !n.is_empty())
+            .collect();
         match page {
             Page::Invite { alliance } => {
                 let name = self.invite.as_ref().map_or("?".to_string(), |i| i.1.clone());
@@ -4761,6 +4819,8 @@ impl World {
             Page::PartyLeader => {
                 others.into_iter().filter(|(_, trust)| !trust).map(|(n, _)| (n.clone(), Item::PartyLeader(n))).collect()
             }
+            Page::AllianceKick => other_leaders.into_iter().map(|n| (n.clone(), Item::AllianceKick(n))).collect(),
+            Page::AllianceLeader => other_leaders.into_iter().map(|n| (n.clone(), Item::AllianceLeader(n))).collect(),
             _ => {
                 let mut v = Vec::new();
                 if let Some((alliance, name)) = &self.invite {
@@ -4778,10 +4838,19 @@ impl World {
                 let mut hint = None;
                 match pc {
                     Some((id, a)) if may_invite && !in_party(id) => {
-                        v.push((format!("Invite {}", a.name), Item::PartyInvite(id, a.index)))
+                        v.push((format!("Invite {}", a.name), Item::PartyInvite(id, a.index)));
+                        // Another party's leader into an alliance: we lead our party, and lead the alliance if we
+                        // are in one that has room (LSB refuses a target that leads no party).
+                        let room = slots.counts[1] == 0 || slots.counts[2] == 0;
+                        if leader && (!in_alliance || (leads_alliance && room)) {
+                            v.push((
+                                format!("Invite {}'s party to an alliance", a.name),
+                                Item::AllianceInvite(id, a.index),
+                            ));
+                        }
                     }
                     // The hint goes last: the cursor starts on row 0, which must be a choice.
-                    _ if may_invite => hint = Some(("Invite: target a player first".to_string(), Item::Line)),
+                    None if may_invite => hint = Some(("Invite: target a player first".to_string(), Item::Line)),
                     _ => {}
                 }
                 if slots.leaders[0] != 0 {
@@ -4790,8 +4859,19 @@ impl World {
                         v.push(("Hand over the lead".into(), Item::Page(Page::PartyLeader)));
                     }
                     v.push(("Leave the party".into(), Item::PartyLeave));
-                    if leader {
+                    // LSB disbands no party in an alliance (0x070 kind 0 needs none).
+                    if leader && !in_alliance {
                         v.push(("Disband the party".into(), Item::PartyDisband));
+                    }
+                    if leader && in_alliance {
+                        if leads_alliance && !other_leaders.is_empty() {
+                            v.push(("Remove a party from the alliance".into(), Item::Page(Page::AllianceKick)));
+                            v.push(("Hand over the alliance lead".into(), Item::Page(Page::AllianceLeader)));
+                        }
+                        v.push(("Leave the alliance".into(), Item::AllianceLeave));
+                        if leads_alliance {
+                            v.push(("Disband the alliance".into(), Item::AllianceDisband));
+                        }
                     }
                 }
                 v.extend(hint);
@@ -8124,12 +8204,7 @@ impl World {
             top = my;
             hud.panel(px, my, pw, mh, 1.0);
             let here = slots.here(s, my_zone).is_some();
-            let lead = slots.leaders[0] == m.id;
-            let colour = match (here, lead) {
-                (false, _) => [150, 150, 150, 255],
-                (true, true) => [255, 230, 140, 255],
-                _ => WHITE,
-            };
+            let colour = party_colour(&slots, m.id, 0, here);
             let name = if m.name.is_empty() { "..." } else { m.name.as_str() };
             hud.say(name, px + 8.0, my + 3.0, colour);
             if m.jobs[0] != 0 {
@@ -8162,6 +8237,34 @@ impl World {
             let w = hud.say_width(&hp);
             hud.say(&hp, px + pw - 8.0 - w, my + 19.0, WHITE);
         }
+        // The alliance's other parties above it (retail's alliance windows): each a compact panel of its members, two
+        // columns of three, name and HP bar.
+        for p in (1..3).rev() {
+            if slots.counts[p] == 0 {
+                continue;
+            }
+            let (rows, rh) = (slots.counts[p].div_ceil(2), 19.0);
+            let ah = rows as f32 * rh + 6.0;
+            let ay = top - ah - 4.0;
+            top = ay;
+            hud.panel(px, ay, pw, ah, 1.0);
+            let cw = (pw - 16.0) / 2.0;
+            for k in 0..6 {
+                let Some(m) = &slots.slots[p * 6 + k] else { continue };
+                let here = slots.here(p * 6 + k, my_zone).is_some();
+                let (cx, cy) = (px + 8.0 + (k % 2) as f32 * cw, ay + 3.0 + (k / 2) as f32 * rh);
+                // Names cut to the column.
+                let mut name: String = if m.name.is_empty() { "...".into() } else { m.name.clone() };
+                while name.len() > 1 && hud.say_width(&name) > cw - 6.0 {
+                    name.pop();
+                }
+                hud.say(&name, cx, cy - 1.0, party_colour(&slots, m.id, p, here));
+                if here {
+                    hud.rect(cx, cy + 14.0, cw - 6.0, 3.0, [40, 40, 40, 220]);
+                    hud.rect(cx, cy + 14.0, (cw - 6.0) * m.hpp.min(100) as f32 / 100.0, 3.0, [230, 120, 110, 255]);
+                }
+            }
+        }
         // The target's above them: its name, and the HP gauge of a monster or player.
         if let Some((a, _)) = &target {
             let th = if a.mob || a.kind == EntityKind::Player { 34.0 } else { 22.0 };
@@ -8180,9 +8283,10 @@ impl World {
         // The chat log, bottom left beside the panel.
         self.log.draw(&mut hud, 8.0, sh - 8.0, px - 16.0);
         hud.panel(px, py, pw, ph, 1.0);
-        // Gold while we lead a party, as a leader in the list above.
-        let leading = slots.leaders[0] != 0 && slots.leaders[0] == self.my_id() && slots.counts[0] > 1;
-        hud.say(&self.my_name, px + 8.0, py + 4.0, if leading { [255, 230, 140, 255] } else { WHITE });
+        // Coloured while we lead, as the leaders in the lists above (a party of us alone: white).
+        let me = self.my_id();
+        let shown = if slots.counts[0] > 1 || slots.counts[1] > 0 { party_colour(&slots, me, 0, true) } else { WHITE };
+        hud.say(&self.my_name, px + 8.0, py + 4.0, shown);
         if let Some(((mj, ml), (sj, sl))) = self.jobs {
             let job = |j: u8| JOBS.get(j as usize).copied().unwrap_or("?");
             let text = if sj != 0 { format!("{}{ml}/{}{sl}", job(mj), job(sj)) } else { format!("{}{ml}", job(mj)) };

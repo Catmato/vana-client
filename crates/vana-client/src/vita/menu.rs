@@ -84,6 +84,9 @@ pub enum Page {
     Party,
     PartyKick,
     PartyLeader,
+    /// The alliance leader's lists: another party's leader, whose party leaves the alliance / who leads it next.
+    AllianceKick,
+    AllianceLeader,
     /// s2c 0x0DC: an invitation to a party (`alliance` false) or an alliance; the world builds the rows.
     Invite {
         alliance: bool,
@@ -116,6 +119,16 @@ pub enum Item {
     PartyKick(String),
     /// c2s 0x077 change 0: the named member leads.
     PartyLeader(String),
+    /// c2s 0x06E kind 5: invite (UniqueNo, ActIndex), another party's leader, into an alliance.
+    AllianceInvite(u32, u16),
+    /// c2s 0x06F kind 5: our party leaves the alliance (party leader).
+    AllianceLeave,
+    /// c2s 0x070 kind 5: break up the alliance (alliance leader).
+    AllianceDisband,
+    /// c2s 0x071 kind 5: the named party leader's party leaves the alliance (alliance leader).
+    AllianceKick(String),
+    /// c2s 0x077 kind 5, change 1: the named party leader leads the alliance.
+    AllianceLeader(String),
     /// c2s 0x074: an invitation answered (true: join).
     Join(bool),
     /// Out of the Mog House to where we came in (0x05E 'zmrq' mode 0).
@@ -638,6 +651,8 @@ impl Menu {
             Page::Party => "Party",
             Page::PartyKick => "Remove a member",
             Page::PartyLeader => "Hand over the lead",
+            Page::AllianceKick => "Remove a party",
+            Page::AllianceLeader => "Hand over the alliance lead",
             Page::Invite { alliance: false } => "Party invitation",
             Page::Invite { alliance: true } => "Alliance invitation",
             // client/mod.rs: lobby message 0x0c 0x2e / 0x2f (the desktop's fallback text).
@@ -692,6 +707,8 @@ impl Menu {
             Page::Party
             | Page::PartyKick
             | Page::PartyLeader
+            | Page::AllianceKick
+            | Page::AllianceLeader
             | Page::Invite { .. }
             | Page::Items
             | Page::Equipment
