@@ -674,6 +674,8 @@ enum Req {
         at: usize,
         len: usize,
         slot: format::Window,
+        /// When the stream asked (a late window shows in the log: the audio thread then reads it itself).
+        since: std::time::Instant,
     },
 }
 
@@ -768,7 +770,8 @@ fn loader(dir: PathBuf, rx: Receiver<Req>, again: Sender<Req>, tx: Sender<Cmd>, 
                     let (path, again) = (Arc::new(p), again.clone());
                     let fill = path.clone();
                     let ask = Box::new(move |at: usize, slot: &format::Window| {
-                        let _ = again.send(Req::Fill { path: fill.clone(), at, len, slot: slot.clone() });
+                        let since = std::time::Instant::now();
+                        let _ = again.send(Req::Fill { path: fill.clone(), at, len, slot: slot.clone(), since });
                     });
                     format::Decoder::streamed(&path, ask)
                         .map(Box::new)
@@ -780,8 +783,15 @@ fn loader(dir: PathBuf, rx: Receiver<Req>, again: Sender<Req>, tx: Sender<Cmd>, 
             Req::Music { id, level } => read(format::music_in(&dir, &roots, id), "music", id)
                 .and_then(|bytes| decoder(bytes, "music", id))
                 .map(|dec| Cmd::PlayBgm { id, dec, level, ticks: 0 }),
-            Req::Fill { path, at, len, slot } => {
+            Req::Fill { path, at, len, slot, since } => {
+                let waited = since.elapsed();
                 let w = format::read_window(&path, at, len);
+                if since.elapsed().as_secs_f32() > 1.0 {
+                    log::info!(
+                        "music read-ahead at {at}: in {:.0?} after the ask (waited {waited:.0?} in the queue)",
+                        since.elapsed()
+                    );
+                }
                 if let Ok(mut s) = slot.lock() {
                     *s = w;
                 }

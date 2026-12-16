@@ -135,10 +135,61 @@ impl Pose {
     }
 }
 
+/// What waits for a scheduler file the reader has not brought yet.
+enum Deferred {
+    Start { file: u32, tag: String, ids: (u32, u32), who: [Who; 2], param: i32 },
+    Camera(crate::fx::EventCamera),
+}
+
+/// The scheduler files' reader: one thread for the stage's life. On the console a file read waits behind the
+/// loaders' (ux0 is a USB stick): 8 KiB took 2.6 s on the main thread while a cutscene's models loaded (run 229).
+struct Reader {
+    ask: std::sync::mpsc::Sender<u32>,
+    got: std::sync::mpsc::Receiver<(u32, Option<Arc<SchedFile>>)>,
+}
+
+impl Reader {
+    fn new(index: Arc<DatIndex>) -> Option<Reader> {
+        let (ask, rx) = std::sync::mpsc::channel::<u32>();
+        let (tx, got) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("event-sched".into())
+            .stack_size(256 << 10)
+            .spawn(move || {
+                super::sys::pin("event-sched", 0b110);
+                while let Ok(id) = rx.recv() {
+                    let t = std::time::Instant::now();
+                    let file =
+                        index.read(id).map_err(|e| log::warn!("event scheduler file {id}: {e:#}")).ok().map(|bytes| {
+                            let title =
+                                Title::parse(&bytes).map_err(|e| log::warn!("event scheduler file {id}: {e:#}")).ok();
+                            log::info!(
+                                "event scheduler file {id}: {} KiB read in {:.1?} ({} camera paths)",
+                                bytes.len() / 1024,
+                                t.elapsed(),
+                                title.as_ref().map_or(0, |t| t.paths.len())
+                            );
+                            Arc::new(SchedFile { bytes, title })
+                        });
+                    if tx.send((id, file)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| log::warn!("event scheduler reader: {e}"))
+            .ok()?;
+        Some(Reader { ask, got })
+    }
+}
+
 /// The staging of one event: its scheduler tasks, camera, screen fades and the drawn bodies of its actors.
 pub struct Stage {
     tick: f32,
     files: HashMap<u32, Option<Arc<SchedFile>>>,
+    reader: Option<Reader>,
+    /// Files asked for and not here yet, and what waits for them.
+    asked: HashSet<u32>,
+    deferred: Vec<Deferred>,
     scheds: Vec<Sched>,
     shot: Option<Shot>,
     /// Op 0x0f: the scene colour multiply, 2 * RGB / 255 (0x80 = 1.0): from, to, start tick, length.
@@ -170,6 +221,9 @@ impl Default for Stage {
         Stage {
             tick: 0.0,
             files: HashMap::new(),
+            reader: None,
+            asked: HashSet::new(),
+            deferred: Vec::new(),
             scheds: Vec::new(),
             shot: None,
             fade: ([1.0; 3], [1.0; 3], 0.0, 0.0),
@@ -189,23 +243,74 @@ impl Default for Stage {
 }
 
 impl Stage {
-    fn file(&mut self, index: &DatIndex, id: u32) -> Option<Arc<SchedFile>> {
-        self.files
-            .entry(id)
-            .or_insert_with(|| {
-                let bytes = index.read(id).map_err(|e| log::warn!("event scheduler file {id}: {e:#}")).ok()?;
-                let title = Title::parse(&bytes).map_err(|e| log::warn!("event scheduler file {id}: {e:#}")).ok();
-                Some(Arc::new(SchedFile { bytes, title }))
-            })
-            .clone()
+    /// A scheduler file if it is here; if not, asked of the reader (None until it comes: the caller defers).
+    fn file(&mut self, index: &Arc<DatIndex>, id: u32) -> Option<Option<Arc<SchedFile>>> {
+        if let Some(f) = self.files.get(&id) {
+            return Some(f.clone());
+        }
+        if self.reader.is_none() {
+            self.reader = Reader::new(index.clone());
+        }
+        match &self.reader {
+            Some(r) => {
+                if self.asked.insert(id) && r.ask.send(id).is_err() {
+                    self.asked.remove(&id);
+                }
+                None
+            }
+            // No thread to read with: on this one, as before.
+            None => {
+                let f = index.read(id).ok().map(|bytes| {
+                    let title = Title::parse(&bytes).ok();
+                    Arc::new(SchedFile { bytes, title })
+                });
+                self.files.insert(id, f.clone());
+                Some(f)
+            }
+        }
+    }
+
+    /// The reader's files in; what waited for them runs (at the tick they came: retail also loads before playing).
+    fn take_files(&mut self, index: &Arc<DatIndex>) {
+        let mut came = false;
+        while let Some(Ok((id, f))) = self.reader.as_ref().map(|r| r.got.try_recv()) {
+            self.asked.remove(&id);
+            self.files.insert(id, f);
+            came = true;
+        }
+        if !came {
+            return;
+        }
+        for d in std::mem::take(&mut self.deferred) {
+            match d {
+                Deferred::Start { file, tag, ids, who, param } => self.begin(index, file, tag, ids, who, param),
+                Deferred::Camera(c) => self.fx_camera(index, &c),
+            }
+        }
     }
 
     /// Effect::Scheduler (client/event.rs): the task's effects side to the effects, its camera / fade ops here.
     /// `who` are the world's actors for `actor` / `target`.
-    pub fn start(&mut self, index: &DatIndex, file: u32, tag: String, ids: (u32, u32), who: [Who; 2], param: i32) {
-        let (actor, target) = ids;
+    pub fn start(&mut self, index: &Arc<DatIndex>, file: u32, tag: String, ids: (u32, u32), who: [Who; 2], param: i32) {
         self.fx_starts.push((file, u32::from_le_bytes(crate::dat::generator::fourcc(&tag)), who[0], who[1]));
-        let Some(f) = self.file(index, file) else { return };
+        // A start again before the file came replaces the waiting one, as a running one is replaced.
+        self.deferred.retain(
+            |d| !matches!(d, Deferred::Start { file: f, tag: t, ids: i, .. } if *f == file && *t == tag && *i == ids),
+        );
+        self.begin(index, file, tag, ids, who, param);
+    }
+
+    fn begin(&mut self, index: &Arc<DatIndex>, file: u32, tag: String, ids: (u32, u32), who: [Who; 2], param: i32) {
+        let t = std::time::Instant::now();
+        let (actor, target) = ids;
+        let f = match self.file(index, file) {
+            Some(Some(f)) => f,
+            Some(None) => return,
+            None => {
+                self.deferred.push(Deferred::Start { file, tag, ids, who, param });
+                return;
+            }
+        };
         let Some(ops) = sched_ops(&f.bytes, &tag) else {
             log::warn!("event: no scheduler {tag} in {file}");
             return;
@@ -220,10 +325,16 @@ impl Stage {
         self.scheds.retain(|x| !(x.file == file && x.tag == tag && x.actor == actor && x.target == target));
         self.scheds.push(Sched { file, tag, actor, target, who, ops, cursor: 0, next_at: now, start: now, len, speed });
         self.advance();
+        if t.elapsed().as_secs_f32() > 0.01 {
+            log::info!("event scheduler {file} start took {:.1?}", t.elapsed());
+        }
     }
 
     pub fn stop(&mut self, file: u32, tag: &str, ids: (u32, u32), who: [Who; 2]) {
         let (actor, target) = ids;
+        self.deferred.retain(
+            |d| !matches!(d, Deferred::Start { file: f, tag: t, ids: i, .. } if *f == file && t == tag && *i == ids),
+        );
         self.fx_stops.push((file, u32::from_le_bytes(crate::dat::generator::fourcc(tag)), who[0], who[1]));
         self.scheds.retain(|x| !(x.file == file && x.tag == tag && x.actor == actor && x.target == target));
         self.end_shot(|s| s.file_id == file && s.tag == tag);
@@ -232,6 +343,9 @@ impl Stage {
     /// The VM's wait on a scheduler (Busy::Scheduler).
     pub fn running(&self, file: u32, tag: &str, actor: u32, target: u32) -> bool {
         self.scheds.iter().any(|s| s.file == file && s.tag == tag && s.actor == actor && s.target == target)
+            || self.deferred.iter().any(|d| {
+                matches!(d, Deferred::Start { file: f, tag: t, ids, .. } if *f == file && t == tag && *ids == (actor, target))
+            })
     }
 
     /// Op 0x46: sub 1 gives the camera back (and puts it behind us), sub 0 takes it; giving it back ends a shot.
@@ -243,9 +357,13 @@ impl Stage {
     }
 
     /// An effect task's camera op (fx EventCamera), played from the next advance.
-    pub fn fx_camera(&mut self, index: &DatIndex, c: &crate::fx::EventCamera) {
+    pub fn fx_camera(&mut self, index: &Arc<DatIndex>, c: &crate::fx::EventCamera) {
         let four = |v: [u8; 4]| String::from_utf8_lossy(&v).trim_end_matches('\0').to_string();
-        if let Some(f) = self.file(index, c.file) {
+        let got = self.file(index, c.file);
+        if got.is_none() {
+            self.deferred.push(Deferred::Camera(c.clone()));
+        }
+        if let Some(Some(f)) = got {
             self.fx_shots.push((f, c.file, four(c.tag), four(c.path.to_le_bytes()), c.ticks.max(1.0), c.who));
         }
     }
@@ -300,8 +418,9 @@ impl Stage {
     }
 
     /// The frame's ticks pass, then the scheduler ops due run.
-    pub fn step(&mut self, ticks: f32) {
+    pub fn step(&mut self, index: &Arc<DatIndex>, ticks: f32) {
         self.tick += ticks;
+        self.take_files(index);
         self.advance();
     }
 

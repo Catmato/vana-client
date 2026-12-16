@@ -60,7 +60,7 @@ pub struct Who<'a> {
     /// Where an entity (or we, by our id) stands now and its direction byte: the event's actors start there.
     pub place: &'a dyn Fn(u32) -> Option<([f32; 3], u8)>,
     /// The game files, for the scheduler files the staging reads.
-    pub index: &'a DatIndex,
+    pub index: &'a std::sync::Arc<DatIndex>,
 }
 
 struct VitaHost<'a> {
@@ -331,7 +331,7 @@ impl Event {
         self.vm_ticks = (self.vm_ticks + ticks).min(4.0);
         while self.vm_ticks >= 1.0 && !self.rt.done() {
             self.vm_ticks -= 1.0;
-            stage.step(1.0);
+            stage.step(who.index, 1.0);
             let mut host = VitaHost { ui: &mut self.ui, index: self.start.index, who, stage: &mut *stage };
             self.rt.tick(&mut host, 1.0);
             stage.sync(self.rt.actors(), who.me, 1.0);

@@ -175,9 +175,11 @@ impl Source {
 /// A window of a streamed file (its start and bytes), filled off the audio thread.
 pub type Window = Arc<Mutex<Option<(usize, Vec<u8>)>>>;
 
-/// A streamed file's window size: ~4 s of ATRAC3 music, so a read the audio thread must make itself (a miss: only
-/// after a resume jump) stays short.
-pub const STREAM_WINDOW: usize = 64 << 10;
+/// A streamed file's window size: ~8 s of the louder ATRAC3 tracks. 64 KiB (~2 s) was shorter than a read takes on
+/// the console while a screenshot is being written to ux0 (~2 s, console run 232): every read-ahead came late and the
+/// audio thread read each window itself (a ~1 s gap every window). The cost of a read there is mostly per read, not
+/// per byte; a miss the audio thread must still read itself (after a resume jump) is longer, but rare.
+pub const STREAM_WINDOW: usize = 256 << 10;
 /// The next window starts this far before the current one ends, so no unit (at most an ATRAC3 frame, 0x180 bytes)
 /// straddles two.
 const STREAM_OVERLAP: usize = 4 << 10;
@@ -219,7 +221,16 @@ impl Stream {
             let ready = self.ahead.try_lock().ok().and_then(|mut a| a.take_if(|w| covers(w)));
             self.win = match ready {
                 Some(w) => w,
-                None => read_window(&self.path, at, self.len)?,
+                None => {
+                    // The read-ahead was not there: read here, on the audio thread (a gap if the disk is slow).
+                    let t = std::time::Instant::now();
+                    let w = read_window(&self.path, at, self.len)?;
+                    log::info!(
+                        "music window at {at} read on the audio thread in {:.0?} (read-ahead missed)",
+                        t.elapsed()
+                    );
+                    w
+                }
             };
         }
         let end = self.win.0 + self.win.1.len();

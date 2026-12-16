@@ -79,4 +79,7 @@ pub const SPOTS: &[(&str, u16, f32, f32, f32, u8)] = &[
     ("Whitegate covered path (overlays)", 50, -80.8, 0.0, -55.0, 230),
     // User's spot (console run 215 shot 9): frame drops from build 247's per-frame lighting of effect meshes.
     ("Nashmau square by the covered path (lit meshes)", 53, 0.4, 0.0, -13.5, 68),
+    // Cutscene tests (builds 261+): inside Michea's shop's interior trigger (m6jd), where events 322 and the
+    // Rhapsodies of Vana'diel intro 30035 run.
+    ("Bastok Markets, Michea's shop (cutscenes)", 235, -295.9, -16.0, -149.4, 0),
 ];

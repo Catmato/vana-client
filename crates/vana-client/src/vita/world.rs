@@ -3627,8 +3627,14 @@ impl World {
                 log::info!("event release: mode {mode} event {event:#x}");
                 match &mut self.event {
                     Some(e) => e.release(mode, event),
-                    // A release for a pending event: it is over before it began.
-                    None => self.event_pending = None,
+                    // client/event.rs release (FUN_10087030): only a mode 2 naming the event that waits for its actors
+                    // ends it before it began. Any other is the answer to the last event's end, which can come after the
+                    // next one's start: it cleared the Rhapsodies intro's start behind event 322 (console run 230).
+                    None if mode == 2 && self.event_pending.as_ref().is_some_and(|p| p.event == event) => {
+                        self.event_pending = None;
+                        self.event_wait = None;
+                    }
+                    None => {}
                 }
             }
             NetEvent::ZoneText(t) => self.zone_text(&t),
@@ -6540,6 +6546,11 @@ impl World {
         if self.logout_at.is_some() || self.ime.is_some() {
             return;
         }
+        // An event waiting for its actors (event_actors_ready): the buttons are its already (a CROSS here opened the
+        // action menu, which then kept the input from the cutscene: console run 230).
+        if self.event_pending.is_some() && self.event.is_none() {
+            return;
+        }
         // L3: first person on / off (retail's key function 0x10; the desktop's toggle_first).
         if tap(button::L3) {
             self.set_first_person(!self.first_person);
@@ -7433,6 +7444,9 @@ impl World {
             match started {
                 Some(e) => {
                     log::info!("event {:#x} running", s.event);
+                    // The event takes the screen and the buttons: open menus close.
+                    self.actmenu = None;
+                    self.menu = None;
                     self.event = Some(e);
                 }
                 None => {
@@ -7449,7 +7463,7 @@ impl World {
         }
         let Some(mut e) = self.event.take() else {
             // Scheduler tasks outlive their event (a script's last `fdi2` fade-in starts just before its end).
-            self.stage.step(dt * 60.0);
+            self.stage.step(&self.index, dt * 60.0);
             return;
         };
         let mut stage = std::mem::take(&mut self.stage);
