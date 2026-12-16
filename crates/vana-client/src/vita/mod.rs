@@ -25,6 +25,7 @@
 mod actions;
 mod autotest;
 mod chat;
+mod cutscene;
 mod doors;
 mod event;
 pub(crate) mod lamps;

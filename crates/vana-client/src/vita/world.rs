@@ -1379,6 +1379,8 @@ struct Me {
     move_acc: f32,
     /// A knockback pushing us (World::knock); others are pushed by the server's positions.
     push: Option<Push>,
+    /// An event moves our body (cutscene staging): how far it walked this frame, for the walk motion.
+    staged: Option<f32>,
 }
 
 /// combat.rs KnockState for ourselves: velocity a tick, decay, constant-phase ticks left, part tick carried.
@@ -2284,6 +2286,7 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         pad_was: 0,
         my_race: 0,
         event: None,
+        stage: Default::default(),
         event_pending: None,
         event_files: HashMap::new(),
         event_prefetch: None,
@@ -2373,9 +2376,16 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         let cpu_start = Instant::now();
         w.update_atmos();
         let far = if w.atmos.reach > 0.0 { w.atmos.reach } else { s.far };
-        let (eye, target) = w.camera();
-        let view = glam::camera::rh::view::look_at_mat4(eye, target, Vec3::NEG_Y);
-        let fov = w.fov(s.fov);
+        w.stage_bodies(dt);
+        let (eye, target, up, fov) = match w.cut_camera() {
+            Some(c) => (c.eye, c.target, c.up, c.fov_y.to_degrees()),
+            None => {
+                let (eye, target) = w.camera();
+                (eye, target, Vec3::NEG_Y, w.fov(s.fov))
+            }
+        };
+        w.stage.last = Some(super::cutscene::Cam { eye, target, up, fov_y: fov.to_radians() });
+        let view = glam::camera::rh::view::look_at_mat4(eye, target, up);
         let vp = proj(far, fov) * view;
         w.update_points(&view);
         phase(3);
@@ -2940,6 +2950,9 @@ struct World {
     my_race: u8,
     /// The running event, and one the server started that waits for the zone.
     event: Option<Event>,
+    /// Cutscene staging (vita/cutscene.rs): the events' scheduler tasks, camera, fades and bound actors' bodies. It
+    /// outlives an event, as retail's scheduler tasks do (a fade started near the end runs on).
+    stage: super::cutscene::Stage,
     event_pending: Option<EventStart>,
     /// Event scripts and dialogue by file zone (event::Files), the current zone's read at zone-in off the main
     /// thread (event_prefetch), others on first use.
@@ -3153,6 +3166,7 @@ impl World {
                     moving: false,
                     move_acc: 0.0,
                     push: None,
+                    staged: None,
                 });
                 // The camera behind us.
                 let f = Vec3::new(face_of(dir).cos(), 0.0, -face_of(dir).sin());
@@ -4484,10 +4498,29 @@ impl World {
             let (status, moving, posed) = (motion.status, anim.ratio > 1e-4, anim.posed.as_slice());
             chars.insert(id, FxChar { sub, sub_prev, gens_off, model, set, pos, face, scale, status, moving, posed });
         }
+        // The event's scheduler tasks' effects side (generators, sounds: client/event.rs on_event_scheduler).
+        for (file, name, a1, a2) in std::mem::take(&mut self.stage.fx_starts) {
+            self.effects.on_event_scheduler(file, name, a1, a2);
+        }
+        for (file, name, a1, a2) in std::mem::take(&mut self.stage.fx_stops) {
+            self.effects.stop_event_scheduler(file, name, a1, a2);
+        }
         let actors = FxWorld { ships: self.ships.fx_actors(), chars, me: my_id, skill: &self.fx_skill_files };
         let t1 = Instant::now();
         self.effects.tick(&f, &actors);
+        // The cutscene camera's frame on its actors, now that they are placed.
+        self.stage.camera_frame(&self.effects, &actors, dt * 60.0);
         drop(actors);
+        // The event tasks' camera paths and screen ops (client/mod.rs hands them to its Screen the same way).
+        for c in std::mem::take(&mut self.effects.event_cameras) {
+            self.stage.fx_camera(&self.index, &c);
+        }
+        for (code, c, _zoom, ticks) in std::mem::take(&mut self.effects.screen_ops) {
+            self.stage.fx_op(code, c, ticks);
+        }
+        for name in std::mem::take(&mut self.effects.event_path_stops) {
+            self.stage.stop_path(String::from_utf8_lossy(&name.to_le_bytes()).trim_end_matches('\0'));
+        }
         self.input_parts[0] += t1 - t0;
         self.input_parts[1] += t1.elapsed();
         // Op 0xac's death pick, for the death scheduler (client/mod.rs takes it the same way).
@@ -5730,6 +5763,35 @@ impl World {
     /// Others are drawn easing toward where the server last put them, turning toward their facing.
     /// client/mod.rs slide_frame (FUN_1008b680): each actor moves linearly to its goal over the ticks left (a goal
     /// over 12 away taken at once); the facing eases 0.125 a tick.
+    /// While an event runs, its bound actors (us too) are drawn where the script has them (vita/cutscene.rs Pose),
+    /// over the server's places; and our follow camera is kept for the camera paths that end behind us.
+    fn stage_bodies(&mut self, dt: f32) {
+        if let Some(me) = self.me.as_ref() {
+            self.stage.follow = Some(super::cutscene::follow_key(me.drawn, me.face));
+        }
+        if self.event.is_none() {
+            return;
+        }
+        let ticks = dt * 60.0;
+        let my_id = self.my_id();
+        for (&id, _) in self.stage.poses.iter() {
+            let Some((pos, yaw, walked)) = self.stage.pose(id, ticks) else { continue };
+            if id == my_id {
+                if let Some(me) = self.me.as_mut() {
+                    (me.drawn, me.face, me.staged) = (pos, yaw, Some(walked));
+                }
+            } else if let Some(a) = self.actors.get_mut(&id) {
+                (a.drawn, a.face, a.moved) = (pos, yaw, walked);
+            }
+        }
+    }
+
+    /// The cutscene camera while an event runs and holds it (None: ours).
+    fn cut_camera(&self) -> Option<super::cutscene::Cam> {
+        self.event.as_ref()?;
+        self.stage.camera()
+    }
+
     fn move_others(&mut self, dt: f32) {
         let ticks = dt * 60.0;
         let k = 1.0 - 0.875f32.powf(ticks);
@@ -6242,7 +6304,9 @@ impl World {
                 let (rider, bird) = rides.remove(&my_id).unwrap_or_default();
                 let Some(m) = rider.or_else(|| self.me.as_ref().and_then(|me| self.model(&me.look))) else { continue };
                 let me = self.me.as_mut().unwrap();
-                let moved = if me.moving {
+                let moved = if let Some(m) = me.staged {
+                    m
+                } else if me.moving {
                     Vec3::new(me.pos.x - me.prev.x, 0.0, me.pos.z - me.prev.z).length() / 2.0
                 } else {
                     0.0
@@ -7238,6 +7302,7 @@ impl World {
         {
             let zone = self.zone.as_ref().map_or(s.zone, |z| z.id);
             let files = self.files_for(event::file_zone(&s, zone));
+            let mut stage = std::mem::take(&mut self.stage);
             // Speakers not spawned near us (a house's owner behind its door): the zone's NPC list, as client/event.rs.
             let names = |id: u32| {
                 self.actors
@@ -7253,10 +7318,12 @@ impl World {
                 female: matches!(self.my_race, 2 | 4 | 6 | 7),
                 name: &names,
                 place: &place,
+                index: &self.index,
             };
             let names = self.names.clone().map(|n| n as Arc<dyn dat::names::NameSource>);
             let t = Instant::now();
-            let started = Event::start(&files, s.clone(), zone, self.event_mem.clone(), names, &who);
+            let started = Event::start(&files, s.clone(), zone, self.event_mem.clone(), names, &who, &mut stage);
+            self.stage = stage;
             log::info!("event {:#x}: started in {:.1} ms", s.event, t.elapsed().as_secs_f64() * 1000.0);
             match started {
                 Some(e) => {
@@ -7275,7 +7342,12 @@ impl World {
                 }
             }
         }
-        let Some(mut e) = self.event.take() else { return };
+        let Some(mut e) = self.event.take() else {
+            // Scheduler tasks outlive their event (a script's last `fdi2` fade-in starts just before its end).
+            self.stage.step(dt * 60.0);
+            return;
+        };
+        let mut stage = std::mem::take(&mut self.stage);
         let (sends, lines, done) = {
             // Speakers not spawned near us (a house's owner behind its door): the zone's NPC list, as client/event.rs.
             let names = |id: u32| {
@@ -7292,9 +7364,11 @@ impl World {
                 female: matches!(self.my_race, 2 | 4 | 6 | 7),
                 name: &names,
                 place: &place,
+                index: &self.index,
             };
-            e.tick(dt, &who)
+            e.tick(dt, &who, &mut stage)
         };
+        self.stage = stage;
         for c in sends {
             let _ = self.net.commands.send(c);
         }
@@ -7305,6 +7379,13 @@ impl World {
         if done {
             log::info!("event {:#x} done", e.start.event);
             self.event_mem = e.memory();
+            // The bound actors go back to the server's places; the scheduler tasks (a fade running on) stay.
+            self.stage.poses.clear();
+            self.stage.snap.clear();
+            self.stage.buffs_hidden = false;
+            if let Some(me) = self.me.as_mut() {
+                me.staged = None;
+            }
         } else {
             self.event = Some(e);
         }
@@ -8114,7 +8195,19 @@ impl World {
         }
         let (sw, sh) = (render::W as f32, render::H as f32);
         let to_screen = |p: Vec3| to_screen(vp, p, 1.1);
+        // An event's fade (scheduler ops 0x0f / 0x51, vita/cutscene.rs): the scene darkened by the colour multiply,
+        // drawn as black over it before the HUD. A multiply above 1 (brightening) and colour tints are not drawn yet.
+        if !self.stage.plain() {
+            let m = self.stage.multiply();
+            let dark = 1.0 - ((m[0] + m[1] + m[2]) / 3.0).clamp(0.0, 1.0);
+            if dark > 0.0 {
+                hud.rect(0.0, 0.0, sw, sh, [0, 0, 0, (dark * 255.0).round() as u8]);
+            }
+        }
 
+        // A cutscene (an event holding the camera): the world's windows and plates go, as retail's; the event's own
+        // window and the chat log stay.
+        let cut = self.event.is_some() && !self.stage.camera_free;
         // Name plates: characters near and in sight (the zone's collision between the camera and the head hides
         // them), the far ones first so the near ones are on top; the target's comes last, whatever its distance.
         let zone = self.zone.as_ref();
@@ -8165,6 +8258,9 @@ impl World {
             plates.push(((head - eye).length(), &self.my_name, head, WHITE, self.self_plate()));
         }
         plates.sort_by(|a, b| b.0.total_cmp(&a.0));
+        if cut {
+            plates.clear();
+        }
         for (_, name, head, color, p) in plates {
             if let Some((x, y)) = to_screen(head) {
                 draw_plate(&mut hud, &self.glyph_at, &p, name, x, (y - 16.0).round(), color);
@@ -8178,6 +8274,7 @@ impl World {
             None => a.drawn + Vec3::new(0.0, -2.0, 0.0),
         };
         if let Some((a, m)) = &target
+            && !cut
             && let Some((x, y)) = to_screen(above(a, m))
         {
             let color = self.name_colour(a);
@@ -8195,7 +8292,7 @@ impl World {
 
         // The zone's name and id (user request): a band across the top for a few seconds after a zone-in, then small
         // in the corner.
-        if let Some(z) = zone {
+        if let Some(z) = zone.filter(|_| !cut) {
             let name = format!("{} ({})", self.area(z.id), z.id);
             let w = hud.say_width(&name);
             match self.banner_at.map(|t| t.elapsed()).filter(|e| *e < BANNER) {
@@ -8254,119 +8351,125 @@ impl World {
         let slots = self.party_slots();
         let my_zone = self.party.own().zone;
         let mut top = py;
-        for s in (1..6).rev() {
-            let Some(m) = &slots.slots[s] else { continue };
-            let mh = 38.0;
-            let my = top - mh - 4.0;
-            top = my;
-            hud.panel(px, my, pw, mh, 1.0);
-            let here = slots.here(s, my_zone).is_some();
-            let colour = party_colour(&slots, m.id, 0, here);
-            let name = if m.name.is_empty() { "..." } else { m.name.as_str() };
-            hud.say(name, px + 8.0, my + 3.0, colour);
-            if m.jobs[0] != 0 {
+        if !cut {
+            for s in (1..6).rev() {
+                let Some(m) = &slots.slots[s] else { continue };
+                let mh = 38.0;
+                let my = top - mh - 4.0;
+                top = my;
+                hud.panel(px, my, pw, mh, 1.0);
+                let here = slots.here(s, my_zone).is_some();
+                let colour = party_colour(&slots, m.id, 0, here);
+                let name = if m.name.is_empty() { "..." } else { m.name.as_str() };
+                hud.say(name, px + 8.0, my + 3.0, colour);
+                if m.jobs[0] != 0 {
+                    let job = |j: u8| JOBS.get(j as usize).copied().unwrap_or("?");
+                    let (mj, ml, sj, sl) = (m.jobs[0], m.jobs[1], m.jobs[2], m.jobs[3]);
+                    let text = match (ml, sj) {
+                        (0, 0) => job(mj).to_string(),
+                        (0, _) => format!("{}/{}", job(mj), job(sj)),
+                        (_, 0) => format!("{}{ml}", job(mj)),
+                        _ => format!("{}{ml}/{}{sl}", job(mj), job(sj)),
+                    };
+                    let w = hud.say_width(&text);
+                    hud.say(&text, px + pw - 8.0 - w, my + 3.0, [200, 210, 255, 255]);
+                }
+                if !here {
+                    hud.say("(another area)", px + 8.0, my + 19.0, [150, 150, 150, 255]);
+                    continue;
+                }
+                let (bx, bw) = (px + 8.0, 130.0);
+                hud.rect(bx, my + 23.0, bw, 5.0, [40, 40, 40, 220]);
+                hud.rect(bx, my + 23.0, bw * m.hpp.min(100) as f32 / 100.0, 5.0, [230, 120, 110, 255]);
+                hud.rect(bx, my + 30.0, bw, 4.0, [40, 40, 40, 220]);
+                hud.rect(bx, my + 30.0, bw * m.mpp.min(100) as f32 / 100.0, 4.0, [120, 170, 240, 255]);
+                if m.tp > 0 {
+                    let tp = m.tp.to_string();
+                    let c = if m.tp >= 1000 { [230, 220, 120, 255] } else { [170, 170, 170, 255] };
+                    hud.say(&tp, bx + bw + 6.0, my + 19.0, c);
+                }
+                let hp = m.hp.to_string();
+                let w = hud.say_width(&hp);
+                hud.say(&hp, px + pw - 8.0 - w, my + 19.0, WHITE);
+                self.member_icons(&mut hud, m.id, px - 4.0, my + 2.0);
+            }
+            // The alliance's other parties above it (retail's alliance windows): each a compact panel of its members, two
+            // columns of three, name and HP bar.
+            for p in (1..3).rev() {
+                if slots.counts[p] == 0 {
+                    continue;
+                }
+                let (rows, rh) = (slots.counts[p].div_ceil(2), 19.0);
+                let ah = rows as f32 * rh + 6.0;
+                let ay = top - ah - 4.0;
+                top = ay;
+                hud.panel(px, ay, pw, ah, 1.0);
+                let cw = (pw - 16.0) / 2.0;
+                for k in 0..6 {
+                    let Some(m) = &slots.slots[p * 6 + k] else { continue };
+                    let here = slots.here(p * 6 + k, my_zone).is_some();
+                    let (cx, cy) = (px + 8.0 + (k % 2) as f32 * cw, ay + 3.0 + (k / 2) as f32 * rh);
+                    // Names cut to the column.
+                    let mut name: String = if m.name.is_empty() { "...".into() } else { m.name.clone() };
+                    while name.len() > 1 && hud.say_width(&name) > cw - 6.0 {
+                        name.pop();
+                    }
+                    hud.say(&name, cx, cy - 1.0, party_colour(&slots, m.id, p, here));
+                    if here {
+                        hud.rect(cx, cy + 14.0, cw - 6.0, 3.0, [40, 40, 40, 220]);
+                        hud.rect(cx, cy + 14.0, (cw - 6.0) * m.hpp.min(100) as f32 / 100.0, 3.0, [230, 120, 110, 255]);
+                    }
+                }
+            }
+            // The target's above them: its name, and the HP gauge of a monster or player.
+            if let Some((a, _)) = &target {
+                let th = if a.mob || a.kind == EntityKind::Player { 34.0 } else { 22.0 };
+                let ty = top - th - 6.0;
+                hud.panel(px, ty, pw, th, 1.0);
+                hud.say(self.shown_name(a), px + 8.0, ty + 3.0, self.name_colour(a));
+                if th > 22.0 {
+                    let (bx, bw) = (px + 8.0, pw - 60.0);
+                    hud.rect(bx, ty + 23.0, bw, 6.0, [40, 40, 40, 220]);
+                    hud.rect(bx, ty + 23.0, bw * a.hpp.min(100) as f32 / 100.0, 6.0, [230, 120, 110, 255]);
+                    let pct = format!("{}%", a.hpp);
+                    let w = hud.say_width(&pct);
+                    hud.say(&pct, px + pw - 8.0 - w, ty + 17.0, WHITE);
+                }
+            }
+        }
+        // The chat log, bottom left beside the panel (across the screen in a cutscene).
+        self.log.draw(&mut hud, 8.0, sh - 8.0, if cut { sw - 16.0 } else { px - 16.0 });
+        if !cut {
+            hud.panel(px, py, pw, ph, 1.0);
+            // Coloured while we lead, as the leaders in the lists above (a party of us alone: white).
+            let me = self.my_id();
+            let shown =
+                if slots.counts[0] > 1 || slots.counts[1] > 0 { party_colour(&slots, me, 0, true) } else { WHITE };
+            hud.say(&self.my_name, px + 8.0, py + 4.0, shown);
+            if let Some(((mj, ml), (sj, sl))) = self.jobs {
                 let job = |j: u8| JOBS.get(j as usize).copied().unwrap_or("?");
-                let (mj, ml, sj, sl) = (m.jobs[0], m.jobs[1], m.jobs[2], m.jobs[3]);
-                let text = match (ml, sj) {
-                    (0, 0) => job(mj).to_string(),
-                    (0, _) => format!("{}/{}", job(mj), job(sj)),
-                    (_, 0) => format!("{}{ml}", job(mj)),
-                    _ => format!("{}{ml}/{}{sl}", job(mj), job(sj)),
-                };
+                let text =
+                    if sj != 0 { format!("{}{ml}/{}{sl}", job(mj), job(sj)) } else { format!("{}{ml}", job(mj)) };
                 let w = hud.say_width(&text);
-                hud.say(&text, px + pw - 8.0 - w, my + 3.0, [200, 210, 255, 255]);
+                hud.say(&text, px + pw - 8.0 - w, py + 4.0, [200, 210, 255, 255]);
             }
-            if !here {
-                hud.say("(another area)", px + 8.0, my + 19.0, [150, 150, 150, 255]);
-                continue;
-            }
-            let (bx, bw) = (px + 8.0, 130.0);
-            hud.rect(bx, my + 23.0, bw, 5.0, [40, 40, 40, 220]);
-            hud.rect(bx, my + 23.0, bw * m.hpp.min(100) as f32 / 100.0, 5.0, [230, 120, 110, 255]);
-            hud.rect(bx, my + 30.0, bw, 4.0, [40, 40, 40, 220]);
-            hud.rect(bx, my + 30.0, bw * m.mpp.min(100) as f32 / 100.0, 4.0, [120, 170, 240, 255]);
-            if m.tp > 0 {
-                let tp = m.tp.to_string();
-                let c = if m.tp >= 1000 { [230, 220, 120, 255] } else { [170, 170, 170, 255] };
-                hud.say(&tp, bx + bw + 6.0, my + 19.0, c);
-            }
-            let hp = m.hp.to_string();
-            let w = hud.say_width(&hp);
-            hud.say(&hp, px + pw - 8.0 - w, my + 19.0, WHITE);
-            self.member_icons(&mut hud, m.id, px - 4.0, my + 2.0);
-        }
-        // The alliance's other parties above it (retail's alliance windows): each a compact panel of its members, two
-        // columns of three, name and HP bar.
-        for p in (1..3).rev() {
-            if slots.counts[p] == 0 {
-                continue;
-            }
-            let (rows, rh) = (slots.counts[p].div_ceil(2), 19.0);
-            let ah = rows as f32 * rh + 6.0;
-            let ay = top - ah - 4.0;
-            top = ay;
-            hud.panel(px, ay, pw, ah, 1.0);
-            let cw = (pw - 16.0) / 2.0;
-            for k in 0..6 {
-                let Some(m) = &slots.slots[p * 6 + k] else { continue };
-                let here = slots.here(p * 6 + k, my_zone).is_some();
-                let (cx, cy) = (px + 8.0 + (k % 2) as f32 * cw, ay + 3.0 + (k / 2) as f32 * rh);
-                // Names cut to the column.
-                let mut name: String = if m.name.is_empty() { "...".into() } else { m.name.clone() };
-                while name.len() > 1 && hud.say_width(&name) > cw - 6.0 {
-                    name.pop();
+            let bar = |hud: &mut Hud, y: f32, label: &str, value: String, pct: u8, color: [u8; 4]| {
+                hud.say(label, px + 8.0, y, WHITE);
+                let (bx, bw) = (px + 40.0, 120.0);
+                hud.rect(bx, y + 6.0, bw, 6.0, [40, 40, 40, 220]);
+                hud.rect(bx, y + 6.0, bw * pct.min(100) as f32 / 100.0, 6.0, color);
+                let w = hud.say_width(&value);
+                hud.say(&value, px + pw - 8.0 - w, y, WHITE);
+            };
+            match self.vitals {
+                Some((hp, mp, tp, hpp, mpp)) => {
+                    bar(&mut hud, py + 22.0, "HP", hp.to_string(), hpp, [230, 120, 110, 255]);
+                    bar(&mut hud, py + 38.0, "MP", mp.to_string(), mpp, [120, 170, 240, 255]);
+                    bar(&mut hud, py + 54.0, "TP", tp.to_string(), (tp / 30).min(100) as u8, [230, 220, 120, 255]);
                 }
-                hud.say(&name, cx, cy - 1.0, party_colour(&slots, m.id, p, here));
-                if here {
-                    hud.rect(cx, cy + 14.0, cw - 6.0, 3.0, [40, 40, 40, 220]);
-                    hud.rect(cx, cy + 14.0, (cw - 6.0) * m.hpp.min(100) as f32 / 100.0, 3.0, [230, 120, 110, 255]);
+                None => {
+                    hud.say("...", px + 8.0, py + 22.0, WHITE);
                 }
-            }
-        }
-        // The target's above them: its name, and the HP gauge of a monster or player.
-        if let Some((a, _)) = &target {
-            let th = if a.mob || a.kind == EntityKind::Player { 34.0 } else { 22.0 };
-            let ty = top - th - 6.0;
-            hud.panel(px, ty, pw, th, 1.0);
-            hud.say(self.shown_name(a), px + 8.0, ty + 3.0, self.name_colour(a));
-            if th > 22.0 {
-                let (bx, bw) = (px + 8.0, pw - 60.0);
-                hud.rect(bx, ty + 23.0, bw, 6.0, [40, 40, 40, 220]);
-                hud.rect(bx, ty + 23.0, bw * a.hpp.min(100) as f32 / 100.0, 6.0, [230, 120, 110, 255]);
-                let pct = format!("{}%", a.hpp);
-                let w = hud.say_width(&pct);
-                hud.say(&pct, px + pw - 8.0 - w, ty + 17.0, WHITE);
-            }
-        }
-        // The chat log, bottom left beside the panel.
-        self.log.draw(&mut hud, 8.0, sh - 8.0, px - 16.0);
-        hud.panel(px, py, pw, ph, 1.0);
-        // Coloured while we lead, as the leaders in the lists above (a party of us alone: white).
-        let me = self.my_id();
-        let shown = if slots.counts[0] > 1 || slots.counts[1] > 0 { party_colour(&slots, me, 0, true) } else { WHITE };
-        hud.say(&self.my_name, px + 8.0, py + 4.0, shown);
-        if let Some(((mj, ml), (sj, sl))) = self.jobs {
-            let job = |j: u8| JOBS.get(j as usize).copied().unwrap_or("?");
-            let text = if sj != 0 { format!("{}{ml}/{}{sl}", job(mj), job(sj)) } else { format!("{}{ml}", job(mj)) };
-            let w = hud.say_width(&text);
-            hud.say(&text, px + pw - 8.0 - w, py + 4.0, [200, 210, 255, 255]);
-        }
-        let bar = |hud: &mut Hud, y: f32, label: &str, value: String, pct: u8, color: [u8; 4]| {
-            hud.say(label, px + 8.0, y, WHITE);
-            let (bx, bw) = (px + 40.0, 120.0);
-            hud.rect(bx, y + 6.0, bw, 6.0, [40, 40, 40, 220]);
-            hud.rect(bx, y + 6.0, bw * pct.min(100) as f32 / 100.0, 6.0, color);
-            let w = hud.say_width(&value);
-            hud.say(&value, px + pw - 8.0 - w, y, WHITE);
-        };
-        match self.vitals {
-            Some((hp, mp, tp, hpp, mpp)) => {
-                bar(&mut hud, py + 22.0, "HP", hp.to_string(), hpp, [230, 120, 110, 255]);
-                bar(&mut hud, py + 38.0, "MP", mp.to_string(), mpp, [120, 170, 240, 255]);
-                bar(&mut hud, py + 54.0, "TP", tp.to_string(), (tp / 30).min(100) as u8, [230, 220, 120, 255]);
-            }
-            None => {
-                hud.say("...", px + 8.0, py + 22.0, WHITE);
             }
         }
         self.draw_event(&mut hud);
@@ -8389,7 +8492,8 @@ impl World {
         }
         // Our status icons, top left under the area name: 13 a row 34 px apart, 24 px, the time left under each (client/buffs.rs;
         // the last 15 s blink, as the modern panel's).
-        let list = self.status_icons();
+        let hidden = self.event.is_some() && self.stage.buffs_hidden;
+        let list = if hidden { Vec::new() } else { self.status_icons() };
         for (k, &(id, left)) in list.iter().enumerate() {
             if !hud.has_icon(id)
                 && let Some((w, h, px)) = self.status_file.as_deref().and_then(|f| dat::statusinfo::icon(f, id))
@@ -8422,7 +8526,7 @@ impl World {
         let w = hud.width(&fps) as f32;
         hud.text(&fps, sw - w - 8.0, 6.0, [255, 255, 160, 255]);
         // The distance to the target (user request, 2026-12-08): top, two thirds across.
-        if let (Some(me), Some(a)) = (&self.me, self.target.and_then(|id| self.actors.get(&id))) {
+        if let (Some(me), Some(a)) = (&self.me, self.target.and_then(|id| self.actors.get(&id)).filter(|_| !cut)) {
             let t = dat::font::encode_sjis(&format!("{:.1}", (a.drawn - me.drawn).length()));
             let w = hud.width(&t) as f32;
             hud.text(&t, (sw * 2.0 / 3.0 - w / 2.0).round(), 6.0, WHITE);

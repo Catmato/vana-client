@@ -1,13 +1,14 @@
-//! NPC talk and the zone's event scripts: the shared VM (event_vm.rs) with a slim host. The desktop's driver
-//! (client/event.rs) also stages cutscenes (cameras, schedulers, actor motions, fades); here only what a
-//! conversation needs runs: the dialogue window, choices, and the packets the script sends. Everything else the VM
-//! asks for is logged and let pass, so the script carries on and the server hears its end.
+//! NPC talk and the zone's event scripts: the shared VM (event_vm.rs) with a slim host: the dialogue window,
+//! choices, the packets the script sends, and the cutscene staging in vita/cutscene.rs (scheduler tasks, their
+//! camera paths and fades, the bound actors' bodies). What is not done yet (event motions, actor fades and hiding,
+//! the crossfade) is logged and let pass, so the script carries on and the server hears its end.
 
+use super::cutscene::Stage;
 use crate::client::net::{EventStart, NetCommand};
 use crate::dat::DatIndex;
 use crate::dat::dialog::Dialog;
 use crate::dat::event::Block;
-use crate::event_vm::{self, Effect, Host, Memory, PLAYER, Packet, Runtime, Start};
+use crate::event_vm::{self, Busy, Effect, Host, Memory, PLAYER, Packet, Runtime, Start};
 use std::time::Instant;
 
 /// c2s 0x01A talk reaches this far (client/event.rs TALK_RANGE).
@@ -58,17 +59,56 @@ pub struct Who<'a> {
     pub name: &'a dyn Fn(u32) -> Option<String>,
     /// Where an entity (or we, by our id) stands now and its direction byte: the event's actors start there.
     pub place: &'a dyn Fn(u32) -> Option<([f32; 3], u8)>,
+    /// The game files, for the scheduler files the staging reads.
+    pub index: &'a DatIndex,
 }
 
 struct VitaHost<'a> {
     ui: &'a mut Ui,
     index: u16,
     who: &'a Who<'a>,
+    stage: &'a mut Stage,
+}
+
+impl VitaHost<'_> {
+    /// The VM's actor id as the world's (PLAYER is us).
+    fn wid(&self, a: u32) -> u32 {
+        if a == PLAYER { self.who.me } else { a }
+    }
+
+    fn fx_who(&self, a: u32) -> crate::fx::sched::Who {
+        if a == 0 { crate::fx::sched::Who::None } else { crate::fx::sched::Who::Actor(self.wid(a)) }
+    }
 }
 
 impl Host for VitaHost<'_> {
+    fn busy(&mut self, b: &Busy) -> bool {
+        match b {
+            Busy::Scheduler { file, tag, actor, target } => self.stage.running(*file, tag, *actor, *target),
+            _ => false,
+        }
+    }
+
+    fn camera_free(&self) -> bool {
+        self.stage.camera_free
+    }
+
     fn effect(&mut self, e: Effect) {
         match e {
+            Effect::Scheduler { file, tag, actor, target, param } => {
+                let who = [self.fx_who(actor), self.fx_who(target)];
+                self.stage.start(self.who.index, file, tag, (actor, target), who, param);
+            }
+            Effect::SchedulerStop { file, tag, actor, target } => {
+                let who = [self.fx_who(actor), self.fx_who(target)];
+                self.stage.stop(file, &tag, (actor, target), who);
+            }
+            Effect::Camera { flag, .. } => self.stage.set_camera(flag),
+            Effect::HideBuffs => self.stage.buffs_hidden = true,
+            Effect::Position { op: 0x36 | 0x37, actor, .. } => {
+                let id = self.wid(actor);
+                self.stage.snap.insert(id);
+            }
             Effect::Message { text, prompt, wait, .. } => {
                 let lines: Vec<String> = text.split('\n').map(str::to_string).collect();
                 self.ui.log.extend(lines.iter().filter(|l| !l.trim().is_empty()).cloned());
@@ -194,6 +234,7 @@ impl Event {
         mem: Memory,
         names: Option<std::sync::Arc<dyn crate::dat::names::NameSource>>,
         who: &Who,
+        stage: &mut Stage,
     ) -> Option<Event> {
         let fz = file_zone(&s, zone);
         if !files.blocks.iter().any(|b| bound_block(b, s.event)) {
@@ -206,7 +247,7 @@ impl Event {
             Start { zone: s.zone, event: s.event, target: s.target, params: s.params, strings: s.strings.clone() };
         let mut ui = Ui::default();
         let rt = {
-            let mut host = VitaHost { ui: &mut ui, index: s.index, who };
+            let mut host = VitaHost { ui: &mut ui, index: s.index, who, stage };
             let mut rt = Runtime::start_shared(blocks, dialog, start, mem, &mut host);
             if let Some(n) = names {
                 rt.set_names(n);
@@ -269,7 +310,7 @@ impl Event {
 
     /// Runs the VM for `dt` (in 60 Hz ticks, at most 4 a frame). Returns the packets to send and the log lines;
     /// `done` set once the event is over (the server has been told).
-    pub fn tick(&mut self, dt: f32, who: &Who) -> (Vec<NetCommand>, Vec<String>, bool) {
+    pub fn tick(&mut self, dt: f32, who: &Who, stage: &mut Stage) -> (Vec<NetCommand>, Vec<String>, bool) {
         let ticks = dt * 60.0;
         if let Some(m) = &mut self.ui.msg {
             m.open += ticks;
@@ -281,9 +322,12 @@ impl Event {
         self.vm_ticks = (self.vm_ticks + ticks).min(4.0);
         while self.vm_ticks >= 1.0 && !self.rt.done() {
             self.vm_ticks -= 1.0;
-            let mut host = VitaHost { ui: &mut self.ui, index: self.start.index, who };
+            stage.step(1.0);
+            let mut host = VitaHost { ui: &mut self.ui, index: self.start.index, who, stage: &mut *stage };
             self.rt.tick(&mut host, 1.0);
+            stage.sync(self.rt.actors(), who.me, 1.0);
         }
+        stage.drawn(ticks);
         let mut done = self.rt.done();
         if !done && self.rt.idle() && self.ui.msg.is_none() && self.ui.choice.is_none() {
             // Every thread ended without an end op: the server ends these (0x052), else we cancel.
