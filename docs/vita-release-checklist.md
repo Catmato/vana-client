@@ -44,7 +44,7 @@ the losing path.
 |---|---|---|
 | Scenery buffers (`scenery`) | `render/vita/zone.rs` `SHARED_BUFFERS`, menu row | shared |
 | Scenery merge (`scenemerge`) | `render/vita/zone.rs` `MERGE`, menu row | merged. With the switch gone, the merged members' own draws can be freed instead of kept loaded for the A/B (GPU memory). |
-| Scenery overlays (`overlays`) | `render/vita/effects.rs` `OVERLAYS`, menu row | **decide**: the default is On, but the Nashmau / Whitegate look tests leaned toward Off |
+| Scenery overlays (`overlays`) | `render/vita/effects.rs` `OVERLAYS`, menu row | on (retail draws them; since build 248 lights them, they look as intended day and night) |
 | Area light (`arealight`) | `render/vita/zone.rs` `AREA_LIGHT` | on |
 | Lamps (`lamps`) | `world.rs` `LAMPS` | on |
 | Effects behind walls (`wallcheck`) | `render/vita/effects.rs` `WALL_CHECK`, menu row | on |
