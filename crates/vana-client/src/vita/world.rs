@@ -1447,6 +1447,8 @@ struct FxWorld<'a> {
     ships: Vec<(u32, u32, Mat4, Vec3, bool, bool)>,
     chars: HashMap<u32, FxChar<'a>>,
     me: u32,
+    /// The weapon skill files the effects asked to put on each character (World.fx_skill_files).
+    skill: &'a HashMap<u32, Vec<u32>>,
 }
 
 impl FxWorld<'_> {
@@ -1521,7 +1523,8 @@ impl crate::fx::Actors for FxWorld<'_> {
         let Some(c) = self.chars.get(&id) else { return (Vec::new(), Vec::new()) };
         let ch = &c.model.ch;
         let battle = if c.set.is_some() { battle_files(&c.model) } else { Vec::new() };
-        (ch.part_files.clone(), battle.into_iter().chain(ch.files.iter().copied()).collect())
+        let skill = self.skill.get(&id).into_iter().flatten().copied();
+        (ch.part_files.clone(), battle.into_iter().chain(ch.files.iter().copied()).chain(skill).collect())
     }
 
     fn model_files(&self, id: u32) -> Vec<u32> {
@@ -2154,6 +2157,7 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         areas,
         my_name: String::new(),
         my_plate: Default::default(),
+        fx_skill_files: HashMap::new(),
         my_sync: 0,
         plate_glyphs: Some(spawn_plate_glyphs(index.clone())),
         glyph_at: [None; 36],
@@ -2742,6 +2746,8 @@ struct World {
     my_name: String,
     /// Our name plate's icons: 0x00A's flags, then 0x037's (client/net.rs SelfPlate), and 0x067's level sync byte.
     my_plate: crate::client::net::SelfPlate,
+    /// Weapon skill files counted as on each character for the effects (FxWorld.skill); cleared at a zone drop.
+    fx_skill_files: HashMap<u32, Vec<u32>>,
     my_sync: u8,
     /// The name plate glyphs (font fontshp, client/plate.rs bytes 0x8e..0xb1) read on a thread at start: until they
     /// are in the HUD's atlas, plates show the name only.
@@ -3155,6 +3161,7 @@ impl World {
                 }
                 self.effects = crate::fx::Effects::new();
                 self.fx_gl.clear();
+                self.fx_skill_files.clear();
                 // PCs' battle motion sets, one per weapon combination seen: reloaded on the next engage.
                 let sets = self.sets.len();
                 self.sets.clear();
@@ -4339,7 +4346,7 @@ impl World {
             let (status, moving, posed) = (motion.status, anim.ratio > 1e-4, anim.posed.as_slice());
             chars.insert(id, FxChar { sub, sub_prev, gens_off, model, set, pos, face, scale, status, moving, posed });
         }
-        let actors = FxWorld { ships: self.ships.fx_actors(), chars, me: my_id };
+        let actors = FxWorld { ships: self.ships.fx_actors(), chars, me: my_id, skill: &self.fx_skill_files };
         let t1 = Instant::now();
         self.effects.tick(&f, &actors);
         drop(actors);
@@ -4356,6 +4363,22 @@ impl World {
             if let Some(a) = self.actors.get_mut(&id) {
                 a.gens_off = off;
             }
+        }
+        // WEAPON SKILLS (user: no effects or sounds): a PC's skill `main` waits until its race skill files are on the
+        // caster as motion files (fx tasks run_pending, FUN_100a9230 -> FUN_100d25e0). The Vita plays the motions itself
+        // (action_motion, fx::skill_files), so the files only need to count as there; dropped again when the caster's
+        // last skill `main` ends. Before, the request was cleared and the effect gave up after 600 ticks.
+        for (id, files) in std::mem::take(&mut self.effects.motion_files) {
+            log::info!("effects: weapon skill files {files:?} counted as on {id:#x}");
+            let v = self.fx_skill_files.entry(id).or_default();
+            for f in files {
+                if !v.contains(&f) {
+                    v.push(f);
+                }
+            }
+        }
+        for id in std::mem::take(&mut self.effects.skill_files_done) {
+            self.fx_skill_files.remove(&id);
         }
         self.drop_fx_outputs();
         // The effects' sound commands and the zone's ambient loop to the sound thread (dropped without audio).
