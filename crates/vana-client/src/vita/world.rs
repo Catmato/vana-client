@@ -58,6 +58,18 @@ fn ambient_rs(a: Vec3) -> [f32; 3] {
     ((a.min(Vec3::ONE) * 128.0).floor() / 255.0).to_array()
 }
 
+/// An area environment's scenery light and fog (render/zone.wgsl lit_zone's area branch: ambient, the two lights,
+/// fog colour and range); the rest of Atmos (sky, reach, characters) stays the zone's and is not read for areas.
+fn area_atmos(l: &dat::weather::Lighting) -> Atmos {
+    Atmos {
+        fog: l.fog.to_array(),
+        fog_range: [l.fog_start, l.fog_end],
+        ambient: ambient_rs(l.ambient),
+        lights: [((-l.two[0]).to_array(), l.two[1].to_array()), ((-l.two[2]).to_array(), l.two[3].to_array())],
+        ..Atmos::default()
+    }
+}
+
 const LOADING: [f32; 3] = [0.08, 0.08, 0.12];
 /// Characters further than this are not posed or drawn.
 const CHAR_FAR: f32 = 80.0;
@@ -2051,6 +2063,9 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         atmos_bad: false,
         time_offset: None,
         light_ease: Default::default(),
+        area_ease: HashMap::new(),
+        area_atmos: HashMap::new(),
+        area_zone: u16::MAX,
         light_acc: 0.0,
         light_at: None,
         status_file,
@@ -2237,9 +2252,10 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
             &w.atmos,
             &w.points,
             None,
+            &w.area_atmos,
         );
         if let Some(s) = &zone.sub {
-            let d = s.gpu.draw(&progs, &vp, eye, None, 0, &pose, &w.atmos, &w.points, None);
+            let d = s.gpu.draw(&progs, &vp, eye, None, 0, &pose, &w.atmos, &w.points, None, &w.area_atmos);
             (drawn.draws, drawn.tris) = (drawn.draws + d.draws, drawn.tris + d.tris);
             drawn.lamplit += d.lamplit;
             drawn.lowered += d.lowered;
@@ -2669,6 +2685,11 @@ struct World {
     time_offset: Option<f32>,
     /// The eased light (dat::weather::LightEase) and its 2-tick step clock.
     light_ease: dat::weather::LightEase,
+    /// The zone's area environments (dat::weather::ZoneWeather.areas): each one's eased light and its Atmos this
+    /// frame by area 4cc (scenery placements with that area are lit by it), and the zone they are for.
+    area_ease: HashMap<u32, dat::weather::LightEase>,
+    area_atmos: HashMap<u32, Atmos>,
+    area_zone: u16,
     light_acc: f32,
     light_at: Option<Instant>,
     /// The 32 x 32 status icon file (language slot 0x3a: English file 87), read at start.
@@ -7792,7 +7813,7 @@ impl World {
                 })
                 .collect()
         };
-        let mixed = z.weather.as_ref().and_then(|zw| {
+        let mix = |zw: &dat::weather::ZoneWeather| {
             let mut env = zw.at(chain[0].0, minute)?;
             for &(tag, t) in &chain[1..] {
                 if let Some(e) = zw.at(tag, minute) {
@@ -7800,7 +7821,8 @@ impl World {
                 }
             }
             Some(env)
-        });
+        };
+        let mixed = z.weather.as_ref().and_then(mix);
         let env = dat::weather::Env::scene(mixed, None);
         let x = dat::weather::clipping_factor(25);
         let (d, k) = dat::weather::clipping(env.draw_dist, x, z.id);
@@ -7818,6 +7840,23 @@ impl World {
         self.light_acc = self.light_acc.min(2.0);
         for _ in 0..steps {
             self.light_ease.step(&env, minute);
+        }
+        // The area environments (client/mod.rs: each with its own eased light; FUN_101889c0 finds the area by 4cc).
+        if self.area_zone != z.id as u16 {
+            self.area_zone = z.id as u16;
+            self.area_ease.clear();
+        }
+        self.area_atmos.clear();
+        for (&id, aw) in z.weather.iter().flat_map(|zw| zw.areas.iter()) {
+            let Some(e) = mix(aw) else { continue };
+            let ease = self.area_ease.entry(id).or_default();
+            for _ in 0..steps {
+                ease.step(&e, minute);
+            }
+            let l = dat::weather::Lighting::from_env_eased(&e, minute, ease, k);
+            if [l.fog_start, l.fog_end].iter().all(|v| v.is_finite()) && l.fog.is_finite() {
+                self.area_atmos.insert(id, area_atmos(&l));
+            }
         }
         let l = dat::weather::Lighting::from_env_eased(&env, minute, &self.light_ease, k);
         // The clear colour: the sky dome's horizon ring when the env has a dome (the dome itself: the lighting

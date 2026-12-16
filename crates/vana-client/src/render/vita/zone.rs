@@ -67,6 +67,10 @@ fn vert_at(v: &Vertex, pos: [f32; 3], normal: [f32; 3]) -> Vert {
     Vert { pos, color: [r, g, b, a], uv: v.uv, normal: [n(normal[0]), n(normal[1]), n(normal[2]), 0] }
 }
 
+/// Area environments light their placements (default); off, everything takes the zone's light (the look before
+/// build 240). VITA-DEBUG script `arealight on|off`, for A/B shots.
+pub static AREA_LIGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 /// SCENERY MERGE (a trial; debug menu "Scenery merge", script `scenemerge on|off`): small static placements are
 /// also uploaded per MERGE_CELL square, their models' vertices put in world space (normals through each one's
 /// normal matrix, mirrored ones' windings turned) and joined by texture / pass / culling into one draw each. While
@@ -270,6 +274,21 @@ impl Programs {
         }
     }
 
+    /// One program's fog and light from `atmos` (the zone's, or an area's: FUN_10183da0 lights an instance with an
+    /// area by that area's environment: FUN_10188ca0 lights, FUN_10188e00 ambient, FUN_10189120 fog).
+    fn light(p: &Prog, atmos: &Atmos) {
+        unsafe {
+            glUniform2f(p.fog_range, atmos.fog_range[0], atmos.fog_range[1]);
+            glUniform3f(p.fog_color, atmos.fog[0], atmos.fog[1], atmos.fog[2]);
+            let v3 = |loc: GLint, v: [f32; 3]| glUniform3f(loc, v[0], v[1], v[2]);
+            v3(p.ambient, atmos.ambient);
+            for (loc, (dir, col)) in p.lights.iter().zip(&atmos.lights) {
+                v3(loc.0, *dir);
+                v3(loc.1, *col);
+            }
+        }
+    }
+
     /// Sets the pass's blending and depth writes, and fog and light in both its programs; the plain one left in use.
     fn begin(&self, pass: Pass, atmos: &Atmos) {
         unsafe {
@@ -287,14 +306,7 @@ impl Programs {
             let (plain, lamp) = self.of(pass);
             for p in [lamp, plain] {
                 glUseProgram(p.id);
-                glUniform2f(p.fog_range, atmos.fog_range[0], atmos.fog_range[1]);
-                glUniform3f(p.fog_color, atmos.fog[0], atmos.fog[1], atmos.fog[2]);
-                let v3 = |loc: GLint, v: [f32; 3]| glUniform3f(loc, v[0], v[1], v[2]);
-                v3(p.ambient, atmos.ambient);
-                for (loc, (dir, col)) in p.lights.iter().zip(&atmos.lights) {
-                    v3(loc.0, *dir);
-                    v3(loc.1, *col);
-                }
+                Self::light(p, atmos);
             }
         }
     }
@@ -348,6 +360,8 @@ struct Placed {
     lights: [u32; 4],
     /// A merged group's members' records (camera lists), empty otherwise.
     recs: Vec<u32>,
+    /// Its area environment (record +0x4c) as a slot: 0 the zone's, else ZoneGpu.area_keys[slot - 1].
+    area: u8,
 }
 
 /// A placement's few words the selection tests (view sphere, distance to its origin), apart from its record: the
@@ -435,6 +449,8 @@ pub struct ZoneGpu {
     list_base: u32,
     /// The list the mask below is for, and per placement whether it draws.
     shown_by: std::cell::RefCell<(u32, Vec<bool>, Vec<u32>)>,
+    /// The area environments its placements are lit by (4ccs, slot - 1).
+    area_keys: Vec<u32>,
 }
 
 /// What a frame drew.
@@ -534,6 +550,7 @@ impl ZoneGpu {
             scene.meshes.iter().enumerate().map(|(i, m)| (m.name.as_str(), i)).collect();
         let mut placed = Vec::new();
         let mut parts: HashMap<u32, usize> = HashMap::new();
+        let mut area_keys: Vec<u32> = Vec::new();
         for (pi, p) in scene.placements.iter().enumerate().filter(|(_, p)| p.drawn()) {
             let [low, mid, high] = p.lod_names(|n| by_name.contains_key(n));
             let Some(&mi) = by_name.get(high.as_ref()) else { continue };
@@ -592,6 +609,15 @@ impl ZoneGpu {
                 rec: if door != 0 { u32::MAX } else { pi as u32 },
                 lights: p.lights.map(|k| if k as u8 == b'c' { 0 } else { k }),
                 recs: Vec::new(),
+                area: match area_keys.iter().position(|&k| k == p.area) {
+                    _ if p.area == 0 => 0,
+                    Some(s) => s as u8 + 1,
+                    None if area_keys.len() < 255 => {
+                        area_keys.push(p.area);
+                        area_keys.len() as u8
+                    }
+                    None => 0,
+                },
             });
         }
         let mut merge_of = vec![0u8; placed.len()];
@@ -659,7 +685,18 @@ impl ZoneGpu {
                 spread: origins[i].1,
             })
             .collect();
-        ZoneGpu { textures, models, chunks, cells, placed, hot, lists, list_base, shown_by: Default::default() }
+        ZoneGpu {
+            textures,
+            models,
+            chunks,
+            cells,
+            placed,
+            hot,
+            lists,
+            list_base,
+            shown_by: Default::default(),
+            area_keys,
+        }
     }
 
     /// The placements a camera list lets draw (FUN_1017b510: retail's potentially visible sets, picked by the
@@ -726,8 +763,13 @@ impl ZoneGpu {
         atmos: &Atmos,
         points: &HashMap<u32, PointLight>,
         world: Option<Mat4>,
+        areas: &HashMap<u32, Atmos>,
     ) -> Drawn {
         let mut out = Drawn::default();
+        // Each area slot's lighting (None: the zone's; an area without data for this time and weather too).
+        let on = AREA_LIGHT.load(std::sync::atomic::Ordering::Relaxed);
+        let area_light: Vec<Option<&Atmos>> =
+            std::iter::once(None).chain(self.area_keys.iter().map(|k| areas.get(k).filter(|_| on))).collect();
         let t_select = std::time::Instant::now();
         let planes = frustum(vp);
         let allowed = self.allowed(list);
@@ -861,14 +903,16 @@ impl ZoneGpu {
         drop(allowed);
         let dbg_t2 = std::time::Instant::now(); // VITA-DEBUG
         // Draw order (indices into shown, not the entries moved): lamp-lit last in each pass (one program switch), by
-        // chunk within (fewer buffer switches); the blend pass in file order, lamp-lit last.
+        // area (fewer light switches), by chunk within (fewer buffer switches); the blend pass in file order, lamp-lit
+        // last.
         // One integer key each (lit, chunk, index), sorted as plain u64s.
         let mut keys: Vec<u64> = shown
             .iter()
             .enumerate()
             .map(|(k, s)| {
                 let chunk = self.models.get(s.models.start).map_or(0, |m| m.chunk) as u64;
-                ((s.lit != u16::MAX) as u64) << 63 | (chunk & 0x7fff_ffff) << 32 | k as u64
+                let area = if area_light[s.p.area as usize].is_some() { s.p.area as u64 } else { 0 };
+                ((s.lit != u16::MAX) as u64) << 63 | area << 55 | (chunk & 0x7f_ffff) << 32 | k as u64
             })
             .collect();
         keys.sort_unstable();
@@ -914,6 +958,8 @@ impl ZoneGpu {
             progs.begin(pass, atmos);
             let (plain, lamp) = progs.of(pass);
             let mut prog = plain;
+            // The area slot each program's light is set for (begin set the zone's).
+            let mut lit_for = [0u8; 2];
             // GL state already set this pass (the budget pass: vitaGL's calls cost CPU): culling, alpha reference,
             // texture.
             let (mut cull_on, mut aref, mut bound, mut front, mut chunk) = (None, f32::NAN, None, None, None);
@@ -938,6 +984,12 @@ impl ZoneGpu {
                                 glUseProgram(want.id);
                                 prog = want;
                                 aref = f32::NAN;
+                            }
+                            let a = if area_light[p.area as usize].is_some() { p.area } else { 0 };
+                            let slot = (prog.id == lamp.id) as usize;
+                            if lit_for[slot] != a {
+                                Programs::light(prog, area_light[a as usize].unwrap_or(atmos));
+                                lit_for[slot] = a;
                             }
                             glUniformMatrix4fv(prog.mvp, 1, GL_FALSE, mvp.to_cols_array().as_ptr());
                             glUniformMatrix4fv(prog.nmat, 1, GL_FALSE, nmat.to_cols_array().as_ptr());
@@ -1022,7 +1074,7 @@ fn merge_scenery(
 ) {
     let t = std::time::Instant::now();
     // Members by (square, own draw distance bits).
-    let mut squares: HashMap<(i32, i32, i32, u32), Vec<usize>> = HashMap::new();
+    let mut squares: HashMap<(i32, i32, i32, u32, u8), Vec<usize>> = HashMap::new();
     for (k, p) in placed.iter().enumerate() {
         if p.door != 0 || p.link != 0 || p.rec == u32::MAX || p.radius <= 0.0 || p.radius > MERGE_RADIUS {
             continue;
@@ -1040,7 +1092,7 @@ fn merge_scenery(
         }
         let c = (p.center / MERGE_CELL).floor();
         let own = p.own_dist.map_or(u32::MAX, f32::to_bits);
-        squares.entry((c.x as i32, c.y as i32, c.z as i32, own)).or_default().push(k);
+        squares.entry((c.x as i32, c.y as i32, c.z as i32, own, p.area)).or_default().push(k);
     }
     // Each square's draws saved and bytes; the best per byte first, under the cap.
     let mut plan: Vec<(f64, usize, Vec<usize>)> = squares
@@ -1165,6 +1217,7 @@ fn merge_scenery(
             rec: first.rec,
             lights: [0; 4],
             recs: members.iter().map(|&k| placed[k].rec).collect(),
+            area: first.area,
         };
         placed.push(group);
         origins.push(((olo + ohi) / 2.0, (ohi - olo).length() / 2.0));

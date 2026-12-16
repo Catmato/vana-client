@@ -277,6 +277,11 @@ fn set_setting(w: &mut World, name: &str, v: &Value) {
             CHAR_CAP.store(num.unwrap_or(0), Relaxed);
             log::info!("characters drawn: {}", num.unwrap_or(0));
         }
+        // VITA-DEBUG: area environments' light on scenery (A/B).
+        "arealight" => {
+            crate::render::zone::AREA_LIGHT.store(on, Relaxed);
+            log::info!("area light {}", if on { "on" } else { "off" });
+        }
         "scenemerge" => {
             crate::render::zone::MERGE.store(on, Relaxed);
             log::info!("scenery merge {}", if on { "on" } else { "off" });

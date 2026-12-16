@@ -358,7 +358,7 @@ impl Ships {
         let pose = |_: u32, _: usize| None;
         for s in self.ships.values().filter(|s| s.shown) {
             let Some(gpu) = &s.gpu else { continue };
-            let d = gpu.draw(progs, vp, eye, None, 0, &pose, atmos, points, Some(s.matrix));
+            let d = gpu.draw(progs, vp, eye, None, 0, &pose, atmos, points, Some(s.matrix), &Default::default());
             (drawn.draws, drawn.tris) = (drawn.draws + d.draws, drawn.tris + d.tris);
         }
     }
