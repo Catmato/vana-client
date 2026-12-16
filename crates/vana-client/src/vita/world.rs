@@ -8508,9 +8508,11 @@ impl World {
         let to_screen = |p: Vec3| to_screen(vp, p, 1.1);
         // An event's fade (scheduler ops 0x0f / 0x51, vita/cutscene.rs): the scene darkened by the colour multiply,
         // drawn as black over it before the HUD. A multiply above 1 (brightening) and colour tints are not drawn yet.
-        if !self.stage.plain() {
+        // A done event held for its scene swap home (World.event_ending) keeps the screen black: the camera is ours
+        // again, but the cutscene's area is still the one drawn.
+        if !self.stage.plain() || self.event_ending {
             let m = self.stage.multiply();
-            let dark = 1.0 - ((m[0] + m[1] + m[2]) / 3.0).clamp(0.0, 1.0);
+            let dark = if self.event_ending { 1.0 } else { 1.0 - ((m[0] + m[1] + m[2]) / 3.0).clamp(0.0, 1.0) };
             if dark > 0.0 {
                 hud.rect(0.0, 0.0, sw, sh, [0, 0, 0, (dark * 255.0).round() as u8]);
             }
@@ -8518,7 +8520,7 @@ impl World {
 
         // A cutscene (an event holding the camera): the world's windows and plates go, as retail's; the event's own
         // window and the chat log stay.
-        let cut = self.event.is_some() && !self.stage.camera_free;
+        let cut = self.event.is_some() && (!self.stage.camera_free || self.event_ending);
         // Name plates: characters near and in sight (the zone's collision between the camera and the head hides
         // them), the far ones first so the near ones are on top; the target's comes last, whatever its distance.
         let zone = self.zone.as_ref();
@@ -8803,7 +8805,7 @@ impl World {
         }
         // Our status icons, top left under the area name: 13 a row 34 px apart, 24 px, the time left under each (client/buffs.rs;
         // the last 15 s blink, as the modern panel's).
-        let hidden = self.event.is_some() && self.stage.buffs_hidden;
+        let hidden = self.event.is_some() && (self.stage.buffs_hidden || self.event_ending);
         let list = if hidden { Vec::new() } else { self.status_icons() };
         for (k, &(id, left)) in list.iter().enumerate() {
             if !hud.has_icon(id)
