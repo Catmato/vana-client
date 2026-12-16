@@ -704,6 +704,9 @@ struct Anim {
     fx: Vec<[u8; 4]>,
     /// Op 0xac's death pick (combat.rs death_scheduler: `dead`, `1ead`..`3ead`).
     death_pick: u8,
+    /// The event scheduler playing (op 0x53 waits on it by name), and op 0x6b's standing motion.
+    event: Option<String>,
+    idle: Option<&'static str>,
 }
 
 /// One hit of a melee round: its record's (kind, animation) for the hand, its battle lines, and its target with the
@@ -767,6 +770,24 @@ enum OnceKind {
     Sheathe,
     /// A cast's pose (`ma0`...): looped and held until the cast finishes or is interrupted (Anim::end_cast).
     Cast,
+    /// An event's motion (ops 0x2c / 0x5b / 0x66, or an event scheduler's op 0x05): dropped at the event's end.
+    Event,
+}
+
+/// An event motion's loop (op 0x05 count 0): held until another motion, op 0x28 or the event's end replaces it.
+const EVENT_LOOP: f32 = f32::MAX;
+
+/// An event's idle motion name (op 0x6b) as Anim's `&'static str`: each distinct name kept once for the run.
+fn event_name(s: &str) -> &'static str {
+    use std::sync::{Mutex, OnceLock};
+    static NAMES: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    let mut names = NAMES.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(n) = names.get(s) {
+        return n;
+    }
+    let n: &'static str = Box::leak(s.to_string().into_boxed_str());
+    names.insert(n);
+    n
 }
 
 /// A cast pose's longest hold, when no finish comes (combat.rs's 1800-tick action safety).
@@ -901,6 +922,21 @@ fn once_frames<'m>(m: &'m Model, set: Option<&'m MotionSet>, o: &Once) -> Option
     })
 }
 
+/// An event motion's one-shots: `count` plays (0: one looped, held until replaced).
+fn event_steps(m: &Model, set: Option<&MotionSet>, x: &dat::sched::Motion) -> VecDeque<Once> {
+    if own_chunks(m, set, &x.name).is_empty() {
+        return VecDeque::new();
+    }
+    let one = || Once::op(m, set, x, OnceKind::Event);
+    if x.count == 0 {
+        let mut o = one();
+        o.hold = Some(EVENT_LOOP);
+        VecDeque::from([o])
+    } else {
+        (0..x.count).map(|_| one()).collect()
+    }
+}
+
 /// Op 0x05's rate: the motion's frames stretched over its op's ticks.
 fn op_rate(m: &Model, set: Option<&MotionSet>, motion: &dat::sched::Motion) -> f32 {
     match m.chunks_with(set, &motion.name).into_iter().next() {
@@ -961,7 +997,11 @@ impl Anim {
             self.name = "";
         }
         if src.is_none() {
-            let (name, rate) = crate::motion::choose(&m.ch.motions, motion.status, self.ratio);
+            let (mut name, mut rate) = crate::motion::choose(&m.ch.motions, motion.status, self.ratio);
+            // Op 0x6b: the event's standing motion in place of the status one.
+            if let Some(i) = self.idle.filter(|i| name == m.ch.motions.idle && !m.chunks_with(set, i).is_empty()) {
+                (name, rate) = (i, 1.0);
+            }
             if name != self.name {
                 self.name = name;
                 self.phase = 0.0;
@@ -1184,6 +1224,58 @@ impl Anim {
                 true
             }
             _ => false,
+        }
+    }
+
+    /// An event motion op's scheduler `name` (FUN_100b4c20 / FUN_100b5210: model vtable +0x298): its motions, op 0x03
+    /// calls followed, one after another at their ops' rates; a count-0 motion loops until replaced, a counted one
+    /// plays that many times. Returns the motions found.
+    fn play_event(&mut self, m: &Model, set: Option<&MotionSet>, name: &str) -> usize {
+        let motions = sched_motions(m, set, name);
+        let mut steps = VecDeque::new();
+        for x in &motions {
+            steps.extend(event_steps(m, set, x));
+        }
+        if steps.is_empty() {
+            return 0;
+        }
+        self.queue = steps;
+        self.once = self.queue.pop_front();
+        self.name = "";
+        self.event = Some(name.to_string());
+        motions.len()
+    }
+
+    /// An event scheduler's op 0x05 on this actor (fx motions; client/actmotion.rs play_op): it plays now, over what
+    /// played; None (op 0x28) goes back to the standing motion.
+    fn play_event_op(&mut self, m: &Model, set: Option<&MotionSet>, x: Option<&dat::sched::Motion>) {
+        self.queue.retain(|o| o.kind != OnceKind::Event);
+        if self.once.as_ref().is_some_and(|o| o.kind == OnceKind::Event) {
+            self.once = self.queue.pop_front();
+        }
+        let Some(x) = x else { return };
+        let mut steps = event_steps(m, set, x);
+        if let Some(first) = steps.pop_front() {
+            self.queue = steps.into_iter().chain(std::mem::take(&mut self.queue)).collect();
+            self.once = Some(first);
+            self.name = "";
+        }
+    }
+
+    /// The event scheduler is loading or still playing: an event one-shot that isn't a loop.
+    fn event_busy(&self) -> bool {
+        self.once.iter().chain(self.queue.iter()).any(|o| o.kind == OnceKind::Event && o.hold.is_none())
+    }
+
+    /// The event's motions end (op 0x5f 2 / 0xc1, the event's end): the standing motion again.
+    fn end_event(&mut self, idle_too: bool) {
+        self.queue.retain(|o| o.kind != OnceKind::Event);
+        if self.once.as_ref().is_some_and(|o| o.kind == OnceKind::Event) {
+            self.once = self.queue.pop_front();
+        }
+        self.event = None;
+        if idle_too {
+            self.idle = None;
         }
     }
 
@@ -1878,6 +1970,9 @@ fn heap_room(need: f64) -> bool {
     used + need + 8.0 <= sys::_newlib_heap_size_user as f64 / 1048576.0
 }
 
+/// How long an event motion waits for its actor's model and motion files before it is skipped.
+const EVENT_MOTION_WAIT: Duration = Duration::from_secs(10);
+
 /// Heap an event area loaded beside the scene in use needs (else it is read after the scene is freed).
 const AREA_ROOM_MIB: f64 = 48.0;
 
@@ -2344,6 +2439,7 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         stage: Default::default(),
         area_loading: None,
         event_ending: false,
+        event_sets: HashMap::new(),
         event_pending: None,
         event_wait: None,
         event_files: HashMap::new(),
@@ -3015,6 +3111,9 @@ struct World {
     area_loading: Option<(u16, Receiver<Result<AreaParts>>)>,
     /// The event is done but held (World::run_event) while its swap back to the zone's scene loads.
     event_ending: bool,
+    /// Event motion files (ops 0x5b / 0x66) by actor: the set key (World.sets) played from instead of the battle set
+    /// while the event runs.
+    event_sets: HashMap<u32, String>,
     event_pending: Option<EventStart>,
     /// The pending event's wait for its bound actors (client/event.rs actors_ready): since when, the indexes asked
     /// for with c2s 0x016, the re-ask timer in ticks.
@@ -3781,6 +3880,8 @@ impl World {
         if std::mem::take(&mut self.event_ending) {
             self.event = None;
         }
+        // FUN_10093720: a zone load ends op 0xab 9's full weather density.
+        self.stage.weather_full = false;
         // Where the heap stands first: running out of it aborts without a word (run 012, Quicksand Caves).
         log::info!("loading zone {zone} (scene {scene_no}); {}", super::heap_line());
         let t = Instant::now();
@@ -4652,7 +4753,12 @@ impl World {
             mode
         };
         crate::render::SCENE_SCALE.store(pct, std::sync::atomic::Ordering::Relaxed);
-        let density = super::menu::level_fixed(self.weather_fx).unwrap_or(self.weather_auto.density);
+        // Op 0xab 9: the event holds the weather at full density whatever the setting.
+        let density = if self.stage.weather_full {
+            1.0
+        } else {
+            super::menu::level_fixed(self.weather_fx).unwrap_or(self.weather_auto.density)
+        };
         self.effects.weather_density = density;
         // Fewer drops at a lower density, each drawn stronger (1 / density: 75% x1.33, 60% x1.67; the user found
         // 1 / sqrt too weak), so the weather still reads while the GPU covers fewer pixels. Not the rain's mist.
@@ -4717,6 +4823,51 @@ impl World {
         }
         for name in std::mem::take(&mut self.effects.event_path_stops) {
             self.stage.stop_path(String::from_utf8_lossy(&name.to_le_bytes()).trim_end_matches('\0'));
+        }
+        // Scheduler ops 0x7c / 0x7d (client/event.rs env_op): the clock an event holds, the weather it holds or
+        // blends in. Outside an event the clock op is not applied (as the desktop).
+        for op in std::mem::take(&mut self.effects.env_ops) {
+            match op {
+                crate::fx::EnvOp::Clock(v) if self.event.is_some() => {
+                    self.stage.clock = Some(((v % 0x4f_1a00) / 3600) as f32);
+                }
+                crate::fx::EnvOp::Weather { tag, blend } => {
+                    let name = String::from_utf8_lossy(&tag.to_le_bytes()).trim_end_matches('\0').to_string();
+                    let secs = blend.max(0) as f32 / 1500.0;
+                    match dat::weather::WEATHER_TAGS.iter().position(|t| *t == name) {
+                        Some(n) if self.stage.weather.is_some() => {
+                            self.stage.weather = Some(n as u16);
+                            self.stage.weather_set = true;
+                        }
+                        Some(n) => self.stage.weather_blends.push((n as u16, secs)),
+                        None => log::info!("scheduler weather {name:?}: not a weather tag"),
+                    }
+                }
+                _ => {}
+            }
+        }
+        // An event scheduler's op 0x05 / 0x28 on an actor the event binds (outside events, and for others, the
+        // Vita's own motions stand: the actions' are played by World::action_motion).
+        let motions = std::mem::take(&mut self.effects.motions);
+        if self.event.is_some() {
+            for (id, x) in motions {
+                if !self.stage.poses.contains_key(&id) {
+                    continue;
+                }
+                let look = if Some(id) == self.me.as_ref().map(|m| m.id) {
+                    self.me.as_ref().and_then(|m| m.look.clone())
+                } else {
+                    self.actors.get(&id).and_then(|a| a.look.clone())
+                };
+                let Some(model) = self.model(&look) else { continue };
+                let set = match self.event_sets.get(&id).and_then(|k| self.sets.get(k)) {
+                    Some(SetSlot::Ready(s)) => Some(s.clone()),
+                    _ => None,
+                };
+                if let Some(a) = self.anim_of(id) {
+                    a.play_event_op(&model, set.as_deref(), x.as_ref());
+                }
+            }
         }
         self.input_parts[0] += t1 - t0;
         self.input_parts[1] += t1.elapsed();
@@ -4877,7 +5028,6 @@ impl World {
         e.screen_ops.clear();
         e.event_cameras.clear();
         e.event_crosses.clear();
-        e.env_ops.clear();
         e.event_path_stops.clear();
         e.motion_sets.clear();
         e.look_holds.clear();
@@ -4908,6 +5058,14 @@ impl World {
             let (whole, part) = (ms / 2400, ms % 2400);
             (whole % 1440) as f32 + part as f32 / 2400.0
         });
+        // Ops 0x77 / 0xa9 hold the clock while the event runs; an area's `@ini` op 0xc0 fixes its lighting's time
+        // (client/mod.rs world_lighting).
+        if let Some(m) = self.stage.clock.filter(|_| self.event.is_some()) {
+            return m;
+        }
+        if let Some(v) = self.effects.zone_clock {
+            return (v % 5_184_000) as f32 / 3600.0;
+        }
         (server + self.time_offset.unwrap_or(0.0)) % 1440.0
     }
 
@@ -5015,7 +5173,7 @@ impl World {
     }
 
     fn shown_weather(&self) -> u16 {
-        self.forced_weather.unwrap_or(self.weather)
+        self.stage.weather.filter(|_| self.event.is_some()).or(self.forced_weather).unwrap_or(self.weather)
     }
 
     /// c2s 0x01A on ourselves, action 0x0D, StatusId 0 accept / 1 decline (client/mod.rs send_menu_answer).
@@ -6349,6 +6507,11 @@ impl World {
                 sets.insert(id, s);
             }
         }
+        for (id, key) in &self.event_sets {
+            if let Some(SetSlot::Ready(s)) = self.sets.get(key) {
+                sets.insert(*id, s.clone());
+            }
+        }
         let planes = render::frustum(vp);
         let (mut draws, mut n) = (0, 0);
         let mut feet_at: Vec<Foot> = Vec::new();
@@ -7608,6 +7771,8 @@ impl World {
         if let Some(area) = self.stage.area_want.take() {
             self.switch_area(area);
         }
+        self.event_motions();
+        self.event_weather();
         for c in sends {
             let _ = self.net.commands.send(c);
         }
@@ -7622,6 +7787,25 @@ impl World {
             self.stage.poses.clear();
             self.stage.snap.clear();
             self.stage.buffs_hidden = false;
+            // FUN_100ac9c0: event motions and their files go, the clock runs again; op 0x77's weather without its
+            // 0x78 goes with the event (client/event.rs finish).
+            self.stage.motions.clear();
+            self.stage.motion_busy.clear();
+            self.event_sets.clear();
+            // Their motion sets are freed with them (an event's files are rarely wanted again soon).
+            let before = self.sets.len();
+            self.sets.retain(|k, _| !k.starts_with("evt:"));
+            if self.sets.len() < before {
+                log::info!("event motion sets freed: {}; {}", before - self.sets.len(), super::heap_line());
+            }
+            let me = self.me.as_mut().map(|m| &mut m.anim);
+            for a in self.actors.values_mut().map(|a| &mut a.anim).chain(me) {
+                a.end_event(true);
+            }
+            self.stage.clock = None;
+            if self.stage.weather.take().is_some() {
+                self.effects.set_weather(dat::weather::weather_tag(self.shown_weather()), 0.0);
+            }
             if let Some(me) = self.me.as_mut() {
                 me.staged = None;
             }
@@ -7636,6 +7820,153 @@ impl World {
             }
         } else {
             self.event = Some(e);
+        }
+    }
+
+    /// The event's motion ops on their actors (Stage.motions / idles / motion_stops), then which actors still play or
+    /// wait for one (Stage.motion_busy: op 0x53). A motion waits for its actor's model and motion files, at most
+    /// EVENT_MOTION_WAIT.
+    fn event_motions(&mut self) {
+        let mut wait = Vec::new();
+        for m in std::mem::take(&mut self.stage.motions) {
+            if self.start_event_motion(&m) {
+                continue;
+            }
+            if m.since.elapsed() < EVENT_MOTION_WAIT {
+                wait.push(m);
+            } else {
+                log::warn!("event motion {:#x} {:?}: its model or files never came; skipped", m.id, m.name);
+            }
+        }
+        self.stage.motions = wait;
+        for (id, name) in std::mem::take(&mut self.stage.idles) {
+            if let Some(a) = self.anim_of(id) {
+                a.end_event(false);
+                a.idle = Some(event_name(&name));
+            }
+        }
+        for id in std::mem::take(&mut self.stage.motion_stops) {
+            if let Some(a) = self.anim_of(id) {
+                a.end_event(false);
+            }
+            self.event_sets.remove(&id);
+        }
+        let mut busy: HashMap<u32, String> = self.stage.motions.iter().map(|m| (m.id, m.name.clone())).collect();
+        let me = self.me.as_ref().map(|m| (m.id, &m.anim));
+        for (id, a) in self.actors.iter().map(|(id, a)| (*id, &a.anim)).chain(me) {
+            if let Some(n) = a.event.as_ref().filter(|_| a.event_busy()) {
+                busy.insert(id, n.clone());
+            }
+        }
+        self.stage.motion_busy = busy;
+    }
+
+    /// One event motion op: true once it is done with (played, only loaded, or impossible), false to try again.
+    fn start_event_motion(&mut self, m: &super::cutscene::EvMotion) -> bool {
+        let my_id = self.my_id();
+        let look = if m.id == my_id {
+            self.me.as_ref().map(|x| x.look.clone())
+        } else {
+            self.actors.get(&m.id).map(|a| a.look.clone())
+        };
+        let Some(look) = look else { return true };
+        // A door: the zone file's scheduler of that name on it (client/event.rs: `open` / `clos` swing it, its state
+        // and box left as they were).
+        if m.op == 0x2c
+            && !m.name.is_empty()
+            && let Some(door) = self.actors.get(&m.id).filter(|a| a.door_state.is_some()).map(|a| a.door)
+        {
+            let now = self.ticks();
+            if let Some(z) = &self.zone
+                && !self.swings.play(&z.scripts, door, &m.name, now)
+            {
+                log::info!("event motion: door {door:#x} has no {:?} scheduler", m.name);
+            }
+            return true;
+        }
+        let Some(model) = self.model(&look) else { return false };
+        // client/event.rs motion_files: 0x5b's bank-0 file for an NPC, 0x66's bank-1 files (and skirt) for a PC look.
+        let files = match m.op {
+            0x5b if m.id >> 24 != 0 => vec![dat::motionfile::bank0_file(m.file)],
+            0x66 => model.ch.pc.as_ref().map_or(Vec::new(), |p| dat::motionfile::bank1_files(m.file, p.skirt)),
+            _ => Vec::new(),
+        };
+        let key = if files.is_empty() {
+            self.event_sets.get(&m.id).cloned()
+        } else {
+            let key = format!("evt:{files:?}");
+            match self.sets.get(&key) {
+                Some(SetSlot::Loading) => return false,
+                Some(_) => {}
+                None => {
+                    self.sets.insert(key.clone(), SetSlot::Loading);
+                    let _ = self.loader.tx.send((key, Job::Motions(files)));
+                    return false;
+                }
+            }
+            self.event_sets.insert(m.id, key.clone());
+            Some(key)
+        };
+        let set = match key.and_then(|k| self.sets.get(&k)) {
+            Some(SetSlot::Ready(s)) => Some(s.clone()),
+            _ => None,
+        };
+        if m.name.is_empty() {
+            return true;
+        }
+        let Some(a) = self.anim_of(m.id) else { return true };
+        let n = a.play_event(&model, set.as_deref(), &m.name);
+        if n > 0
+            && let Ok(f) = <[u8; 4]>::try_from(m.name.as_bytes())
+        {
+            // Its sounds and particles through the effects (their motions are ours).
+            a.fx.push(f);
+        }
+        log::info!(
+            "event motion {:#x}: {:?} plays {n} motion(s){}",
+            m.id,
+            m.name,
+            if set.is_some() { " (event files)" } else { "" }
+        );
+        true
+    }
+
+    /// An actor's (or our) motion state.
+    fn anim_of(&mut self, id: u32) -> Option<&mut Anim> {
+        if self.me.as_ref().is_some_and(|m| m.id == id) {
+            return self.me.as_mut().map(|m| &mut m.anim);
+        }
+        self.actors.get_mut(&id).map(|a| &mut a.anim)
+    }
+
+    /// The event's clock and weather ops (client/event.rs 0x77 / 0x78 / 0xae 0, scheduler 0x7c / 0x7d) on the
+    /// weather and its effects.
+    fn event_weather(&mut self) {
+        if std::mem::take(&mut self.stage.weather_set)
+            && let Some(wt) = self.stage.weather
+        {
+            log::info!("event weather {wt} held (op 0x77)");
+            self.effects.set_weather(dat::weather::weather_tag(wt), 0.0);
+        }
+        if std::mem::take(&mut self.stage.weather_back) {
+            let wt = self.weather;
+            let off = self.weather_chain.last().is_some_and(|c| c.0 != wt);
+            if off {
+                self.weather_chain = vec![(wt, Instant::now(), 0.0)];
+            }
+            if self.stage.weather.take().is_some() || off {
+                self.effects.set_weather(dat::weather::weather_tag(self.shown_weather()), 0.0);
+            }
+        }
+        for (wt, secs) in std::mem::take(&mut self.stage.weather_blends) {
+            log::info!("event weather {wt} over {secs:.1} s");
+            if self.weather_chain.last().is_none_or(|c| c.0 != wt) {
+                if secs <= 0.0 {
+                    self.weather_chain.clear();
+                }
+                self.weather_chain.push((wt, Instant::now(), secs));
+            }
+            self.effects.set_weather(dat::weather::weather_tag(wt), secs);
         }
     }
 

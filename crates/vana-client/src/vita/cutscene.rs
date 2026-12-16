@@ -211,6 +211,26 @@ pub struct Stage {
     pub volumes: Vec<(i32, f32, f32)>,
     /// The music is changing (op 0x9a waits on it), from the sound each frame.
     pub music_changing: bool,
+    /// Ops 0x77 / 0xa9 (and scheduler op 0x7d): the clock held at this minute while the event runs; 0x78 / 0xc9 let
+    /// it run again (client/event.rs HeldClock; the day the ops also hold is not used here).
+    pub clock: Option<f32>,
+    /// Op 0x77's weather, in force while the event runs (client/event.rs st.weather); `weather_set` asks the world to
+    /// switch the effects to it at once, `weather_back` (op 0x78) to the server's.
+    pub weather: Option<u16>,
+    pub weather_set: bool,
+    pub weather_back: bool,
+    /// Op 0xae 0 (and scheduler op 0x7c without a held weather): weather blended in over seconds, kept after the end.
+    pub weather_blends: Vec<(u16, f32)>,
+    /// Op 0xab 9 / 10: the weather density held at full whatever the setting (until the next zone load).
+    pub weather_full: bool,
+    /// Event motions for the world to play (ops 0x2c / 0x5b / 0x66: World::event_motions), the actor's latest only.
+    pub motions: Vec<EvMotion>,
+    /// Op 0x6b: an actor's standing motion while the event runs.
+    pub idles: Vec<(u32, String)>,
+    /// Op 0x5f 2 / 0xc1: an actor's event motion stops and its files go.
+    pub motion_stops: Vec<u32>,
+    /// Filled by the world each frame: actors whose event scheduler `name` is loading or still playing (op 0x53).
+    pub motion_busy: HashMap<u32, String>,
     /// Op 0x46 sub 1: the status icons hidden until the event ends.
     pub buffs_hidden: bool,
     /// Bound actors' drawn bodies, by world id (ours by our id).
@@ -225,6 +245,17 @@ pub struct Stage {
     /// The camera drawn last frame and our follow camera now (the paths' bit-19 / bit-20 ends).
     pub last: Option<Cam>,
     pub follow: Option<Key>,
+}
+
+/// An event motion op (client/event.rs Effect::Motion): `name` from the actor's schedulers once `files` (bank 0 / 1
+/// motion files: dat::motionfile) are in; an empty name only loads them.
+#[derive(Clone, Debug)]
+pub struct EvMotion {
+    pub id: u32,
+    pub op: u8,
+    pub file: i32,
+    pub name: String,
+    pub since: std::time::Instant,
 }
 
 impl Default for Stage {
@@ -247,6 +278,16 @@ impl Default for Stage {
             music_restart: false,
             volumes: Vec::new(),
             music_changing: false,
+            clock: None,
+            weather: None,
+            weather_set: false,
+            weather_back: false,
+            weather_blends: Vec::new(),
+            weather_full: false,
+            motions: Vec::new(),
+            idles: Vec::new(),
+            motion_stops: Vec::new(),
+            motion_busy: HashMap::new(),
             buffs_hidden: false,
             poses: HashMap::new(),
             snap: HashSet::new(),

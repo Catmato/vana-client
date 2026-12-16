@@ -3,7 +3,7 @@
 //! camera paths and fades, the bound actors' bodies). What is not done yet (event motions, actor fades and hiding,
 //! the crossfade) is logged and let pass, so the script carries on and the server hears its end.
 
-use super::cutscene::Stage;
+use super::cutscene::{EvMotion, Stage};
 use crate::client::net::{EventStart, NetCommand};
 use crate::dat::DatIndex;
 use crate::dat::dialog::Dialog;
@@ -70,6 +70,14 @@ struct VitaHost<'a> {
     stage: &'a mut Stage,
 }
 
+/// An op's integer operand `i`.
+fn int(args: &[event_vm::Arg], i: usize) -> Option<i32> {
+    match args.get(i) {
+        Some(event_vm::Arg::Int(v)) => Some(*v),
+        _ => None,
+    }
+}
+
 impl VitaHost<'_> {
     /// The VM's actor id as the world's (PLAYER is us).
     fn wid(&self, a: u32) -> u32 {
@@ -87,6 +95,18 @@ impl Host for VitaHost<'_> {
             Busy::Scheduler { file, tag, actor, target } => self.stage.running(*file, tag, *actor, *target),
             Busy::Op { op: 0x34 | 0x35, .. } => self.stage.area_busy || self.stage.area_want.is_some(),
             Busy::Op { op: 0x9a, .. } => self.stage.music_changing,
+            // FUN_100b5210: the motion's files still load (the world starts it once they are in).
+            Busy::MotionLoad { actor, .. } => {
+                let id = self.wid(*actor);
+                self.stage.motions.iter().any(|m| m.id == id)
+            }
+            // FUN_10084d40 (op 0x53): the scheduler of that name still waits or plays on the actor.
+            Busy::Playing { actor, name } => {
+                let id = self.wid(*actor);
+                let n = name.trim_end_matches('?');
+                self.stage.motions.iter().any(|m| m.id == id && m.name == *name)
+                    || self.stage.motion_busy.get(&id).is_some_and(|b| b == name || (n.len() < 4 && b.starts_with(n)))
+            }
             _ => false,
         }
     }
@@ -138,6 +158,56 @@ impl Host for VitaHost<'_> {
                 }
             }
             Effect::Volume { mask, level, ticks } => self.stage.volumes.push((mask, level, ticks)),
+            // FUN_100b8710: the hour val@1 held (minute 0); weather val@3 at once, also with hour 0xff.
+            Effect::Op { op: 0x77, args, .. } => {
+                if let (Some(h), Some(wt)) = (int(&args, 0), int(&args, 1)) {
+                    if h != 0xff {
+                        self.stage.clock = Some(h as f32 * 60.0);
+                    }
+                    if wt != 0xff {
+                        self.stage.weather = Some(wt as u16);
+                        self.stage.weather_set = true;
+                    }
+                }
+            }
+            // FUN_100bab50: a day held at 00:30.
+            Effect::Op { op: 0xa9, .. } => self.stage.clock = Some(30.0),
+            // FUN_100b87e0: the clock runs again; 0x78 (FUN_100b87b0) also brings back the server's weather.
+            Effect::Op { op: op @ (0x78 | 0xc9), .. } => {
+                self.stage.clock = None;
+                if op == 0x78 {
+                    self.stage.weather_back = true;
+                }
+            }
+            // FUN_100bb620 sub 0: weather val@2 blended in over val@4 / 25 s; kept after the event.
+            Effect::Op { op: 0xae, sub: Some(0), args, .. } => {
+                if let (Some(wt), Some(t)) = (int(&args, 0), int(&args, 1)) {
+                    self.stage.weather_blends.push((wt as u16, t.max(0) as f32 / 25.0));
+                }
+            }
+            // FUN_100bac90 9 / 10: the weather density held at 1.0.
+            Effect::Op { op: 0xab, sub: Some(s @ (9 | 10)), .. } => self.stage.weather_full = s == 9,
+            // Ops 0x2c / 0x5b / 0x66 (FUN_100b4c20 / FUN_100b5210): a scheduler of the actor's, after its motion files.
+            // A new one replaces one still waiting (the actor's pending slot).
+            Effect::Motion { op, actor, file, name, .. } => {
+                let id = self.wid(actor);
+                let name = if name == "xxxx" { String::new() } else { name.trim_matches('\0').to_string() };
+                log::info!("event motion {op:#x}: {id:#x} {name:?} (file {file})");
+                self.stage.motions.retain(|m| m.id != id);
+                self.stage.motions.push(EvMotion { id, op, file, name, since: std::time::Instant::now() });
+            }
+            // Op 0x6b (FUN_100b53b0): the standing motion's name while the event runs; the motion playing is cut.
+            Effect::IdleMotion { actor, name } => {
+                let id = self.wid(actor);
+                self.stage.idles.push((id, name));
+            }
+            // FUN_100b5510 (0x5f sub 2; 0xc1): the actor's event scheduler stops, its event motion files go.
+            Effect::Op { op: op @ (0x5f | 0xc1), sub, args, .. } if op == 0xc1 || sub == Some(2) => {
+                if let Some(event_vm::Arg::Actor(a)) = args.get(if op == 0xc1 { 0 } else { 1 }) {
+                    let id = self.wid(*a);
+                    self.stage.motion_stops.push(id);
+                }
+            }
             Effect::HideBuffs => self.stage.buffs_hidden = true,
             Effect::Position { op: 0x36 | 0x37, actor, .. } => {
                 let id = self.wid(actor);
