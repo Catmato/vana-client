@@ -6,14 +6,14 @@
 //! Milestone 2 adds zoning through the zone lines (the server moves us; the old zone and looks are dropped, the new
 //! zone loaded) and a HUD in the game's own font: the zone's name, our name / job / HP / MP / TP, and name plates.
 //!
-//! Milestone 3 adds targeting (D-pad right / left, R / L before build 043, cycle through what is in view, nearest first; the target goes to the server in
-//! 0x015, CROSS checks it) with a target panel, and the chat log: chat, system and battle messages in the game's own
+//! Milestone 3 adds targeting (D-pad right / left cycle through what is in view, nearest first; the target goes to
+//! the server in 0x015) with a target panel, and the chat log: chat, system and battle messages in the game's own
 //! text and colours (dat/battle.rs).
 //!
 //! Milestone 4 adds talking to NPCs and doors (CROSS on the target, c2s 0x01A): the server's event scripts run on
 //! the shared VM (vita/event.rs) with a dialogue window and choices; doors' boxes open in the collision as their
 //! state changes and swing (vita/doors.rs); the server's zone lines (0x036 and friends) go to the log. Building
-//! interiors (sub-areas) load as we walk in; the Mog House is its own scene with its door's exit menu. The START
+//! interiors (sub-areas) load as we walk in; the Mog House is its own scene with its door's exit menu. The debug
 //! menu (vita/menu.rs) types lines through the system keyboard: chat, emotes, and the server's GM commands.
 //!
 //! Milestone 5, combat: engaging, melee swings with their lines held to the hit, draw / sheathe, hit reactions
@@ -21,6 +21,12 @@
 //! motions from their effect files (World::action_motion), our status icons with their timers and the effects that
 //! stop our movement, and the retail action menu (vita/actions.rs). An FPS counter sits top right; a scripted run
 //! (vita/autotest.rs) drives the pad for unattended tests.
+//!
+//! Since then: retail's main menu (Status, Equipment, Items, Key Items, Config...) with item descriptions; draw
+//! distance, fog, sun / ambient / point lights and the sky dome (update_atmos, vita/lamps.rs); weather and effects
+//! (render/vita/effects.rs on the shared fx/) with their quarter-resolution layers, wall check and Auto levels;
+//! music and sounds (audio/); ships (vita/ships.rs); name plates with their icons; first person and the test
+//! spots; Lua scripts and the remote control for test runs (vita/script.rs, vita/remote.rs).
 
 use super::Settings;
 use super::chat::Log;
@@ -3455,7 +3461,7 @@ impl World {
                 self.ability_recast =
                     timers.iter().filter(|t| t.1 > 0).map(|t| (t.0, now + Duration::from_secs(t.1 as u64))).collect();
             }
-            // s2c 0x058: the server's pick of our next target while engaged (target.rs on_assist, simplified: it becomes
+            // s2c 0x058: the server's pick of our next target while engaged (client/target.rs assist, simplified: it becomes
             // the target and the battle target).
             NetEvent::Assist { player, target } if player == self.my_id() && self.engaged() => {
                 log::info!("0x058 assist: {target:#x}");

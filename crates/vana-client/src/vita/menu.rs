@@ -1,5 +1,8 @@
-//! The START menu: typing a line (the system keyboard), lines sent before, GM commands (LSB's
-//! server/scripts/commands, sent as say lines starting with '!'), warps, the home point, /logout, and the raise offer.
+//! The START menu: retail's main menu (Commands / Social pages: Status, Equipment, Magic, Items, Abilities, Key
+//! Items, Config, Communication, Current Time, Log out) and its first row, the debug menu: typing a line (the
+//! system keyboard), lines sent before, GM commands (LSB's server/scripts/commands, sent as say lines starting with
+//! '!'), warps, test spots, scripts, forced weather / time, test settings, the home point, /logout, and the raise
+//! offer.
 
 /// The zones the warp page offers (`!zone <id>`): towns with interiors, big outdoor zones (memory), the caves that once
 /// ran the heap out (run 012), the budget pass's heavy ones (the most collision, the biggest crowds; user request
@@ -45,9 +48,9 @@ pub enum Page {
     /// Retail's main menu (START): page 1 the commands, page 2 the rest (FUN_10140400 / FUN_1014e7b0's children).
     Commands,
     Social,
-    /// Status (persona / statcom2): drawn as a panel, its rows are lines (World::draw_status).
+    /// Status (persona / statcom2): drawn as a panel, its rows are lines (World::status_lines, World::draw_menu).
     Status,
-    /// Config: the Vita's own settings (weather effects, quarter resolution, volumes).
+    /// Config: the Vita's own settings (setting_rows: weather effects, near effects, scene resolution, volumes).
     Config,
     /// Items (the inventory), Equipment (the 16 slots), what can go in one slot, Key Items: rows built by the world.
     Items,
@@ -200,7 +203,8 @@ pub fn usable(item: &Item) -> bool {
     !matches!(item, Item::NotYet(_) | Item::Line)
 }
 
-/// The rows Config and the debug menu share: weather effects, quarter resolution, volumes.
+/// The rows Config and the debug menu share: weather effects, near effects at quarter resolution, scene resolution,
+/// volumes.
 fn setting_rows(c: &Ctx, v: &mut Vec<(String, Item)>) {
     let lvl = (c.weather_fx as usize).min(WEATHER_LEVELS.len() - 1);
     v.push((

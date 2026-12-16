@@ -81,9 +81,10 @@ Party, trade, search, linkshells, synthesis, the map, missions and quests menus,
 creation, cutscene staging (event dialogue shows, actors are not moved), some effect kinds (distortion, rings,
 flares, morphs). Long zone loads (a few seconds, up to ~12 in the biggest zones) freeze the screen while they run.
 
-Performance: 60 fps in most towns and fields on a PS TV. Places heavy with effects (Sea Serpent Grotto, the
-ferries with pirates, Windurst Waters' fountains) run at 30-45 fps; large translucent effects right in front of
-the camera (Pso'Xja's haze) can halve the frame rate while they fill the screen.
+Performance: 60 fps in most towns and fields on a PS TV. The slowest places are those with heavy scenery or
+effects (The Garden of Ru'Hmet, Walk of Echoes' confluxes, Al'Taieu, Western Adoulin), at roughly 25-50 fps. Large
+translucent effects right in front of the camera can still halve the frame rate while they fill the screen. The
+Config menu's "Scene resolution" (Auto by default) lowers the 3D view's resolution when the GPU falls behind.
 
 ## Reporting problems
 

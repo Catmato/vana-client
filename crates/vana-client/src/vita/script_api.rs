@@ -295,7 +295,6 @@ fn set_setting(w: &mut World, name: &str, v: &Value) {
             crate::render::zone::SHARED_BUFFERS.store(shared, Relaxed);
             log::info!("scenery buffers {}", if shared { "shared" } else { "per draw" });
         }
-        // VITA-DEBUG
         // VITA-DEBUG: the per-generator timers of the "fx instances by owner" line.
         "fxtimers" => {
             crate::fx::DBG_BY_INSTANCE.store(on, Relaxed);
@@ -344,7 +343,7 @@ fn set_setting(w: &mut World, name: &str, v: &Value) {
         "weather" => w.force_weather(text.parse().ok()),
         "time" => w.set_time(text.parse().ok()),
         _ => log::warn!(
-            "script: no setting {name:?} (weatherfx, nearlayer, glowlayer, latelayer, wallcheck, fxthreads, fxbudget, chars, scenery, lamps, fxhide, firstperson, weather, time)"
+            "script: no setting {name:?} (weatherfx, nearlayer, glowlayer, latelayer, wallcheck, fxthreads, fxbudget, chars, arealight, overlays, scenemerge, scenery, scenescale, lamps, fxhide, firstperson, weather, time)"
         ),
     }
 }

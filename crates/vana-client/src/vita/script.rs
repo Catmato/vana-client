@@ -77,12 +77,12 @@ pub enum Cmd {
     Stats,
     Spot(usize),
     Target(String),
-    /// A setting by its script name (world/script_api.rs set_setting).
+    /// A setting by its script name (vita/script_api.rs set_setting).
     Set(String, Value),
     Quit,
 }
 
-/// One frame's measurements (World fills it after the swap; World::frame_sample).
+/// One frame's measurements (world.rs run fills it after the swap while a script or the remote control runs).
 #[derive(Clone, Copy, Default)]
 pub struct Sample {
     pub ms: f32,

@@ -97,6 +97,9 @@ coroutine, so it may sleep.
 | `chars` | a character count, 0 for all |
 | `fxhide` | generator names not drawn, comma-separated (`"lt17,ml11"`), `"*"` for every effect, `""` for none |
 | `scenery` | `"shared"` / `"perdraw"` |
+| `scenemerge`, `overlays` | true / false (merged small scenery; the effect overlays laid on the scenery) |
+| `latelayer` | `"quarter"` / `"sixteenth"` (the model glow layer's size; the default is `"sixteenth"`) |
+| `scenescale` | 100, 85, 75, 67, 50, `"auto67"`, `"auto50"` (the scene's resolution in percent; the default is `"auto67"`) |
 | `weather` | a weather number / `"server"` |
 | `time` | an hour / `"server"` |
 
@@ -125,7 +128,7 @@ coroutine, so it may sleep.
 
 **Output:**
 - `test.record(name, value)` adds a JSON line `{"name": ..., "data": ...}` to `logs/run_NNN_results.jsonl`, and to
-  the run log. `tools/vftp.py run NNN` fetches it with the log.
+  the run log.
 - `test.shot()` takes a screenshot (`run_NNN_shot_N.png`) and returns its number.
 - `test.note(text)` puts a marker in the run log.
 - `test.stats()` writes the status lines now and starts their window again.

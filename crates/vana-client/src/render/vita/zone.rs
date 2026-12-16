@@ -98,7 +98,7 @@ const MERGE_CAP: usize = 12 << 20;
 
 /// The zone env's fog (dat/weather.rs Lighting: colour, start and end with the Clipping factor) and draw distance
 /// (clipping(): D, 0 = none, and K for placements' own distances), and the clear colour: the lighting step's first
-/// slice (plans/budget_and_prototypes.md). Fog by the eye depth (clip w), as D3D's table fog.
+/// slice. Fog by the eye depth (clip w), as D3D's table fog.
 #[derive(Clone, Copy)]
 pub struct Atmos {
     pub clear: [f32; 3],
