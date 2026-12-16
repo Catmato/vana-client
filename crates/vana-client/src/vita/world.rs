@@ -2587,6 +2587,17 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
             )
         };
         let tz1 = Instant::now();
+        // The event's crossfade, flash and blur (client/event.rs Screen): while an event runs, every frame is drawn
+        // offscreen and the last one kept, for a crossfade to hold.
+        let (cross, hold) = w.stage.cross();
+        let (blur, flash) = (w.stage.blur(), w.stage.flash(w.effects.flash));
+        render::set_screen_fx(render::ScreenFx {
+            keep: w.event.is_some() || blur.is_some() || flash.is_some(),
+            hold,
+            cross,
+            flash,
+            blur: blur.map(|(rgb, a, zoom, start)| render::Blur { rgb, a, zoom, start }),
+        });
         render::begin_frame(w.atmos.clear);
         let tz2 = Instant::now();
         phase(6);
@@ -4025,12 +4036,15 @@ impl World {
                 super::sys::pin("event-area", 0b110);
                 let _ = tx.send(area_parts(&index, &keys, want, at_home));
             });
-            if spawned.is_ok() {
-                self.area_loading = Some((want, rx));
-                return;
+            match spawned {
+                Ok(_) => {
+                    self.area_loading = Some((want, rx));
+                    return;
+                }
+                Err(e) => log::warn!("event area: its thread did not start: {e}"),
             }
         }
-        log::info!("event area: scene {want} read on the main thread (no heap for two scenes)");
+        log::info!("event area: scene {want} read on the main thread (no heap for two scenes, or no thread)");
         let old = self.zone.take();
         if old.as_ref().is_some_and(|z| z.sub.is_some()) {
             self.effects.drop_sub_area();
@@ -4825,8 +4839,11 @@ impl World {
         for c in std::mem::take(&mut self.effects.event_cameras) {
             self.stage.fx_camera(&self.index, &c);
         }
-        for (code, c, _zoom, ticks) in std::mem::take(&mut self.effects.screen_ops) {
-            self.stage.fx_op(code, c, ticks);
+        for (code, c, zoom, ticks) in std::mem::take(&mut self.effects.screen_ops) {
+            self.stage.fx_op(code, c, zoom, ticks);
+        }
+        for ticks in std::mem::take(&mut self.effects.event_crosses) {
+            self.stage.fx_cross(ticks);
         }
         for name in std::mem::take(&mut self.effects.event_path_stops) {
             self.stage.stop_path(String::from_utf8_lossy(&name.to_le_bytes()).trim_end_matches('\0'));
@@ -5055,7 +5072,6 @@ impl World {
         e.door_moves.clear();
         e.screen_ops.clear();
         e.event_cameras.clear();
-        e.event_crosses.clear();
         e.event_path_stops.clear();
         e.motion_sets.clear();
         e.look_holds.clear();

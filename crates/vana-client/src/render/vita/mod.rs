@@ -385,7 +385,14 @@ struct SceneTarget {
     vbo: GLuint,
     w: i32,
     h: i32,
+    /// The frame (FRAME_NO) it was last drawn into.
+    used: u32,
 }
+
+/// Frames a scene target may go unused before it is deleted (vitaGL gives each full-size framebuffer its own render
+/// target + depth buffer, from the same memory the threads' stacks need: console run 242's interiors found no room
+/// for their thread with nine kept).
+const TARGET_IDLE: u32 = 120;
 
 const SCENE_VS: &str = r#"
 void main(float2 position, float2 out vTex : TEXCOORD0, float4 out gl_Position : POSITION)
@@ -402,7 +409,77 @@ float4 main(float2 vTex : TEXCOORD0) : COLOR
 }
 "#;
 
+/// Screen effects (client/event.rs Screen, render/screenfx.rs): the crossfade's held frame (SRCALPHA /
+/// INVSRCALPHA), op 0x72's flash (SRCALPHA / ONE), op 0x0e's feedback blur (last frame, UV 1 - f .. f, x 2 RGB).
+const IMAGE_FS: &str = r#"
+uniform sampler2D tex;
+uniform float4 color;
+float4 main(float2 vTex : TEXCOORD0) : COLOR
+{
+    return float4(tex2D(tex, vTex).rgb, color.a);
+}
+"#;
+const FLASH_FS: &str = r#"
+uniform float4 color;
+float4 main(float2 vTex : TEXCOORD0) : COLOR
+{
+    return color;
+}
+"#;
+const FEEDBACK_FS: &str = r#"
+uniform sampler2D tex;
+uniform float4 color;
+uniform float zoom;
+float4 main(float2 vTex : TEXCOORD0) : COLOR
+{
+    float2 uv = (1.0f - zoom) + vTex * (2.0f * zoom - 1.0f);
+    return float4(saturate(2.0f * tex2D(tex, uv).rgb * color.rgb), color.a);
+}
+"#;
+
+/// Op 0x0e's feedback blur this frame: colour (x 2 in the shader), alpha, the UV zoom, and a count that changes when
+/// a new op restarts it (its first frame draws no feedback).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Blur {
+    pub rgb: [f32; 3],
+    pub a: f32,
+    pub zoom: f32,
+    pub start: u32,
+}
+
+/// The event's screen effects for this frame, set before finish_scene (World::frame_fx).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ScreenFx {
+    /// Every frame drawn offscreen and the last one kept (an event runs): a crossfade can hold it.
+    pub keep: bool,
+    /// A crossfade starts: the last frame is held.
+    pub hold: bool,
+    /// The held frame's alpha (remaining / total).
+    pub cross: Option<f32>,
+    pub flash: Option<[f32; 4]>,
+    pub blur: Option<Blur>,
+}
+
+struct FxProgs {
+    image: (GLuint, GLint),
+    flash: (GLuint, GLint),
+    feedback: (GLuint, GLint, GLint),
+}
+
 thread_local! {
+    static SCREEN_FX: std::cell::Cell<ScreenFx> = const { std::cell::Cell::new(ScreenFx {
+        keep: false,
+        hold: false,
+        cross: None,
+        flash: None,
+        blur: None,
+    }) };
+    /// The last frame's target and the one a crossfade holds (their framebuffers).
+    static LAST: std::cell::Cell<Option<GLuint>> = const { std::cell::Cell::new(None) };
+    static HELD: std::cell::Cell<Option<GLuint>> = const { std::cell::Cell::new(None) };
+    static FRAME_NO: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static BLUR_SEEN: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    static FX_PROGS: std::cell::RefCell<Option<Option<FxProgs>>> = const { std::cell::RefCell::new(None) };
     static SCENE: std::cell::RefCell<Vec<SceneTarget>> = const { std::cell::RefCell::new(Vec::new()) };
     /// The target this frame's scene uses (index into SCENE).
     static SCENE_CUR: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -413,45 +490,64 @@ thread_local! {
     static SCENE_FAILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// The scaled target of `w` x `h` made current (made if new); false if it can't be.
-fn scene_target(w: i32, h: i32) -> bool {
+/// The stretch program and its quad, made on first use (or by warm_up); None when they failed (logged once).
+fn scene_prog() -> Option<(GLuint, GLuint)> {
+    if SCENE_FAILED.get() {
+        return None;
+    }
+    if let Some(p) = SCENE_PROG.get() {
+        return Some(p);
+    }
+    let made = (|| -> Result<(GLuint, GLuint)> {
+        let vs = compile(GL_CG_VERTEX_SHADER_EXT, SCENE_VS, "scene scale vertex")?;
+        let fs = compile(GL_CG_FRAGMENT_SHADER_EXT, SCENE_FS, "scene scale fragment")?;
+        let prog = link(vs, fs, "scene scale", &["position"])?;
+        let quad: [f32; 12] = [-1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0];
+        let mut vbo = 0;
+        unsafe {
+            glGenBuffers(1, &mut vbo);
+            glBindBuffer(GL_ARRAY_BUFFER, vbo);
+            glBufferData(GL_ARRAY_BUFFER, 48, quad.as_ptr().cast(), GL_STATIC_DRAW);
+        }
+        Ok((prog, vbo))
+    })();
+    match made {
+        Ok(p) => {
+            SCENE_PROG.set(Some(p));
+            Some(p)
+        }
+        Err(e) => {
+            log::warn!("scene scale: {e:#}; drawing at full size");
+            SCENE_FAILED.set(true);
+            None
+        }
+    }
+}
+
+/// The scene stretch and screen effect programs compiled now (at start): compiling them when first needed stalled
+/// that frame 0.3 s (the stretch) and 0.9 s (the effects' three) on the console (run 240).
+pub fn warm_up() {
+    let t = std::time::Instant::now();
+    let ok = scene_prog().is_some() && fx_progs(|_| ()).is_some();
+    log::info!(
+        "screen programs compiled in {:.0} ms{}",
+        t.elapsed().as_secs_f32() * 1000.0,
+        if ok { "" } else { " (some failed)" }
+    );
+}
+
+/// A `w` x `h` target made current (made if new), not one in `avoid` (the kept and held frames); false if it can't be.
+fn scene_target(w: i32, h: i32, avoid: [Option<GLuint>; 2]) -> bool {
     if SCENE_FAILED.get() {
         return false;
     }
     SCENE.with_borrow_mut(|t| {
-        if let Some(i) = t.iter().position(|t| t.w == w && t.h == h) {
+        if let Some(i) = (0..t.len()).find(|&i| t[i].w == w && t[i].h == h && !avoid.contains(&Some(t[i].fbo))) {
+            t[i].used = FRAME_NO.get();
             SCENE_CUR.set(i);
             return true;
         }
-        let (prog, vbo) = match SCENE_PROG.get() {
-            Some(p) => p,
-            None => {
-                let made = (|| -> Result<(GLuint, GLuint)> {
-                    let vs = compile(GL_CG_VERTEX_SHADER_EXT, SCENE_VS, "scene scale vertex")?;
-                    let fs = compile(GL_CG_FRAGMENT_SHADER_EXT, SCENE_FS, "scene scale fragment")?;
-                    let prog = link(vs, fs, "scene scale", &["position"])?;
-                    let quad: [f32; 12] = [-1.0, -1.0, 1.0, -1.0, 1.0, 1.0, -1.0, -1.0, 1.0, 1.0, -1.0, 1.0];
-                    let mut vbo = 0;
-                    unsafe {
-                        glGenBuffers(1, &mut vbo);
-                        glBindBuffer(GL_ARRAY_BUFFER, vbo);
-                        glBufferData(GL_ARRAY_BUFFER, 48, quad.as_ptr().cast(), GL_STATIC_DRAW);
-                    }
-                    Ok((prog, vbo))
-                })();
-                match made {
-                    Ok(p) => {
-                        SCENE_PROG.set(Some(p));
-                        p
-                    }
-                    Err(e) => {
-                        log::warn!("scene scale: {e:#}; drawing at full size");
-                        SCENE_FAILED.set(true);
-                        return false;
-                    }
-                }
-            }
-        };
+        let Some((prog, vbo)) = scene_prog() else { return false };
         let (mut fbo, mut tex) = (0, 0);
         let status = unsafe {
             glGenTextures(1, &mut tex);
@@ -478,15 +574,52 @@ fn scene_target(w: i32, h: i32) -> bool {
             return false;
         }
         log::info!("scene scale: {w} x {h} target made");
-        t.push(SceneTarget { fbo, tex, prog, vbo, w, h });
+        t.push(SceneTarget { fbo, tex, prog, vbo, w, h, used: FRAME_NO.get() });
         SCENE_CUR.set(t.len() - 1);
         true
     })
 }
 
+/// This frame's screen effects (an event's crossfade, flash, blur), before begin_frame.
+pub fn set_screen_fx(fx: ScreenFx) {
+    SCREEN_FX.set(fx);
+}
+
 pub fn begin_frame(sky: [f32; 3]) {
     let pct = SCENE_SCALE.load(std::sync::atomic::Ordering::Relaxed).clamp(25, 100) as i32;
-    let scaled = pct < 100 && scene_target((W * pct / 100) & !1, (H * pct / 100) & !1);
+    let fx = SCREEN_FX.get();
+    if fx.hold {
+        HELD.set(LAST.get());
+    } else if fx.cross.is_none() {
+        HELD.set(None);
+    }
+    if !fx.keep {
+        LAST.set(None);
+        HELD.set(None);
+    }
+    // Targets unused for a while (other sizes, a crossfade's) deleted; the kept and held ones stay.
+    let frame = FRAME_NO.get().wrapping_add(1);
+    FRAME_NO.set(frame);
+    let keep = [LAST.get(), HELD.get()];
+    SCENE.with_borrow_mut(|t| {
+        t.retain(|s| {
+            let idle = frame.wrapping_sub(s.used) > TARGET_IDLE && !keep.contains(&Some(s.fbo));
+            if idle {
+                log::info!("scene target {} x {} deleted (unused)", s.w, s.h);
+                unsafe {
+                    glDeleteFramebuffers(1, &s.fbo);
+                    glDeleteTextures(1, &s.tex);
+                }
+            }
+            !idle
+        })
+    });
+    let offscreen = pct < 100 || fx.keep;
+    let (w, h) = if pct < 100 { ((W * pct / 100) & !1, (H * pct / 100) & !1) } else { (W, H) };
+    // The last frame is kept apart only while a crossfade could hold it (none held) or a blur reads it: two
+    // targets at most, a third only for a blur during a crossfade.
+    let last = LAST.get().filter(|_| HELD.get().is_none() || fx.blur.is_some());
+    let scaled = offscreen && scene_target(w, h, [last, HELD.get()]);
     SCALED.set(scaled);
     unsafe {
         if scaled {
@@ -507,8 +640,13 @@ pub fn finish_scene() {
     if !SCALED.replace(false) {
         return;
     }
+    screen_effects();
+    let cur = SCENE_CUR.get();
+    if SCREEN_FX.get().keep {
+        LAST.set(SCENE.with_borrow(|t| t.get(cur).map(|t| t.fbo)));
+    }
     SCENE.with_borrow(|t| {
-        let Some(t) = t.get(SCENE_CUR.get()) else { return };
+        let Some(t) = t.get(cur) else { return };
         unsafe {
             glBindFramebuffer(GL_FRAMEBUFFER, 0);
             glViewport(0, 0, W, H);
@@ -525,6 +663,88 @@ pub fn finish_scene() {
             glEnable(GL_DEPTH_TEST);
             glDepthMask(GL_TRUE);
         }
+    });
+}
+
+/// The screen effects' programs, made on first use (None when they fail: logged once).
+fn fx_progs<R>(f: impl FnOnce(&FxProgs) -> R) -> Option<R> {
+    FX_PROGS.with_borrow_mut(|p| {
+        if p.is_none() {
+            let made = (|| -> Result<FxProgs> {
+                let one = |fs: &str, name: &str| -> Result<GLuint> {
+                    let vs = compile(GL_CG_VERTEX_SHADER_EXT, SCENE_VS, name)?;
+                    let fs = compile(GL_CG_FRAGMENT_SHADER_EXT, fs, name)?;
+                    let prog = link(vs, fs, name, &["position"])?;
+                    Ok(prog)
+                };
+                let (image, flash, feedback) =
+                    (one(IMAGE_FS, "crossfade")?, one(FLASH_FS, "flash")?, one(FEEDBACK_FS, "feedback blur")?);
+                unsafe {
+                    for prog in [image, feedback] {
+                        glUseProgram(prog);
+                        glUniform1i(uniform(prog, "tex"), 0);
+                    }
+                }
+                Ok(FxProgs {
+                    image: (image, uniform(image, "color")),
+                    flash: (flash, uniform(flash, "color")),
+                    feedback: (feedback, uniform(feedback, "color"), uniform(feedback, "zoom")),
+                })
+            })();
+            *p = Some(made.map_err(|e| log::warn!("screen effects: {e:#}")).ok());
+        }
+        p.as_ref().and_then(|p| p.as_ref()).map(f)
+    })
+}
+
+/// Into the current offscreen target (still bound), as FUN_100132b0 / FUN_10012250 order them: the held frame, the
+/// flash, then the feedback blur from the last frame.
+fn screen_effects() {
+    let fx = SCREEN_FX.get();
+    if fx.cross.is_none() && fx.flash.is_none() && fx.blur.is_none() {
+        BLUR_SEEN.set(None);
+        return;
+    }
+    let Some((_, vbo)) = SCENE_PROG.get() else { return };
+    let tex_of =
+        |f: Option<GLuint>| f.and_then(|f| SCENE.with_borrow(|t| t.iter().find(|t| t.fbo == f).map(|t| t.tex)));
+    let held = tex_of(HELD.get());
+    let last = tex_of(LAST.get());
+    let blur_first = fx.blur.is_some_and(|b| BLUR_SEEN.replace(Some(b.start)) != Some(b.start));
+    if fx.blur.is_none() {
+        BLUR_SEEN.set(None);
+    }
+    fx_progs(|p| unsafe {
+        glDisable(GL_DEPTH_TEST);
+        glDepthMask(GL_FALSE);
+        glEnable(GL_BLEND);
+        glBindBuffer(GL_ARRAY_BUFFER, vbo);
+        glDisableVertexAttribArray(1);
+        glDisableVertexAttribArray(2);
+        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 8, std::ptr::null());
+        if let (Some(a), Some(tex)) = (fx.cross, held) {
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            glUseProgram(p.image.0);
+            glUniform4f(p.image.1, 0.0, 0.0, 0.0, a);
+            glBindTexture(GL_TEXTURE_2D, tex);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+        }
+        if let Some(c) = fx.flash {
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE);
+            glUseProgram(p.flash.0);
+            glUniform4f(p.flash.1, c[0], c[1], c[2], c[3]);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+        }
+        if let (Some(b), Some(tex), false) = (fx.blur, last, blur_first) {
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            glUseProgram(p.feedback.0);
+            glUniform4f(p.feedback.1, b.rgb[0], b.rgb[1], b.rgb[2], b.a);
+            glUniform1f(p.feedback.2, b.zoom);
+            glBindTexture(GL_TEXTURE_2D, tex);
+            glDrawArrays(GL_TRIANGLES, 0, 6);
+        }
+        glEnable(GL_DEPTH_TEST);
+        glDepthMask(GL_TRUE);
     });
 }
 

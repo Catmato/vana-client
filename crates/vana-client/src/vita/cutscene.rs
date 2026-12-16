@@ -196,6 +196,16 @@ pub struct Stage {
     fade: ([f32; 3], [f32; 3], f32, f32),
     /// Op 0x51: the level over everything, scene and windows, as the fade.
     level: ([f32; 3], [f32; 3], f32, f32),
+    /// Op 0x72: the flash colour (RGBA / 255) from the last one's target; op 0x0e: the feedback blur (RGB, alpha,
+    /// zoom), and how many have started (a new one restarts the capture). From, to, start tick, length.
+    flash: ([f32; 4], [f32; 4], f32, f32),
+    blur: ([f32; 5], [f32; 5], f32, f32),
+    blur_starts: u32,
+    /// Op 0x10 (the runner's, or an effect task's): the last frame held and faded out: start tick, length; `cross_new`
+    /// until the renderer has held it.
+    cross: Option<(f32, f32)>,
+    cross_new: bool,
+    fx_crosses: Vec<f32>,
     /// Op 0x46's camera mode: free (true, ours) until the script takes it (false).
     pub camera_free: bool,
     /// Op 0x34 / 0x35: the scene (area) the script asks for; the world swaps it in (World::switch_area). The op
@@ -277,6 +287,12 @@ impl Default for Stage {
             shot: None,
             fade: ([1.0; 3], [1.0; 3], 0.0, 0.0),
             level: ([1.0; 3], [1.0; 3], 0.0, 0.0),
+            flash: ([0.0; 4], [0.0; 4], 0.0, 0.0),
+            blur: ([0.0; 5], [0.0; 5], 0.0, 0.0),
+            blur_starts: 0,
+            cross: None,
+            cross_new: false,
+            fx_crosses: Vec::new(),
             camera_free: true,
             area_want: None,
             area_busy: false,
@@ -437,13 +453,54 @@ impl Stage {
     }
 
     /// An effect task's screen op: 0x0f the multiply, 0x51 the level (the flash and blur are not drawn yet).
-    pub fn fx_op(&mut self, code: u8, c: [u8; 4], ticks: f32) {
+    pub fn fx_op(&mut self, code: u8, c: [u8; 4], zoom: f32, ticks: f32) {
         let m = [c[0], c[1], c[2]].map(|v| v as f32 * 2.0 / 255.0);
+        let f = |v: u8| v as f32 / 255.0;
+        let now = self.tick;
         match code {
-            0x0f => self.fade = (self.lerp(self.fade), m, self.tick, (ticks - 1.0).max(0.0)),
-            0x51 => self.level = (self.lerp(self.level), m, self.tick, (ticks - 1.0).max(0.0)),
+            0x0f => self.fade = (self.lerp(self.fade), m, now, (ticks - 1.0).max(0.0)),
+            0x51 => self.level = (self.lerp(self.level), m, now, (ticks - 1.0).max(0.0)),
+            0x72 => {
+                log::info!("event flash {c:?} over {ticks} ticks");
+                self.flash = (self.flash.1, c.map(f), now, (ticks - 1.0).max(0.0))
+            }
+            0x0e => {
+                log::info!("event blur {c:?} zoom {zoom} over {ticks} ticks");
+                self.blur = (self.blur.1, [f(c[0]), f(c[1]), f(c[2]), f(c[3]), zoom], now, ticks.max(0.0));
+                self.blur_starts += 1;
+            }
             _ => {}
         }
+    }
+
+    /// Op 0x10 in an event's effect task: a crossfade over `ticks`.
+    pub fn fx_cross(&mut self, ticks: f32) {
+        self.fx_crosses.push(ticks.max(1.0));
+    }
+
+    /// client/event.rs flash: the flash quad's colour (alpha doubled) when its RGB is not 0; `add` = the effect
+    /// elements' flash this frame, added saturating.
+    pub fn flash(&self, add: [u8; 3]) -> Option<[f32; 4]> {
+        let c = self.lerp(self.flash);
+        let own = c[..3].iter().any(|v| *v * 255.0 >= 0.5);
+        let a = if own { (2.0 * c[3]).min(1.0) } else { 1.0 };
+        let rgb: [f32; 3] = std::array::from_fn(|k| (c[k] + add[k] as f32 / 255.0).min(1.0));
+        (rgb.iter().any(|v| *v * 255.0 >= 0.5)).then(|| [rgb[0], rgb[1], rgb[2], a])
+    }
+
+    /// The feedback blur while its alpha is not 0: (RGB, alpha doubled, zoom, start count).
+    pub fn blur(&self) -> Option<([f32; 3], f32, f32, u32)> {
+        let b = self.lerp(self.blur);
+        (b[3] * 255.0 >= 0.5).then(|| ([b[0], b[1], b[2]], (2.0 * b[3]).min(1.0), b[4], self.blur_starts))
+    }
+
+    /// The crossfade's held frame alpha (remaining / total) and whether it starts this frame.
+    pub fn cross(&mut self) -> (Option<f32>, bool) {
+        let a = self.cross.map(|(start, len)| 1.0 - (self.tick - start) / len.max(1.0)).filter(|a| *a > 0.0);
+        if a.is_none() {
+            self.cross = None;
+        }
+        (a.map(|a| a.min(1.0)), std::mem::take(&mut self.cross_new) && a.is_some())
     }
 
     fn end_shot(&mut self, matches: impl Fn(&Shot) -> bool) {
@@ -509,6 +566,7 @@ impl Stage {
     fn advance(&mut self) {
         let now = self.tick;
         let (mut shot, mut fade, mut level, mut stops) = (None, None, None, Vec::new());
+        let mut cross = None;
         for s in &mut self.scheds {
             while s.cursor < s.ops.len() && now >= s.next_at {
                 let op = &s.ops[s.cursor];
@@ -529,6 +587,7 @@ impl Stage {
                         let m = [c[0], c[1], c[2]].map(|v| v as f32 * 2.0 / 255.0);
                         level = Some((m, at, (op.ticks as f32 * s.speed - 1.0).max(0.0)));
                     }
+                    0x10 => cross = Some((at, (op.ticks as f32 * s.speed).max(1.0))),
                     0xb0 if op.data.len() >= 12 => {
                         stops.push(String::from_utf8_lossy(&op.data[8..12]).trim_end_matches('\0').to_string())
                     }
@@ -548,6 +607,14 @@ impl Stage {
         }
         for name in stops {
             self.stop_path(&name);
+        }
+        for len in std::mem::take(&mut self.fx_crosses) {
+            cross = Some((now, len));
+        }
+        if let Some((at, len)) = cross {
+            log::info!("event crossfade over {len} ticks");
+            self.cross = Some((at, len));
+            self.cross_new = true;
         }
         for (f, file_id, tag, name, ticks, who) in std::mem::take(&mut self.fx_shots) {
             let Some(path) = f.title.as_ref().and_then(|t| t.paths.iter().position(|p| p.name == name)) else {

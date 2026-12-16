@@ -262,6 +262,7 @@ pub fn main() {
         return;
     }
     sys::clocks_up();
+    crate::render::warm_up();
     sys::pad_init();
     let result = world::run(&game, &settings);
     if let Err(e) = &result {
