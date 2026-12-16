@@ -104,6 +104,15 @@ impl Host for VitaHost<'_> {
                 self.stage.stop(file, &tag, (actor, target), who);
             }
             Effect::Camera { flag, .. } => self.stage.set_camera(flag),
+            // FUN_10184380: op 0x34 loads an event area (another scene) like a zone; 0x35 with the zone's id brings
+            // its scene back (client/event.rs). The world swaps it after this tick.
+            Effect::Op { op: 0x34 | 0x35, args, .. } => {
+                if let Some(event_vm::Arg::Int(v)) = args.first()
+                    && (0..0x10000).contains(v)
+                {
+                    self.stage.area_want = Some(*v as u16);
+                }
+            }
             Effect::HideBuffs => self.stage.buffs_hidden = true,
             Effect::Position { op: 0x36 | 0x37, actor, .. } => {
                 let id = self.wid(actor);
@@ -193,7 +202,7 @@ fn dir_of(rad: f32) -> u8 {
 }
 
 /// A block bound to the event (client/event.rs bound_block).
-fn bound_block(b: &Block, event: u16) -> bool {
+pub fn bound_block(b: &Block, event: u16) -> bool {
     b.events.iter().any(|(id, _)| *id == event || *id == 0xfffe)
 }
 

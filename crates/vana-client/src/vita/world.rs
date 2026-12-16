@@ -1839,6 +1839,8 @@ struct Zone {
     sub_refused: Option<u32>,
     /// The door groups' swing schedulers (the zone's file, and each interior's as it loads).
     scripts: super::doors::Scripts,
+    /// An event's area (op 0x34) is shown instead of the zone: the zone's own scene number, to bring it back.
+    home: Option<u16>,
 }
 
 /// A loaded sub-area: its scene on the GPU, drawn after the zone's, and the zone's own ground meanwhile.
@@ -2288,6 +2290,7 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         event: None,
         stage: Default::default(),
         event_pending: None,
+        event_wait: None,
         event_files: HashMap::new(),
         event_prefetch: None,
         event_mem: Default::default(),
@@ -2954,6 +2957,9 @@ struct World {
     /// outlives an event, as retail's scheduler tasks do (a fade started near the end runs on).
     stage: super::cutscene::Stage,
     event_pending: Option<EventStart>,
+    /// The pending event's wait for its bound actors (client/event.rs actors_ready): since when, the indexes asked
+    /// for with c2s 0x016, the re-ask timer in ticks.
+    event_wait: Option<(Instant, HashSet<u16>, f32)>,
     /// Event scripts and dialogue by file zone (event::Files), the current zone's read at zone-in off the main
     /// thread (event_prefetch), others on first use.
     event_files: HashMap<u16, Arc<event::Files>>,
@@ -3804,8 +3810,102 @@ impl World {
             sub_loading: None,
             sub_refused: None,
             scripts,
+            home: None,
         });
         Ok(())
+    }
+
+    /// Event op 0x34 / 0x35 (client/mod.rs switch_area): area `area` drawn instead of the zone, or the zone's id
+    /// bringing its own scene back. The Vita has no room for both: the scene in use is freed first and the other
+    /// read on the main thread (the scripts fade to black around it). The effects keep the event's tasks
+    /// (Effects::switch_zone with area set); the zone's library stays registered, so coming back reuses it.
+    fn switch_area(&mut self, area: u16) {
+        let Some(old) = self.zone.take() else { return };
+        let home = old.home.unwrap_or(old.scene);
+        let want = if area == old.id { home } else { area };
+        if want == old.scene {
+            self.zone = Some(old);
+            return;
+        }
+        let t = Instant::now();
+        let (id, mog_door) = (old.id, old.mog_door);
+        if old.sub.is_some() {
+            self.effects.drop_sub_area();
+        }
+        drop(old);
+        log::info!("event area: scene {want} for zone {id} (home scene {home}); {}", super::heap_line());
+        let loaded = (|| -> Result<Zone> {
+            let fid = dat::zone::file_id(want as u32);
+            let file = self.index.read(fid).with_context(|| format!("event area {want}, file id {fid}"))?;
+            let mut scene = dat::zone::load_scene(&self.keys, &file)?;
+            for w in &scene.warnings {
+                log::warn!("event area {want}: {w}");
+            }
+            let scripts = super::doors::Scripts::parse(&file);
+            let weather = dat::weather::ZoneWeather::parse(&file).ok();
+            let lamps = lamps::scan(&file, &format!("area {want}"));
+            let file = crate::fx::lib::hollow(&file, &[0x1c]);
+            match crate::fx::lib::Library::load(fid, file) {
+                Ok(lib) => {
+                    self.effects.load_area(lib);
+                }
+                Err(e) => log::warn!("effects: area {want}: {e:#}"),
+            }
+            let gpu = ZoneGpu::upload(&scene);
+            scene.meshes = Vec::new();
+            scene.textures = Vec::new();
+            scene.placements = Vec::new();
+            // At home the zone's interiors come back with its triggers; an area's are left out (no op 0x75 yet).
+            let at_home = want == home;
+            let subs: Vec<Region> =
+                if at_home { scene.regions.iter().filter(|r| r.is_sub_area()).cloned().collect() } else { Vec::new() };
+            let collision =
+                scene.collision.as_ref().filter(|_| !subs.is_empty()).and_then(|c| c.try_clone().ok().map(Arc::new));
+            let ground = match scene.collision.take() {
+                Some(c) => Ground::from_collision_owned(c, &scene.light_keys),
+                None => Ground::build(&scene),
+            };
+            let lines: Vec<Region> = if at_home {
+                scene.regions.iter().filter(|r| r.name.starts_with(['z', 'Z']) && r.name.len() == 8).cloned().collect()
+            } else {
+                Vec::new()
+            };
+            let light_keys = std::mem::take(&mut scene.light_keys);
+            Ok(Zone {
+                id,
+                scene: want,
+                mog_door,
+                weather,
+                gpu,
+                ground,
+                lines,
+                subs,
+                collision,
+                ground_keys: light_keys.clone(),
+                light_keys,
+                lamps,
+                sub: None,
+                sub_loading: None,
+                sub_refused: None,
+                scripts,
+                home: (!at_home).then_some(home),
+            })
+        })();
+        match loaded {
+            Ok(z) => {
+                log::info!("event area: scene {want} in after {:.1?}; {}", t.elapsed(), super::heap_line());
+                self.zone = Some(z);
+            }
+            Err(e) => {
+                log::warn!("event area {want}: {e:#}; the zone's scene again");
+                if let Err(e) = self.load_zone(id, home) {
+                    log::warn!("zone {id}: {e:#}");
+                }
+            }
+        }
+        self.effects.set_weather(dat::weather::weather_tag(self.shown_weather()), 0.0);
+        self.cam_list = 0;
+        self.reapply_doors();
     }
 
     /// The loader's finished looks; one goes up to the GPU a frame, so a crowd arriving does not stall a frame.
@@ -7302,6 +7402,11 @@ impl World {
         {
             let zone = self.zone.as_ref().map_or(s.zone, |z| z.id);
             let files = self.files_for(event::file_zone(&s, zone));
+            if !self.event_actors_ready(&files, &s, dt) {
+                self.event_pending = Some(s);
+                return;
+            }
+            self.event_wait = None;
             let mut stage = std::mem::take(&mut self.stage);
             // Speakers not spawned near us (a house's owner behind its door): the zone's NPC list, as client/event.rs.
             let names = |id: u32| {
@@ -7369,6 +7474,9 @@ impl World {
             e.tick(dt, &who, &mut stage)
         };
         self.stage = stage;
+        if let Some(area) = self.stage.area_want.take() {
+            self.switch_area(area);
+        }
         for c in sends {
             let _ = self.net.commands.send(c);
         }
@@ -7386,9 +7494,77 @@ impl World {
             if let Some(me) = self.me.as_mut() {
                 me.staged = None;
             }
+            // An area still up at the end (no op 0x35): the zone's own scene back.
+            if let Some(z) = self.zone.as_ref().filter(|z| z.home.is_some()) {
+                let id = z.id;
+                self.switch_area(id);
+            }
         } else {
             self.event = Some(e);
         }
+    }
+
+    /// client/event.rs actors_ready (FUN_100ad460): every actor bound to the event must be here with its model
+    /// settled before it starts. Each missing one is asked for with c2s 0x016 (all at once, as the desktop: one at a
+    /// time froze the San d'Oria opening for 12 s), again after 120 ticks. Ours: after 15 s it starts without them.
+    fn event_actors_ready(&mut self, files: &event::Files, s: &EventStart, dt: f32) -> bool {
+        const ASK_AGAIN: f32 = 120.0;
+        let (me, my_index) = (self.my_id(), (self.my_id() & 0x3ff) as u16);
+        let (since, asked, timer) = self.event_wait.get_or_insert_with(|| (Instant::now(), HashSet::new(), ASK_AGAIN));
+        let mut missing = 0;
+        let mut loading = 0;
+        let mut ask = Vec::new();
+        for b in files.blocks.iter().filter(|b| event::bound_block(b, s.event)) {
+            let (id, index) = match b.actor {
+                0x7fff_ffc0 | crate::event_vm::PLAYER => (me, my_index),
+                0x7fff_ffc1..=0x7fff_fff5 => continue,
+                a => (a, (a & 0x3ff) as u16),
+            };
+            if id == me {
+                continue;
+            }
+            match self.actors.get(&id) {
+                None => {
+                    missing += 1;
+                    if asked.insert(index) {
+                        ask.push(index);
+                    }
+                }
+                Some(a) => {
+                    if a.look.as_ref().is_some_and(|k| matches!(self.models.get(k), Some(Slot::Loading))) {
+                        loading += 1;
+                    }
+                }
+            }
+        }
+        if !ask.is_empty() {
+            log::info!(
+                "event {:#x}: asking for {} actors after {:.2} s",
+                s.event,
+                ask.len(),
+                since.elapsed().as_secs_f32()
+            );
+            for index in ask {
+                let _ = self.net.commands.send(NetCommand::CharReq(index));
+            }
+            *timer = ASK_AGAIN;
+        }
+        if missing + loading == 0 {
+            if since.elapsed().as_secs_f32() > 0.05 {
+                log::info!("event {:#x}: its actors are in after {:.2} s", s.event, since.elapsed().as_secs_f32());
+            }
+            return true;
+        }
+        *timer -= dt * 60.0;
+        if *timer < 0.0 {
+            asked.clear();
+            *timer = ASK_AGAIN;
+        }
+        if since.elapsed().as_secs_f32() > 15.0 {
+            log::warn!("event {:#x}: starting without {missing} actors ({loading} models loading) after 15 s", s.event);
+            return true;
+        }
+        false
     }
 
     /// What can be targeted now, nearest first: a character with a name plate (not an object, not

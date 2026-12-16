@@ -147,6 +147,8 @@ pub struct Stage {
     level: ([f32; 3], [f32; 3], f32, f32),
     /// Op 0x46's camera mode: free (true, ours) until the script takes it (false).
     pub camera_free: bool,
+    /// Op 0x34 / 0x35: the scene (area) the script asks for; the world swaps it in (World::switch_area).
+    pub area_want: Option<u16>,
     /// Op 0x46 sub 1: the status icons hidden until the event ends.
     pub buffs_hidden: bool,
     /// Bound actors' drawn bodies, by world id (ours by our id).
@@ -173,6 +175,7 @@ impl Default for Stage {
             fade: ([1.0; 3], [1.0; 3], 0.0, 0.0),
             level: ([1.0; 3], [1.0; 3], 0.0, 0.0),
             camera_free: true,
+            area_want: None,
             buffs_hidden: false,
             poses: HashMap::new(),
             snap: HashSet::new(),
