@@ -50,7 +50,7 @@ the losing path.
 | Effects behind walls (`wallcheck`) | `render/vita/effects.rs` `WALL_CHECK`, menu row | on |
 | Effects update threads (`fxthreads`) | `FX_THREADS`, menu row | 3 |
 | Effects budget (`fxbudget`) | `FX_BUDGET`, menu row (off by default since it cut torches) | remove the budget |
-| Characters drawn (`chars`) | `world.rs` `CHAR_CAP`, menu row | **decide**: a player setting, or fixed at 30 |
+| Characters drawn (`chars`) | `world.rs` `CHAR_CAP`, menu row | stays, debug menu only (decided); players get the default, 30 |
 | Model glow layer size (`latelayer`) | `LATE_SIXTEENTH` | 1/16 |
 | Big glows at quarter resolution (`glowlayer`) | `GLOW_LAYER`, `GLOW_AUTO` | auto |
 | Hide generators (`fxhide`) | `FX_HIDE` | remove |
@@ -65,11 +65,9 @@ The main menu's first row is the debug menu. For 1.0, remove it, or keep a slimm
 - Keep somewhere (players need them): "Type a line...", "Lines sent before", "Return to home point" / "/logout"
   (also in the main menu), first-person view (handhelds have no L3).
 - GM-only: "GM commands", "Warp (!zone)". Show them only to GM accounts, or drop them.
-- Decide: "Check target" (retail checks from the target's menu; the Vita has no other way yet).
 - Keep: "Scripts (Lua)" (scripting is a feature): move it out of the debug menu if the debug menu goes.
 - Remove: "Test spots", the remote-control row, and every switch in section 3.
-- Decide: "Weather (this client only)" and "Time of day (this client only)": test tools, but players may like
-  them.
+- Debug only (decided): "Weather (this client only)", "Time of day (this client only)", "Characters drawn".
 
 ## 5. Logging (cut down)
 
@@ -85,11 +83,11 @@ The main menu's first row is the debug menu. For 1.0, remove it, or keep a slimm
 
 Decided (2026-12-16):
 - Build number under the FPS counter: debug only. Remove it from the HUD (the run log's first line keeps it).
-- FPS counter: a Config option for every player (new setting).
-- Zone name (the banner after a zone-in and the corner name): a Config option for every player (new setting).
+- FPS counter, zone name (the banner after a zone-in and the corner name) and the distance-to-target counter:
+  each a Config On / Off row for every player, OFF by default, saved between sessions.
 - Zone id after the zone name ("Selbina (248)"): remove.
-
-Still to decide: the distance-to-target counter, and the Vana'diel time and weather badge in the corner.
+- Vana'diel time and weather badge: ON by default. Retail shows them by the compass; where they sit on the Vita
+  is left for the UI pass at the end of the project.
 
 ## 7. Settings and files
 

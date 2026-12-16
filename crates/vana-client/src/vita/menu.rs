@@ -101,8 +101,6 @@ pub enum Item {
     LeaveRoom,
     Close,
     Disengage,
-    /// /check on the target.
-    Check,
     /// Our weather forced to this number (LSB's xi.weather), None: the server's again.
     Weather(Option<u16>),
     /// Our clock set to this hour (and running on from it), None: the server's again.
@@ -566,7 +564,6 @@ pub struct Ctx<'a> {
     pub history: &'a [String],
     pub area: &'a dyn Fn(u16) -> String,
     pub engaged: bool,
-    pub target: bool,
     /// The server's weather and ours forced, if any.
     pub weather: (u16, Option<u16>),
     /// The weathers the zone has data for.
@@ -690,9 +687,6 @@ impl Menu {
                 let mut v = vec![("Type a line...".to_string(), Item::Type)];
                 if c.engaged {
                     v.push(("Disengage".into(), Item::Disengage));
-                }
-                if c.target {
-                    v.push(("Check target".into(), Item::Check));
                 }
                 if !c.history.is_empty() {
                     v.push(("Lines sent before".into(), Item::Page(Page::Recent)));

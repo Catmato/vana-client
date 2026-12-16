@@ -3969,7 +3969,6 @@ impl World {
             history: &self.history,
             area: &area,
             engaged: self.engaged(),
-            target: self.target.is_some(),
             weather: (self.weather, self.forced_weather),
             weathers: &weathers,
             time_set: self.time_offset.is_some(),
@@ -4138,9 +4137,6 @@ impl World {
             }
             Item::Disengage => {
                 self.disengage();
-            }
-            Item::Check => {
-                self.check();
             }
             Item::Close => self.menu = None,
             Item::Weather(w) => {
