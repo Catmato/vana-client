@@ -3823,6 +3823,10 @@ impl World {
             return;
         }
         let Some((_, item)) = rows.get(m.cursor).cloned() else { return };
+        let page = m.page;
+        // DEBUG MENU (user, 2026-12-16): a pick leaves the menu open (the row shows the new value), except where the
+        // menu would be in the way: the keyboard, logging out / home point, a test spot (its first-person view and
+        // measurement) and a script (its screenshots).
         match item {
             Item::Page(p) => {
                 m.open(p);
@@ -3896,7 +3900,10 @@ impl World {
                 }
             }
             Item::Send(line) => {
-                self.menu = None;
+                // GM commands and warps: the menu stays open; elsewhere (emotes, lines sent before) it closes.
+                if !matches!(page, Page::Gm | Page::Warp) {
+                    self.menu = None;
+                }
                 self.send_line(&line);
             }
             Item::HomePoint => {
@@ -3922,28 +3929,22 @@ impl World {
                 self.leave_room(0);
             }
             Item::Disengage => {
-                self.menu = None;
                 self.disengage();
             }
             Item::Check => {
-                self.menu = None;
                 self.check();
             }
             Item::Close => self.menu = None,
             Item::Weather(w) => {
-                self.menu = None;
                 self.force_weather(w);
             }
             Item::Time(h) => {
-                self.menu = None;
                 self.set_time(h);
             }
             Item::WeatherFx(l) => {
-                self.menu = None;
                 self.set_weather_fx(l);
             }
             Item::FirstPerson(on) => {
-                self.menu = None;
                 self.set_first_person(on);
             }
             Item::Spot(i) => {
@@ -3955,13 +3956,11 @@ impl World {
                 self.script_start = Some(name);
             }
             Item::RemoteOff => {
-                self.menu = None;
                 if let Some((srv, _)) = self.remote.take() {
                     srv.close();
                 }
             }
             Item::StopScript => {
-                self.menu = None;
                 if let Some(h) = self.script.as_mut() {
                     h.end("stopped from the menu");
                 }
@@ -4000,7 +3999,6 @@ impl World {
                 log::info!("scenery merge {}", if on { "on" } else { "off" });
             }
             Item::SceneryShared(on) => {
-                self.menu = None;
                 crate::render::zone::SHARED_BUFFERS.store(on, std::sync::atomic::Ordering::Relaxed);
                 log::info!("scenery buffers {}", if on { "shared" } else { "per draw" });
             }
