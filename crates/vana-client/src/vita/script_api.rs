@@ -277,6 +277,10 @@ fn set_setting(w: &mut World, name: &str, v: &Value) {
             CHAR_CAP.store(num.unwrap_or(0), Relaxed);
             log::info!("characters drawn: {}", num.unwrap_or(0));
         }
+        "scenemerge" => {
+            crate::render::zone::MERGE.store(on, Relaxed);
+            log::info!("scenery merge {}", if on { "on" } else { "off" });
+        }
         "scenery" => {
             let shared = text != "perdraw" && on;
             crate::render::zone::SHARED_BUFFERS.store(shared, Relaxed);

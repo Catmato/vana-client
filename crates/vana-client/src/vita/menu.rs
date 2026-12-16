@@ -125,6 +125,8 @@ pub enum Item {
     RemoteOff,
     /// Scenery draws with shared buffers (render/vita/zone.rs SHARED_BUFFERS) or buffers set per draw (A/B test).
     SceneryShared(bool),
+    /// Small static scenery merged into groups (render/vita/zone.rs MERGE) or drawn one by one (A/B test).
+    SceneryMerge(bool),
     /// Characters drawn at most (world.rs CHAR_CAP; 0 = all).
     CharCap(usize),
     /// The effects budget (render/vita/effects.rs FX_BUDGET; 0 = none).
@@ -711,6 +713,8 @@ impl Menu {
                     format!("Scenery buffers: {}", if shared { "Shared" } else { "Per draw" }),
                     Item::SceneryShared(!shared),
                 ));
+                let merge = crate::render::zone::MERGE.load(std::sync::atomic::Ordering::Relaxed);
+                v.push((format!("Scenery merge: {}", if merge { "On" } else { "Off" }), Item::SceneryMerge(!merge)));
                 let next = |list: &[usize], now: usize| {
                     list[(list.iter().position(|&v| v == now).unwrap_or(0) + 1) % list.len()]
                 };

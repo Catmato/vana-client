@@ -3970,6 +3970,10 @@ impl World {
                 crate::render::effects::NEAR_LAYER.store(on, std::sync::atomic::Ordering::Relaxed);
                 log::info!("near effects at quarter resolution {}", if on { "on" } else { "off" });
             }
+            Item::SceneryMerge(on) => {
+                crate::render::zone::MERGE.store(on, std::sync::atomic::Ordering::Relaxed);
+                log::info!("scenery merge {}", if on { "on" } else { "off" });
+            }
             Item::SceneryShared(on) => {
                 self.menu = None;
                 crate::render::zone::SHARED_BUFFERS.store(on, std::sync::atomic::Ordering::Relaxed);

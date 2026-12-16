@@ -57,10 +57,31 @@ fn strip_to_list(strip: &[u16]) -> Vec<u16> {
 }
 
 fn vert(v: &Vertex) -> Vert {
+    vert_at(v, v.pos, v.normal)
+}
+
+/// A vertex with its position and normal given (a merged group's, already in world space).
+fn vert_at(v: &Vertex, pos: [f32; 3], normal: [f32; 3]) -> Vert {
     let [b, g, r, a] = v.color.to_le_bytes();
     let n = |x: f32| (x * 63.5).round().clamp(-127.0, 127.0) as i8;
-    Vert { pos: v.pos, color: [r, g, b, a], uv: v.uv, normal: [n(v.normal[0]), n(v.normal[1]), n(v.normal[2]), 0] }
+    Vert { pos, color: [r, g, b, a], uv: v.uv, normal: [n(normal[0]), n(normal[1]), n(normal[2]), 0] }
 }
+
+/// SCENERY MERGE (a trial; debug menu "Scenery merge", script `scenemerge on|off`): small static placements are
+/// also uploaded per MERGE_CELL square, their models' vertices put in world space (normals through each one's
+/// normal matrix, mirrored ones' windings turned) and joined by texture / pass / culling into one draw each. While
+/// on, the groups draw and their members don't; off, the members draw as before (both stay loaded). Desktop census
+/// (2026-12-15): West Adoulin 6350 of 9580 scenery draws -> 862 groups. Not merged: doors, interior stand-ins,
+/// LOD-banded, lamp-lit, animated, deferred, voyage-world placements and any with a blended model. A group draws when
+/// any member is in the camera list, and while its nearest member origin is within the draw distance.
+pub static MERGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// Largest member (world bounding-sphere radius).
+const MERGE_RADIUS: f32 = 16.0;
+/// A group's square (units, x / y / z of the member's sphere centre).
+const MERGE_CELL: f32 = 64.0;
+/// Bytes of merged geometry a scene takes at most (Ru'Hmet would take ~100 MiB): the squares saving the most draws
+/// per byte first.
+const MERGE_CAP: usize = 12 << 20;
 
 /// The zone env's fog (dat/weather.rs Lighting: colour, start and end with the Clipping factor) and draw distance
 /// (clipping(): D, 0 = none, and K for placements' own distances), and the clear colour: the lighting step's first
@@ -325,6 +346,8 @@ struct Placed {
     /// Its four point lights' keys (record +0x54..: the light table keys; 0 none, and keys starting 'c', which the
     /// scenery path skips, FUN_10175ac0).
     lights: [u32; 4],
+    /// A merged group's members' records (camera lists), empty otherwise.
+    recs: Vec<u32>,
 }
 
 /// A placement's few words the selection tests (view sphere, distance to its origin), apart from its record: the
@@ -339,6 +362,11 @@ struct Hot {
     own: f32,
     link: u32,
     door: u32,
+    /// MERGE: 0 not merged, 1 a group's member (skipped while merging is on), 2 a group (skipped while off).
+    merge: u8,
+    /// A group's: half the diagonal of its members' origins' box (`origin` is its middle): the draw distance is
+    /// tested against the nearest possible member.
+    spread: f32,
 }
 
 /// The normals' matrix: the inverse transpose of the placement's (D3D8 fixed function), scale and all: N.L / s on a
@@ -453,11 +481,13 @@ impl ZoneGpu {
             }
         };
         let mut mesh_models: Vec<std::ops::Range<usize>> = Vec::new();
+        // Each GPU model's source (mesh, model) and indices as a list (a merge copies them).
+        let mut model_src: Vec<(usize, usize)> = Vec::new();
         let mut mesh_bounds: Vec<(Vec3, f32)> = Vec::new();
-        for mesh in &scene.meshes {
+        for (mesh_i, mesh) in scene.meshes.iter().enumerate() {
             let start = models.len();
             let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
-            for model in &mesh.models {
+            for (model_i, model) in mesh.models.iter().enumerate() {
                 let idx = if model.strip { strip_to_list(&model.indices) } else { model.indices.clone() };
                 let idx: Vec<u16> = idx
                     .chunks_exact(3)
@@ -480,6 +510,7 @@ impl ZoneGpu {
                 cv.extend(model.vertices.iter().map(vert));
                 ci.extend(idx.iter().map(|&i| base + i));
                 let (pass, alpha_ref) = pass_of(&mesh.name, model.blending);
+                model_src.push((mesh_i, model_i));
                 models.push(ModelGpu {
                     chunk: chunks.len(),
                     first,
@@ -497,8 +528,6 @@ impl ZoneGpu {
                 (Vec3::ZERO, 0.0)
             });
         }
-        flush(&mut cv, &mut ci, &mut chunks);
-        drop((cv, ci));
         // The placements drawn, each with its level-of-detail bands (before the budget pass: the high mesh at any
         // distance).
         let by_name: HashMap<&str, usize> =
@@ -562,8 +591,25 @@ impl ZoneGpu {
                 part,
                 rec: if door != 0 { u32::MAX } else { pi as u32 },
                 lights: p.lights.map(|k| if k as u8 == b'c' { 0 } else { k }),
+                recs: Vec::new(),
             });
         }
+        let mut merge_of = vec![0u8; placed.len()];
+        let mut origins: Vec<(Vec3, f32)> = placed.iter().map(|p| (p.matrix.w_axis.truncate(), 0.0)).collect();
+        merge_scenery(
+            scene,
+            &models.iter().map(|m| (m.tex, m.pass, m.alpha_ref, m.cull)).collect::<Vec<_>>(),
+            &model_src,
+            &mut placed,
+            &mut merge_of,
+            &mut origins,
+            &mut models,
+            (&mut cv, &mut ci, &mut chunks),
+            &flush,
+        );
+        merge_of.resize(placed.len(), 2);
+        flush(&mut cv, &mut ci, &mut chunks);
+        drop((cv, ci));
         let lists = scene.camera_lists.clone();
         let list_base = scene.list_base;
         let mut grid: HashMap<(i32, i32), Vec<u32>> = HashMap::new();
@@ -581,8 +627,8 @@ impl ZoneGpu {
                     let p: &Placed = &placed[i as usize];
                     lo = lo.min(p.center - Vec3::splat(p.radius));
                     hi = hi.max(p.center + Vec3::splat(p.radius));
-                    let o = p.matrix.w_axis.truncate();
-                    (olo, ohi) = (olo.min(o), ohi.max(o));
+                    let (o, spread) = origins[i as usize];
+                    (olo, ohi) = (olo.min(o - Vec3::splat(spread)), ohi.max(o + Vec3::splat(spread)));
                     match p.own_dist {
                         Some(d) => own_max = own_max.max(d),
                         None => any_zone_reach = true,
@@ -601,13 +647,16 @@ impl ZoneGpu {
         cells.sort_by_key(|c| c.members[0]);
         let hot = placed
             .iter()
-            .map(|p| Hot {
+            .enumerate()
+            .map(|(i, p)| Hot {
                 center: p.center,
                 radius: p.radius,
-                origin: p.matrix.w_axis.truncate(),
+                origin: origins[i].0,
                 own: p.own_dist.unwrap_or(f32::NAN),
                 link: p.link,
                 door: p.door,
+                merge: merge_of[i],
+                spread: origins[i].1,
             })
             .collect();
         ZoneGpu { textures, models, chunks, cells, placed, hot, lists, list_base, shown_by: Default::default() }
@@ -625,7 +674,10 @@ impl ZoneGpu {
             let mask: Vec<bool> = self
                 .placed
                 .iter()
-                .map(|p| p.rec == u32::MAX || p.rec < self.list_base || listed.contains(&p.rec))
+                .map(|p| {
+                    let ok = |r: u32| r == u32::MAX || r < self.list_base || listed.contains(&r);
+                    if p.recs.is_empty() { ok(p.rec) } else { p.recs.iter().any(|&r| ok(r)) }
+                })
                 .collect();
             let idx = (0..mask.len() as u32).filter(|&i| mask[i as usize]).collect();
             *self.shown_by.borrow_mut() = (list, mask, idx);
@@ -735,7 +787,11 @@ impl ZoneGpu {
         let mut lits: Vec<[Option<PointLight>; 4]> = Vec::new();
         let mut moves: Vec<(Mat4, Mat4)> = Vec::new();
         let mut shown: Vec<Shown> = Vec::with_capacity(cand.len());
+        let skip = if MERGE.load(std::sync::atomic::Ordering::Relaxed) { 1 } else { 2 };
         for &i in &cand {
+            if self.hot[i as usize].merge == skip {
+                continue;
+            }
             // The list first: a lookup, before the plane tests (the grid's candidates are listed already).
             if few.is_some() || world.is_some() {
                 if allowed.as_ref().is_some_and(|a| !a.1[i as usize]) {
@@ -753,7 +809,10 @@ impl ZoneGpu {
             }
             out.placed += 1;
             // Its band for the eye's distance to its origin (the low mesh far away; none in a gap).
-            let d2 = world.map_or(h.origin, |w| w.transform_point3(h.origin)).distance_squared(eye);
+            let mut d2 = world.map_or(h.origin, |w| w.transform_point3(h.origin)).distance_squared(eye);
+            if h.spread > 0.0 {
+                d2 = (d2.sqrt() - h.spread).max(0.0).powi(2);
+            }
             // Retail's draw distance to the placement's origin (FUN_1017c9c0, as render/zone.wgsl cull_visible): its
             // own times K, a door group's within both that and the zone's D, else D (0: none).
             let reach = match (!h.own.is_nan()).then_some(h.own) {
@@ -943,6 +1002,183 @@ impl ZoneGpu {
         }
         out.passes_us = t_passes.elapsed().as_micros() as u32;
         out
+    }
+}
+
+/// MERGE: picks the merge members among `placed`, joins them into groups (new GPU models in the chunk buffers, a new
+/// Placed each), marks members 1 in `merge_of`, and gives each group its origin box (`origins`: middle, spread).
+/// `gpu`: each GPU model's (texture, pass, alpha reference, culling); `src`: its (mesh, model) in the scene.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn merge_scenery(
+    scene: &ZoneScene,
+    gpu: &[(GLuint, Pass, f32, bool)],
+    src: &[(usize, usize)],
+    placed: &mut Vec<Placed>,
+    merge_of: &mut [u8],
+    origins: &mut Vec<(Vec3, f32)>,
+    models: &mut Vec<ModelGpu>,
+    (cv, ci, chunks): (&mut Vec<Vert>, &mut Vec<u16>, &mut Vec<(GLuint, GLuint)>),
+    flush: &dyn Fn(&mut Vec<Vert>, &mut Vec<u16>, &mut Vec<(GLuint, GLuint)>),
+) {
+    let t = std::time::Instant::now();
+    // Members by (square, own draw distance bits).
+    let mut squares: HashMap<(i32, i32, i32, u32), Vec<usize>> = HashMap::new();
+    for (k, p) in placed.iter().enumerate() {
+        if p.door != 0 || p.link != 0 || p.rec == u32::MAX || p.radius <= 0.0 || p.radius > MERGE_RADIUS {
+            continue;
+        }
+        let [(r, lo, hi, _)] = p.bands.as_slice() else { continue };
+        if *lo >= 0.0 || *hi != f32::MAX || r.is_empty() {
+            continue;
+        }
+        let sp = &scene.placements[p.rec as usize];
+        if sp.world || sp.deferred || sp.normalize || sp.lights.iter().any(|&l| l != 0) {
+            continue;
+        }
+        if scene.meshes[src[r.start].0].animated || gpu[r.clone()].iter().any(|g| g.1 == Pass::Blend) {
+            continue;
+        }
+        let c = (p.center / MERGE_CELL).floor();
+        let own = p.own_dist.map_or(u32::MAX, f32::to_bits);
+        squares.entry((c.x as i32, c.y as i32, c.z as i32, own)).or_default().push(k);
+    }
+    // Each square's draws saved and bytes; the best per byte first, under the cap.
+    let mut plan: Vec<(f64, usize, Vec<usize>)> = squares
+        .into_values()
+        .filter(|m| m.len() >= 2)
+        .filter_map(|mut members| {
+            members.sort_unstable();
+            let (mut draws, mut bytes) = (0usize, 0usize);
+            let mut keys = std::collections::HashSet::new();
+            for &k in &members {
+                for g in placed[k].bands[0].0.clone() {
+                    draws += 1;
+                    keys.insert((gpu[g].0, gpu[g].1.bit(), gpu[g].2.to_bits(), gpu[g].3));
+                    let (mi, j) = src[g];
+                    let m = &scene.meshes[mi].models[j];
+                    bytes += m.vertices.len() * STRIDE as usize + m.indices.len() * 6;
+                }
+            }
+            let saved = draws.saturating_sub(keys.len());
+            (saved > 0).then(|| (saved as f64 / bytes.max(1) as f64, bytes, members))
+        })
+        .collect();
+    plan.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let (mut used, mut members_n, mut draws_before, mut groups_n, mut capped) =
+        (0usize, 0usize, 0usize, 0usize, 0usize);
+    let draws_first = models.len();
+    for (_, bytes, members) in plan {
+        if used + bytes > MERGE_CAP {
+            capped += 1;
+            continue;
+        }
+        used += bytes;
+        // Per key, every member model's triangles in world space.
+        let mut by_key: Vec<((GLuint, u8, u32, bool), Vec<(usize, usize)>)> = Vec::new();
+        for &k in &members {
+            for g in placed[k].bands[0].0.clone() {
+                let key = (gpu[g].0, gpu[g].1.bit(), gpu[g].2.to_bits(), gpu[g].3);
+                match by_key.iter_mut().find(|e| e.0 == key) {
+                    Some(e) => e.1.push((k, g)),
+                    None => by_key.push((key, vec![(k, g)])),
+                }
+                draws_before += 1;
+            }
+        }
+        let start = models.len();
+        let mut passes = 0u8;
+        for (_, list) in &by_key {
+            let g0 = list[0].1;
+            let (tex, pass, alpha_ref, cull) = gpu[g0];
+            passes |= pass.bit();
+            let mut open: Option<usize> = None;
+            for &(k, g) in list {
+                let p = &placed[k];
+                let (mi, j) = src[g];
+                let model = &scene.meshes[mi].models[j];
+                let idx = if model.strip { strip_to_list(&model.indices) } else { model.indices.clone() };
+                let n = model.vertices.len();
+                if n > CHUNK_VERTS {
+                    continue;
+                }
+                if cv.len() + n > CHUNK_VERTS {
+                    flush(cv, ci, chunks);
+                    open = None;
+                }
+                let m = match open {
+                    Some(m) => m,
+                    None => {
+                        models.push(ModelGpu {
+                            chunk: chunks.len(),
+                            first: ci.len() * 2,
+                            count: 0,
+                            tex,
+                            pass,
+                            alpha_ref,
+                            cull,
+                        });
+                        open = Some(models.len() - 1);
+                        models.len() - 1
+                    }
+                };
+                let base = cv.len() as u16;
+                let n3 = glam::Mat3::from_mat4(p.nmat);
+                cv.extend(model.vertices.iter().map(|v| {
+                    let pos = p.matrix.transform_point3(Vec3::from(v.pos)).to_array();
+                    vert_at(v, pos, (n3 * Vec3::from(v.normal)).to_array())
+                }));
+                let before = ci.len();
+                for t in idx.chunks_exact(3).filter(|t| t.iter().all(|&i| (i as usize) < n)) {
+                    // Front faces are clockwise; a mirrored placement's turn the other way.
+                    if p.mirrored {
+                        ci.extend([base + t[0], base + t[2], base + t[1]]);
+                    } else {
+                        ci.extend([base + t[0], base + t[1], base + t[2]]);
+                    }
+                }
+                models[m].count += (ci.len() - before) as i32;
+            }
+        }
+        // The group's sphere round its members' spheres, the box round their origins.
+        let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        let (mut olo, mut ohi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        for &k in &members {
+            let p = &placed[k];
+            lo = lo.min(p.center - Vec3::splat(p.radius));
+            hi = hi.max(p.center + Vec3::splat(p.radius));
+            let o = p.matrix.w_axis.truncate();
+            (olo, ohi) = (olo.min(o), ohi.max(o));
+            merge_of[k] = 1;
+        }
+        let first = &placed[members[0]];
+        let group = Placed {
+            bands: vec![(start..models.len(), -1.0, f32::MAX, passes)],
+            matrix: Mat4::IDENTITY,
+            nmat: Mat4::IDENTITY,
+            mirrored: false,
+            center: (lo + hi) / 2.0,
+            radius: (hi - lo).length() / 2.0,
+            link: 0,
+            door: 0,
+            own_dist: first.own_dist,
+            part: 0,
+            rec: first.rec,
+            lights: [0; 4],
+            recs: members.iter().map(|&k| placed[k].rec).collect(),
+        };
+        placed.push(group);
+        origins.push(((olo + ohi) / 2.0, (ohi - olo).length() / 2.0));
+        members_n += members.len();
+        groups_n += 1;
+    }
+    if groups_n > 0 || capped > 0 {
+        log::info!(
+            "scenery merge: {members_n} placements ({draws_before} draws) -> {groups_n} groups ({} draws), {:.1} MiB, \
+             {capped} squares left out by the cap, {:.0} ms",
+            models.len() - draws_first,
+            used as f64 / 1048576.0,
+            t.elapsed().as_secs_f64() * 1000.0
+        );
     }
 }
 
