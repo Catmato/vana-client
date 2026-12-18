@@ -82,7 +82,7 @@ fn entity(lua: &Lua, w: &World, id: u32, a: &Actor) -> mlua::Result<Table> {
     t.set("status", a.motion.status)?;
     t.set("hpp", a.hpp)?;
     t.set("claim", a.claim)?;
-    t.set("targetable", !a.untargetable && !a.target_off && !a.object)?;
+    t.set("targetable", !a.untargetable && !a.target_off)?;
     t.set("distance", a.target.distance(my_pos(w)))?;
     Ok(t)
 }

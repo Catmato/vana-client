@@ -1542,6 +1542,8 @@ struct FxChar<'a> {
     status: u8,
     moving: bool,
     posed: &'a [crate::dat::character::BoneXf],
+    /// Hidden by the game (World::actor_alpha 0: event hides, fades): not a stub model, whose effects still run.
+    hidden: bool,
 }
 
 /// The world's actors for the effects (fx::Actors): the ships (vita/ships.rs) and the characters, so the actions'
@@ -1649,7 +1651,7 @@ impl crate::fx::Actors for FxWorld<'_> {
         if let Some(s) = self.ship(id) {
             return s.4;
         }
-        self.chars.get(&id).is_none_or(|c| !c.model.shown)
+        self.chars.get(&id).is_none_or(|c| c.hidden)
     }
 
     /// The model generators' files: the character's own model files only. The desktop adds every equipment part
@@ -4837,7 +4839,11 @@ impl World {
             };
             let scale = model.ch.scale(motion.graph_size);
             let (status, moving, posed) = (motion.status, anim.ratio > 1e-4, anim.posed.as_slice());
-            chars.insert(id, FxChar { sub, sub_prev, gens_off, model, set, pos, face, scale, status, moving, posed });
+            let hidden = self.actor_alpha(id) <= 0.0;
+            chars.insert(
+                id,
+                FxChar { sub, sub_prev, gens_off, model, set, pos, face, scale, status, moving, posed, hidden },
+            );
         }
         // The event's scheduler tasks' effects side (generators, sounds: client/event.rs on_event_scheduler).
         for (file, name, a1, a2) in std::mem::take(&mut self.stage.fx_starts) {
@@ -6646,8 +6652,10 @@ impl World {
             t[0] += t0.elapsed();
             let scale = m.ch.scale(motion.graph_size);
             let fade = alphas.get(&salt).copied().unwrap_or(1.0);
-            if !m.shown
-                || fade <= 0.0
+            // A stub model (a home point crystal's 51, helpers' 50 / 52: a few millimetres tall) isn't drawn, but it is
+            // posed (as the desktop's): its effects ride its points.
+            let stub = !m.shown;
+            if fade <= 0.0
                 || capped.contains(&salt)
                 || (pos - eye).length() > char_far
                 || !render::visible(&planes, pos + Vec3::new(0.0, -scale, 0.0), 3.0 * scale)
@@ -6665,6 +6673,10 @@ impl World {
                 anim.posed_for = model_at;
             } else {
                 skipped += 1;
+            }
+            if stub {
+                t[1] += t1.elapsed();
+                return false;
             }
             // Footsteps (client/footsteps.rs wanted / POINTS): the foot points of a stepping actor near the eye, from
             // the pose (the desktop reads them back from the GPU).
@@ -8196,7 +8208,9 @@ impl World {
                 }
                 if !door {
                     let m = m.as_ref()?;
-                    if a.name.is_empty() || a.name.starts_with('_') || a.no_plate || a.object || !m.shown {
+                    // Objects and stub models (a home point: model 51, both) are targets too, as on the desktop
+                    // (target.rs candidate): they only have no plate or gauge.
+                    if a.name.is_empty() || a.name.starts_with('_') {
                         return None;
                     }
                 }
