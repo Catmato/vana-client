@@ -735,12 +735,26 @@ struct Once {
     ticks: f32,
     /// An effect file's own motion chunks, looked in before the model's (a TP move's motions: fx_plan).
     fx: Option<&'static [Animation]>,
+    /// Kept on its last frame until something replaces it (a worm's `sp1?` sink: retail's op 0x05 motion stays until
+    /// op 0x28 or another motion; it stays underground until `init` brings it up).
+    stay: bool,
 }
 
 impl Once {
     fn new(name: &str, rate: f32, kind: OnceKind) -> Self {
         let b = crate::motion::BLEND_TICKS;
-        Once { name: name.into(), phase: 0.0, rate, kind, blend: b, out: b, hold: None, ticks: 0.0, fx: None }
+        Once {
+            name: name.into(),
+            phase: 0.0,
+            rate,
+            kind,
+            blend: b,
+            out: b,
+            hold: None,
+            ticks: 0.0,
+            fx: None,
+            stay: false,
+        }
     }
 
     /// One of a scheduler's motions, with its op's rate and blends.
@@ -907,6 +921,7 @@ fn once_frames<'m>(m: &'m Model, set: Option<&'m MotionSet>, o: &Once) -> Option
         _ => own_chunks(m, set, &o.name),
     };
     let left = match o.hold {
+        _ if o.stay => !own.is_empty(),
         Some(h) => o.ticks < h && !own.is_empty(),
         None => own.iter().any(|a| o.phase * a.speed.max(0.01) < a.frames.saturating_sub(1) as f32),
     };
@@ -1213,6 +1228,17 @@ impl Anim {
         self.queue.clear();
         self.once = steps.pop_front();
         self.queue = steps;
+        self.name = "";
+    }
+
+    /// A sub-animation scheduler's op 0x05 (`init` / `ini1`..`ini3`, World::model_inits): it plays now, over what
+    /// played; `stay` keeps its last frame.
+    fn play_sub(&mut self, m: &Model, x: &dat::sched::Motion, stay: bool) {
+        if own_chunks(m, None, &x.name).is_empty() {
+            return;
+        }
+        self.queue.clear();
+        self.once = Some(Once { stay, ..Once::op(m, None, x, OnceKind::Other) });
         self.name = "";
     }
 
@@ -2445,6 +2471,9 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         my_race: 0,
         event: None,
         stage: Default::default(),
+        colour_alpha: HashMap::new(),
+        colour_fades: HashMap::new(),
+        sub_plays: Vec::new(),
         area_loading: None,
         event_ending: false,
         event_sets: HashMap::new(),
@@ -3127,6 +3156,14 @@ struct World {
     /// Cutscene staging (vita/cutscene.rs): the events' scheduler tasks, camera, fades and bound actors' bodies. It
     /// outlives an event, as retail's scheduler tasks do (a fade started near the end runs on).
     stage: super::cutscene::Stage,
+    /// Scheduler ops 0x29 / 0x2a / 0xa0 (fx ColorOp) on actors no event binds: the model colour's alpha (0x80 =
+    /// opaque) and fades toward a target (target, step a tick, ticks left), as Stage's. A worm's `ini1` takes it to 0
+    /// once it has sunk, its `init` brings it back up. Drawn, targeted and plated by it (World::actor_alpha).
+    colour_alpha: HashMap<u32, f32>,
+    colour_fades: HashMap<u32, (f32, f32, f32)>,
+    /// The motions of the sub-animation schedulers model_inits started: (actor, ticks until it plays, motion, stays
+    /// on its last frame).
+    sub_plays: Vec<(u32, f32, dat::sched::Motion, bool)>,
     /// An event area's scene being read off the main thread (World::switch_area): which scene, its result.
     area_loading: Option<(u16, Receiver<Result<AreaParts>>)>,
     /// The event is done but held (World::run_event) while its swap back to the zone's scene loads.
@@ -3422,6 +3459,9 @@ impl World {
                 }
                 self.stage.forget_files();
                 self.npc_names = HashMap::new();
+                self.colour_alpha.clear();
+                self.colour_fades.clear();
+                self.sub_plays.clear();
                 log::info!("zone dropped ({sets} battle sets freed); {}", super::heap_line());
             }
             NetEvent::Entity(u) => {
@@ -3442,6 +3482,9 @@ impl World {
                     if self.actors.remove(&u.id).is_some() {
                         self.effects.forget_actor(u.id);
                     }
+                    self.colour_alpha.remove(&u.id);
+                    self.colour_fades.remove(&u.id);
+                    self.sub_plays.retain(|p| p.0 != u.id);
                     self.ships.remove(&mut self.effects, u.id);
                     if self.target == Some(u.id) {
                         self.set_target(None);
@@ -4806,6 +4849,7 @@ impl World {
         let now = self.vana_secs();
         self.ships.take_loaded(&mut self.effects, now);
         self.model_inits();
+        self.pump_sub_plays(dt * 60.0);
         // The characters with their models in (and engaged PCs' battle sets), for the actions' schedulers.
         let t0 = Instant::now();
         let my_id = self.my_id();
@@ -4839,7 +4883,9 @@ impl World {
             };
             let scale = model.ch.scale(motion.graph_size);
             let (status, moving, posed) = (motion.status, anim.ratio > 1e-4, anim.posed.as_slice());
-            let hidden = self.actor_alpha(id) <= 0.0;
+            // The server's / an event's hide only (the desktop's model_hidden): a model faded out by its colour still
+            // runs its effects (a worm's `init` starts while it is at alpha 0).
+            let hidden = self.shown_alpha(id) <= 0.0;
             chars.insert(
                 id,
                 FxChar { sub, sub_prev, gens_off, model, set, pos, face, scale, status, moving, posed, hidden },
@@ -4906,15 +4952,37 @@ impl World {
                 }
             };
             let target = (argb >> 24) as f32;
-            if ticks <= 0.0 {
-                self.stage.fades.remove(&id);
-                self.stage.alpha.insert(id, target);
+            // A bound actor's goes to the event's staging, anyone else's to their own colour.
+            let (alpha, fades) = if self.event.is_some() && self.stage.poses.contains_key(&id) {
+                (&mut self.stage.alpha, &mut self.stage.fades)
             } else {
-                let from = self.stage.alpha.get(&id).copied().unwrap_or(128.0);
+                (&mut self.colour_alpha, &mut self.colour_fades)
+            };
+            if ticks <= 0.0 {
+                fades.remove(&id);
+                alpha.insert(id, target);
+            } else {
+                let from = alpha.get(&id).copied().unwrap_or(128.0);
                 let n = ticks.round().max(1.0);
-                self.stage.fades.insert(id, (target, (target - from) / n, n));
+                fades.insert(id, (target, (target - from) / n, n));
             }
         }
+        // The colour fades run on (cutscene.rs Stage::step's rule); back at opaque, the entry goes.
+        let ticks = dt * 60.0;
+        let alpha = &mut self.colour_alpha;
+        self.colour_fades.retain(|id, (target, step, left)| {
+            *left -= ticks;
+            let a = alpha.entry(*id).or_insert(128.0);
+            if *left < 0.0 {
+                *a = *target;
+                false
+            } else {
+                *a += *step * ticks;
+                true
+            }
+        });
+        let fading = &self.colour_fades;
+        self.colour_alpha.retain(|id, a| *a < 128.0 || fading.contains_key(id));
         // An event scheduler's op 0x05 / 0x28 on an actor the event binds (outside events, and for others, the
         // Vita's own motions stand: the actions' are played by World::action_motion).
         let motions = std::mem::take(&mut self.effects.motions);
@@ -5009,6 +5077,8 @@ impl World {
             self.actors.iter().filter(|(_, a)| self.model(&a.look).is_some()).map(|(id, _)| *id).collect();
         let (mut starts, mut stops, mut inits): (Vec<(u32, [u8; 4])>, Vec<(u32, [u8; 4])>, Vec<(u32, u8)>) =
             (Vec::new(), Vec::new(), Vec::new());
+        // The schedulers whose op 0x05 motions we play (Anim): every start but `inte`, and a monster's first `init`.
+        let mut plays: Vec<(u32, [u8; 4])> = Vec::new();
         for (id, a) in self.actors.iter_mut() {
             if !ready.contains(id) || a.door != 0 || matches!(a.look_kind, 2..=4) {
                 continue;
@@ -5024,6 +5094,9 @@ impl World {
                         starts.push((*id, *b"inte"));
                     } else {
                         inits.push((*id, a.sub[0]));
+                        if a.mob || a.sub_flag {
+                            plays.push((*id, *b"init"));
+                        }
                     }
                 }
             }
@@ -5066,6 +5139,45 @@ impl World {
         }
         for (id, name) in starts {
             self.effects.on_scheduler(id, id, u32::from_le_bytes(name));
+            if name != *b"inte" {
+                plays.push((id, name));
+            }
+        }
+        // Their op 0x05 motions are ours to play (drop_fx_outputs drops the effects' own): a new one replaces the last
+        // one's (op 0x5f stops it). `ini?`'s last motion stays (the sunk worm stays down).
+        for (id, name) in plays {
+            let Some(m) = self.actors.get(&id).and_then(|a| self.model(&a.look)) else { continue };
+            let n = std::str::from_utf8(&name).unwrap_or("");
+            let motions = sched_motions(&m, None, n);
+            self.sub_plays.retain(|p| p.0 != id);
+            let last = motions.len().saturating_sub(1);
+            for (i, x) in motions.into_iter().enumerate() {
+                let stay = n != "init" && i == last;
+                self.sub_plays.push((id, x.at as f32, x, stay));
+            }
+        }
+    }
+
+    /// The sub-animation schedulers' motions whose tick has come (World::sub_plays).
+    fn pump_sub_plays(&mut self, ticks: f32) {
+        if self.sub_plays.is_empty() {
+            return;
+        }
+        let mut due = Vec::new();
+        self.sub_plays.retain_mut(|p| {
+            p.1 -= ticks;
+            if p.1 <= 0.0 {
+                due.push((p.0, p.2.clone(), p.3));
+                false
+            } else {
+                true
+            }
+        });
+        for (id, x, stay) in due {
+            let Some(m) = self.actors.get(&id).and_then(|a| self.model(&a.look)) else { continue };
+            if let Some(a) = self.actors.get_mut(&id) {
+                a.anim.play_sub(&m, &x, stay);
+            }
         }
     }
 
@@ -6892,11 +7004,19 @@ impl World {
         let pressed = pad.buttons & !self.pad_was;
         self.pad_was = pad.buttons;
         let tap = |b: u32| pressed & b != 0;
-        // The target goes when it is gone too far.
+        // The target goes when it is gone too far, hidden, or a monster turned untargetable (target.rs invalid /
+        // drop_rule, FUN_10152c70: a worm going underground hides its name, 0x00E @0x2B bit 3; that one also
+        // disengages, here only while we fight).
         if let Some(id) = self.target {
             let me = self.me.as_ref().map_or(Vec3::ZERO, |m| m.drawn);
-            if self.actors.get(&id).is_none_or(|a| (a.drawn - me).length() > TARGET_DROP) {
+            let hidden = self.shown_alpha(id) <= 0.0;
+            let off = self.actors.get(&id).is_some_and(|a| a.mob && (a.untargetable || a.target_off));
+            if hidden || off || self.actors.get(&id).is_none_or(|a| (a.drawn - me).length() > TARGET_DROP) {
+                log::info!("target {id:#x} dropped (hidden {hidden}, untargetable monster {off})");
                 self.set_target(None);
+                if off && !hidden && self.engaged() {
+                    self.disengage();
+                }
             }
         }
         if self.logout_at.is_some() || self.ime.is_some() {
@@ -8071,6 +8191,17 @@ impl World {
     /// How an actor (or we) is drawn: 0 hidden, else its alpha (1 opaque). A bound actor follows its event's
     /// script (ops 0x22 / 0x4e / 0x90, op 0x6c's fade); others the server's hide bits (client/event.rs HideRule).
     fn actor_alpha(&self, id: u32) -> f32 {
+        let shown = self.shown_alpha(id);
+        let bound = self.event.is_some() && self.stage.poses.contains_key(&id);
+        match self.colour_alpha.get(&id) {
+            Some(a) if !bound => shown * (a / 128.0).clamp(0.0, 1.0),
+            _ => shown,
+        }
+    }
+
+    /// [`World::actor_alpha`] without the model colour of actors outside events: the server's or an event's hide,
+    /// and an event's fades.
+    fn shown_alpha(&self, id: u32) -> f32 {
         let bound = self.event.is_some() && self.stage.poses.contains_key(&id);
         let hidden = if bound {
             self.stage.hidden.contains(&id)

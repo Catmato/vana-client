@@ -52,7 +52,9 @@ Scripts pause while the game is zoning (no world to read), and `clock()` keeps r
 | `game.weather()` | the weather number |
 | `game.buffs()` | our status effect ids |
 
-An entity is `{id, index, name, kind, pos, heading, status, hpp, claim, targetable, distance}`. Positions are FFXI's,
+An entity is `{id, index, name, kind, pos, heading, status, hpp, claim, targetable, distance, hidden, target_off, sub,
+drawn, alpha}` (`hidden`: the server hides it; `target_off`: its "not a target" bit; `sub`: its sub-animation, a worm's 1 =
+underground; `drawn`: where it is drawn; `alpha`: how much of it shows, 0 = not drawn). Positions are FFXI's,
 so y points down.
 
 ## Acting (desktop names)

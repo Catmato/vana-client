@@ -84,6 +84,13 @@ fn entity(lua: &Lua, w: &World, id: u32, a: &Actor) -> mlua::Result<Table> {
     t.set("claim", a.claim)?;
     t.set("targetable", !a.untargetable && !a.target_off)?;
     t.set("distance", a.target.distance(my_pos(w)))?;
+    // The server's hide state (0x00E status 2 / 3, worms underground), its "not a target" bit, the sub-animation (a
+    // worm's 1 = burrowed), and how much of it is drawn (0 hidden or faded out).
+    t.set("hidden", a.server_hidden)?;
+    t.set("target_off", a.target_off)?;
+    t.set("sub", a.sub[0])?;
+    t.set("drawn", pos(lua, a.drawn)?)?;
+    t.set("alpha", w.actor_alpha(id))?;
     Ok(t)
 }
 
