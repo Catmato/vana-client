@@ -754,13 +754,25 @@ pub fn end_frame(dialog: bool) {
     unsafe { vglSwapBuffers(if dialog { GL_TRUE } else { GL_FALSE }) };
 }
 
+/// SCREENSHOTS HELD while a script or remote request runs (World sets it each frame): encoded at once, written to ux0
+/// only when it clears, on test.flush_shots() (SHOT_FLUSH) or past SHOT_HOLD_MAX bytes held. ux0 is the PS TV's USB
+/// stick: a shot's 786 KiB took ~5 s to write, and every model / effect file read waited behind it (console run 295:
+/// a cold effect file 9.4 s), which made the loads a script measures or waits on wrong.
+pub static SHOT_HOLD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static SHOT_FLUSH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Shots asked for and not yet on the card.
+pub static SHOTS_PENDING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+const SHOT_HOLD_MAX: usize = 24 << 20;
+
 /// The back buffer as a PNG (call before end_frame); written on the screenshot thread.
 pub fn screenshot(path: &Path) {
+    SHOTS_PENDING.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut px = vec![0u8; (W * H * 4) as usize];
     unsafe { glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, px.as_mut_ptr().cast()) };
     let sent = SHOTS.get_or_init(spawn_screenshots).as_ref().map(|tx| tx.send((path.to_path_buf(), px)));
     if !matches!(sent, Some(Ok(()))) {
         log::warn!("screenshot {}: no screenshot thread", path.display());
+        SHOTS_PENDING.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -778,26 +790,39 @@ fn spawn_screenshots() -> Option<std::sync::mpsc::Sender<(std::path::PathBuf, Ve
         // Off the main thread's core: unpinned, the encoding (1-2 s of CPU) could run on core 0 at the main thread's
         // priority and stall the game shortly after each shot (user, 2026-12-11; the same as run 039's loaders).
         crate::vita::sys::pin("screenshot", 0b110);
-        for (path, px) in rx {
-            // GL rows run bottom to top.
-            let row = (W * 4) as usize;
-            let mut flipped = Vec::with_capacity(px.len());
-            for y in (0..H as usize).rev() {
-                flipped.extend_from_slice(&px[y * row..(y + 1) * row]);
+        use std::sync::atomic::Ordering::Relaxed;
+        // Encoded shots waiting for the card: (path, PNG, when taken).
+        let mut held: Vec<(std::path::PathBuf, Vec<u8>, std::time::Instant)> = Vec::new();
+        loop {
+            match rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                Ok((path, px)) => {
+                    if let Some(png) = encode_shot(&path, px) {
+                        held.push((path, png, std::time::Instant::now()));
+                    } else {
+                        SHOTS_PENDING.fetch_sub(1, Relaxed);
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
-            drop(px);
-            let result = (|| -> Result<()> {
-                let f = std::io::BufWriter::new(std::fs::File::create(&path)?);
-                let mut e = png::Encoder::new(f, W as u32, H as u32);
-                e.set_color(png::ColorType::Rgba);
-                e.set_depth(png::BitDepth::Eight);
-                e.set_compression(png::Compression::Fast);
-                e.write_header()?.write_image_data(&flipped)?;
-                Ok(())
-            })();
-            match result {
-                Ok(()) => log::info!("screenshot: {}", path.display()),
-                Err(e) => log::warn!("screenshot {}: {e:#}", path.display()),
+            let bytes: usize = held.iter().map(|h| h.1.len()).sum();
+            let flush = SHOT_FLUSH.swap(false, Relaxed);
+            if held.is_empty() || (SHOT_HOLD.load(Relaxed) && !flush && bytes <= SHOT_HOLD_MAX) {
+                continue;
+            }
+            for (path, png, taken) in held.drain(..) {
+                let t = std::time::Instant::now();
+                match std::fs::write(&path, &png) {
+                    Ok(()) => log::info!(
+                        "screenshot: {} (held {:.1} s, written in {:.0} ms, {} KiB)",
+                        path.display(),
+                        (t - taken).as_secs_f32(),
+                        t.elapsed().as_secs_f32() * 1e3,
+                        png.len() >> 10
+                    ),
+                    Err(e) => log::warn!("screenshot {}: {e}", path.display()),
+                }
+                SHOTS_PENDING.fetch_sub(1, Relaxed);
             }
         }
     });
@@ -805,6 +830,38 @@ fn spawn_screenshots() -> Option<std::sync::mpsc::Sender<(std::path::PathBuf, Ve
         Ok(_) => Some(tx),
         Err(e) => {
             log::warn!("screenshot thread: {e}");
+            None
+        }
+    }
+}
+
+/// A read-back frame as a PNG in memory (GL rows run bottom to top; RGB: the alpha says nothing).
+fn encode_shot(path: &Path, px: Vec<u8>) -> Option<Vec<u8>> {
+    let t0 = std::time::Instant::now();
+    let row = (W * 4) as usize;
+    let mut flipped = Vec::with_capacity(px.len() / 4 * 3);
+    for y in (0..H as usize).rev() {
+        for p in px[y * row..(y + 1) * row].chunks_exact(4) {
+            flipped.extend_from_slice(&p[..3]);
+        }
+    }
+    drop(px);
+    let mut png_bytes = Vec::with_capacity(1 << 20);
+    let r = (|| -> Result<()> {
+        let mut e = png::Encoder::new(&mut png_bytes, W as u32, H as u32);
+        e.set_color(png::ColorType::Rgb);
+        e.set_depth(png::BitDepth::Eight);
+        e.set_compression(png::Compression::Fast);
+        e.write_header()?.write_image_data(&flipped)?;
+        Ok(())
+    })();
+    match r {
+        Ok(()) => {
+            log::info!("screenshot {} encoded in {:.0} ms", path.display(), t0.elapsed().as_secs_f32() * 1e3);
+            Some(png_bytes)
+        }
+        Err(e) => {
+            log::warn!("screenshot {}: {e:#}", path.display());
             None
         }
     }

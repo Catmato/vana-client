@@ -1607,9 +1607,47 @@ fn load_history() -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The typed lines written out on a thread of their own ("history"): a write to ux0 (the PS TV's USB stick) on the
+/// main thread stalled every typed line 50-90 ms, and seconds while a screenshot or a file read had the stick (console
+/// run 293: a 4.1 s frame on a script's `/ja`). Only the newest list is written when several wait.
 fn save_history(h: &[String]) {
-    if let Err(e) = std::fs::write(history_path(), h.join("\n") + "\n") {
-        log::warn!("history.txt: {e}");
+    static TX: std::sync::OnceLock<Option<Sender<String>>> = std::sync::OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = channel::<String>();
+        std::thread::Builder::new()
+            .name("history".into())
+            .stack_size(64 << 10)
+            .spawn(move || {
+                super::sys::pin("history", 0b110);
+                while let Ok(mut text) = rx.recv() {
+                    while let Ok(newer) = rx.try_recv() {
+                        text = newer;
+                    }
+                    let t = Instant::now();
+                    if let Err(e) = std::fs::write(history_path(), text) {
+                        log::warn!("history.txt: {e}");
+                    }
+                    if t.elapsed() > Duration::from_millis(20) {
+                        log::info!(
+                            "history.txt written in {:.1} ms (off the main thread)",
+                            t.elapsed().as_secs_f32() * 1e3
+                        );
+                    }
+                }
+            })
+            .ok()
+            .map(|_| tx)
+    });
+    let text = h.join("\n") + "\n";
+    match tx {
+        Some(tx) => {
+            let _ = tx.send(text);
+        }
+        None => {
+            if let Err(e) = std::fs::write(history_path(), text) {
+                log::warn!("history.txt: {e}");
+            }
+        }
     }
 }
 
@@ -5662,8 +5700,16 @@ impl World {
             return;
         }
         log::info!("typed: {line}");
+        let t_line = Instant::now();
         menu::remember(&mut self.history, line);
         save_history(&self.history);
+        self.send_line_rest(line);
+        if t_line.elapsed() > Duration::from_millis(20) {
+            log::info!("slow typed line: {:.1} ms", t_line.elapsed().as_secs_f32() * 1e3);
+        }
+    }
+
+    fn send_line_rest(&mut self, line: &str) {
         let grey = [0x80, 0x80, 0x80, 0x80];
         if let Some(args) = line.strip_prefix("/lua ").or((line == "/lua").then_some("")) {
             self.lua_command(args);
@@ -6719,6 +6765,8 @@ impl World {
                 super::sys::stay_awake();
             }
         }
+        let busy = self.script.is_some() || self.remote.as_ref().is_some_and(|r| r.1.busy());
+        crate::render::SHOT_HOLD.store(busy, std::sync::atomic::Ordering::Relaxed);
         let Some((srv, mut h)) = self.remote.take() else { return pad };
         let reqs = srv.poll();
         if !reqs.is_empty() {

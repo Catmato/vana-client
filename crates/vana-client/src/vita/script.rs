@@ -430,6 +430,11 @@ impl Host {
         }
     }
 
+    /// A coroutine is running or waiting (a request not yet answered, a script not ended).
+    pub fn busy(&self) -> bool {
+        !self.st.borrow().sleepers.is_empty()
+    }
+
     /// Requests finished since the last call.
     pub fn take_done(&mut self) -> Vec<(u64, Result<serde_json::Value, String>)> {
         std::mem::take(&mut self.done)
@@ -739,6 +744,19 @@ fn test_table(lua: &Lua) -> mlua::Result<Table> {
         })?,
     )?;
     t.set("busy", lua.create_function(|lua, ()| Ok(state(lua).borrow().busy))?)?;
+    // Shots are held in memory while a script runs (render::SHOT_HOLD): write them now, and how many are not yet on
+    // the card (wait for 0 before fetching them).
+    t.set(
+        "flush_shots",
+        lua.create_function(|_, ()| {
+            crate::render::SHOT_FLUSH.store(true, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        })?,
+    )?;
+    t.set(
+        "shots_pending",
+        lua.create_function(|_, ()| Ok(crate::render::SHOTS_PENDING.load(std::sync::atomic::Ordering::Relaxed)))?,
+    )?;
     t.set(
         "frame",
         lua.create_function(|lua, ()| {
