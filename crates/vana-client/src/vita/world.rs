@@ -2296,10 +2296,12 @@ fn draw_list_at(hud: &mut Hud, x: f32, w: f32, title: &str, rows: &[(String, [u8
             hud.say(">", x + 12.0, y, [255, 240, 160, 255]);
         }
         // A greyed row keeps a dim highlight under the cursor, so it still reads as unavailable.
+        // A coloured row (the Items list's green / yellow) keeps its colour under the cursor (user: the highlight
+        // looks like the yellow); white rows take the highlight.
         let c = match sel {
             true if *colour == GREY => [150, 145, 120, 255],
-            true => [255, 240, 160, 255],
-            false => *colour,
+            true if *colour == WHITE => [255, 240, 160, 255],
+            _ => *colour,
         };
         for line in label.split('\n') {
             let (left, right) = line.split_once('\t').unwrap_or((line, ""));
