@@ -6900,14 +6900,18 @@ impl World {
                     && ext.is_some_and(|e| e[0] == 1 && u16::from_le_bytes([e[2], e[3]]) & 0x4000 != 0))
         });
         let free = !self.inv_locks.contains_key(&(c, i)) && !worn;
-        let mut v = Vec::new();
-        // Equipment can be put on from here too (ours, not retail's): Equip first, greyed when worn, not for our
-        // job / level, or in a container we don't wear from.
-        if self.item_rec(id).is_some_and(|r| r.slots != 0) {
-            v.push(("Equip".into(), if !worn && self.wearable(c, id) { Item::EquipFrom(c, i) } else { Item::Off }));
+        let mut v = vec![
+            ("Use".into(), if usable { Item::UseItem(c, i) } else { Item::Off }),
+            ("Drop".into(), if free { Item::DropItem(c, i) } else { Item::Off }),
+        ];
+        // Equipment can be put on or taken off from here too (ours, not retail's; user: last row). Worn: Unequip
+        // (its slot emptied). Else Equip, greyed when not for our main job / level / race, or in a container we
+        // don't wear from.
+        if let Some(slot) = self.equip.iter().position(|&e| e == Some((c, i))) {
+            v.push(("Unequip".into(), Item::Equip(slot as u8, 0, 0)));
+        } else if self.item_rec(id).is_some_and(|r| r.slots != 0) {
+            v.push(("Equip".into(), if self.wearable(c, id) { Item::EquipFrom(c, i) } else { Item::Off }));
         }
-        v.push(("Use".into(), if usable { Item::UseItem(c, i) } else { Item::Off }));
-        v.push(("Drop".into(), if free { Item::DropItem(c, i) } else { Item::Off }));
         v
     }
 
