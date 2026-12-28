@@ -845,6 +845,11 @@ struct Anim {
     status: Option<u8>,
     /// The swing scheduler played last (combat.rs: not twice running when there is another).
     last_swing: String,
+    /// The playing `once` is a swing (Anim::swing): leaving engaged waits for it (user: the sheathe cut the last
+    /// attack short on a kill).
+    swinging: Option<String>,
+    /// A melee round of ours is still queued (World.rounds, set each frame): leaving engaged waits for it too.
+    round_due: bool,
     /// One-shots waiting their turn after `once`: a dual wield draw / sheathe's second hand ("in 0" op 0x84).
     queue: VecDeque<Once>,
     /// The weapon is drawn (actmotion.rs `drawn`, from the draw's start to the sheathe's): a carry bone rides its
@@ -1159,8 +1164,22 @@ impl Anim {
                 self.fx.push(*b"ntob");
             }
         }
-        self.weapon(m, set, motion.status);
-        self.status = Some(motion.status);
+        // Leaving engaged (not by death) waits for the round's swings: the status stays 1 for the draw / sheathe
+        // machine (and a monster's bton) until the last one has played out.
+        if self.swinging.is_some() && self.once.as_ref().map(|o| &o.name) != self.swinging.as_ref() {
+            self.swinging = None;
+        }
+        let status = if self.status == Some(1)
+            && motion.status != 1
+            && !matches!(motion.status, 2 | 3)
+            && (self.round_due || self.swinging.is_some())
+        {
+            1
+        } else {
+            motion.status
+        };
+        self.weapon(m, set, status);
+        self.status = Some(status);
         self.ratio = crate::motion::move_ratio(self.ratio, moved, dt, motion.speed, motion.speed_base, motion.status);
         let mut cur = Vec::new();
         // What shows now: (name, phase, looping, its blend in, its blend out).
@@ -1580,6 +1599,7 @@ impl Anim {
         // A swing cuts a draw short: the weapon is in hand from here (drawn was set at the draw's start).
         self.queue.clear();
         self.once = Some(Once::op(m, set, motion, OnceKind::Other));
+        self.swinging = self.once.as_ref().map(|o| o.name.clone());
         let len = if plan.length > 0 { plan.length } else { motion.ticks as u32 };
         Some((plan.hit_at.unwrap_or(0), len))
     }
@@ -4714,8 +4734,12 @@ impl World {
             std::mem::take(&mut self.held_lines).into_iter().partition(|(t, _)| *t <= now);
         self.held_lines = rest;
         for (_, lines) in due {
+            let targets: Vec<u32> = lines.iter().map(|l| l.2).collect();
             for (id, actor, target, work, which) in lines {
                 self.print_battle(id, actor, target, work, which);
+            }
+            for t in targets {
+                self.release_vitals(t);
             }
         }
     }
@@ -7250,6 +7274,13 @@ impl World {
         self.mounting.retain(|id, _| mounted.contains(id));
         let mount_alpha: HashMap<u32, f32> =
             self.mounting.iter().map(|(id, m)| (*id, m.1.unwrap_or(0.0))).filter(|m| m.1 < 1.0).collect();
+        // Actors with a melee round still queued hold their engaged motions (Anim.round_due).
+        for (id, a) in self.actors.iter_mut() {
+            a.anim.round_due = self.rounds.contains_key(id);
+        }
+        if let Some(me) = self.me.as_mut() {
+            me.anim.round_due = self.rounds.contains_key(&me.id);
+        }
         // Engaged PCs (status 1) play from their weapon's battle set, kept through the sheathe.
         let engaged: Vec<(u32, Option<String>)> = self
             .actors
@@ -9699,6 +9730,7 @@ impl World {
             if !rest.is_empty() {
                 self.rounds.insert(actor, (now + ticks(len), rest));
             }
+            // A swing's lines wait in held_lines (released when they print); one without lines releases now.
             self.release_vitals(target);
         }
     }
@@ -9706,6 +9738,7 @@ impl World {
     /// Whether a hit on `id` is still to land: a melee round's, or a file's action record not printed yet.
     fn hit_waiting(&self, id: u32) -> bool {
         self.rounds.values().any(|(_, hits)| hits.iter().any(|h| h.target == id))
+            || self.held_lines.iter().any(|(_, lines)| lines.iter().any(|l| l.2 == id))
             || self.fx_unprinted.iter().any(|w| {
                 w.1.records().iter().enumerate().any(|(k, (t, _))| *t == id && !w.3.get(k).copied().unwrap_or(true))
             })
