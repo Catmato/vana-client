@@ -25,6 +25,9 @@ pub struct Settings {
     pub tell_sound: bool,
     pub music_muted: bool,
     pub effects_muted: bool,
+    /// Items: Auto-sort, Sort type (menu::SORT_TYPE_NAMES index).
+    pub auto_sort: bool,
+    pub sort_type: u8,
 }
 
 fn path(name: &str) -> PathBuf {
@@ -39,6 +42,7 @@ const WEATHER: [&str; 7] = ["off", "25", "50", "60", "75", "full", "auto"];
 const SCENE: [(&str, u32); 7] =
     [("100", 100), ("85", 85), ("75", 75), ("67", 67), ("50", 50), ("auto67", 1067), ("auto50", 1050)];
 const ICONS: [&str; 4] = ["retail", "debuffs-first", "debuffs-only", "off"];
+const SORTS: [&str; 2] = ["category", "same-items"];
 
 fn on_off(b: bool) -> &'static str {
     if b { "on" } else { "off" }
@@ -68,6 +72,12 @@ impl Settings {
              # Party member icons: retail, debuffs-first, debuffs-only, off\n\
              party_member_icons = {}\n\
              \n\
+             # -- Items --\n\
+             # Auto-sort (the inventory sorts itself when it fills a slot): on, off\n\
+             auto_sort = {}\n\
+             # Sort type: category, same-items\n\
+             sort_type = {}\n\
+             \n\
              # -- Sound --\n\
              # Music volume and sound effects volume: 0 (off) to 100\n\
              music_volume = {}\n\
@@ -83,6 +93,8 @@ impl Settings {
             on_off(self.near_layer),
             on_off(self.damage_numbers),
             ICONS[self.party_icons as usize % ICONS.len()],
+            on_off(self.auto_sort),
+            SORTS[self.sort_type as usize % SORTS.len()],
             self.music.min(100),
             self.effects.min(100),
             on_off(self.music_muted),
@@ -126,6 +138,8 @@ impl Settings {
                     s.scene = SCENE.iter().find(|m| m.0 == value).ok_or_else(bad)?.1;
                 }
                 "damage_numbers" => s.damage_numbers = flag(&value).ok_or_else(bad)?,
+                "auto_sort" => s.auto_sort = flag(&value).ok_or_else(bad)?,
+                "sort_type" => s.sort_type = SORTS.iter().position(|w| *w == value).ok_or_else(bad)? as u8,
                 "tell_notification_sound" => s.tell_sound = flag(&value).ok_or_else(bad)?,
                 "music_muted" => s.music_muted = flag(&value).ok_or_else(bad)?,
                 "sound_effects_muted" => s.effects_muted = flag(&value).ok_or_else(bad)?,
@@ -227,6 +241,8 @@ mod tests {
             tell_sound: true,
             music_muted: false,
             effects_muted: false,
+            auto_sort: false,
+            sort_type: 0,
         }
     }
 
@@ -243,6 +259,8 @@ mod tests {
             tell_sound: false,
             music_muted: true,
             effects_muted: false,
+            auto_sort: true,
+            sort_type: 1,
         };
         assert_eq!(Settings::parse(&s.text(), d()), Ok(s));
     }

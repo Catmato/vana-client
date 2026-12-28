@@ -145,7 +145,7 @@ impl World {
             }
             Page::ShopSell => {
                 let mut v = Vec::new();
-                for (&(_, i), &(id, count, _)) in self.inv.range((0u8, 1u8)..=(0, 255)) {
+                for (i, id, count) in self.inv_listed() {
                     if id == 0 {
                         continue;
                     }

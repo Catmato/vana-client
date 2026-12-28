@@ -142,6 +142,8 @@ enum ScriptSend {
 /// The least time between a script's typed lines (World.script_sends).
 const SEND_GAP: Duration = Duration::from_millis(1000);
 
+#[path = "itemsort.rs"]
+mod itemsort;
 /// The game side of the Lua API (vita/script.rs runs the scripts).
 #[path = "script_api.rs"]
 mod script_api;
@@ -2987,6 +2989,7 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         shop: None,
         synth: Default::default(),
         inv_max: [0; 18],
+        item_view: Default::default(),
     };
     // The Config menu's settings from settings.txt (vita/settings.rs; made with these defaults when missing).
     let (kept, notes) = super::settings::at_start(w.settings());
@@ -3555,6 +3558,8 @@ struct World {
     synth: synth::Synth,
     /// s2c 0x01C: each container's ItemNum (1 + its size; 0 before the packet).
     inv_max: [u8; 18],
+    /// The inventory's list order and its sort (vita/itemsort.rs).
+    item_view: itemsort::ItemView,
     /// The Emotes page's Motion box: emotes go out as "/<emote> motion" (motion only).
     emote_motion: bool,
     /// 0x0DF: (hp, mp, tp, hp%, mp%).
@@ -4256,6 +4261,9 @@ impl World {
                 } else {
                     self.inv_locks.insert((container, index), lock);
                 }
+                if container == 0 {
+                    self.view_set(index, id);
+                }
                 if id == 0 {
                     self.inv.remove(&(container, index));
                 } else {
@@ -4277,6 +4285,9 @@ impl World {
                 }
                 if count == 0 {
                     self.inv.remove(&(container, index));
+                    if container == 0 {
+                        self.view_drop(index);
+                    }
                 } else if let Some(s) = self.inv.get_mut(&(container, index)) {
                     s.1 = count;
                 }
@@ -5144,6 +5155,7 @@ impl World {
             Page::Trade | Page::TradePick(_) | Page::TradeCount(..) => return self.trade_rows(m.page),
             Page::Shop | Page::ShopBuy | Page::ShopSell | Page::ShopCount(..) => return self.shop_rows(m.page),
             p if p.is_synth() => return self.synth_rows(p),
+            Page::ItemSort | Page::ItemSortAsk => return self.sort_rows(m.page),
             _ => {}
         }
         m.items(&menu::Ctx {
@@ -5184,6 +5196,11 @@ impl World {
             return;
         }
         let Some(m) = &mut self.menu else { return };
+        // TRIANGLE on the Items list: its Sort menu (retail's itmsort2).
+        if m.page == Page::Items && tap(button::TRIANGLE) {
+            m.open(Page::ItemSort);
+            return;
+        }
         if tap(button::UP) {
             m.move_cursor(-1, rows.len());
         }
@@ -5304,6 +5321,17 @@ impl World {
             | Item::SynthCountOk
             | Item::SynthGo
             | Item::SynthNo => self.synth_pick(item),
+            Item::SortNow | Item::SortCancel => self.sort_pick(item),
+            Item::AutoSort(on) => {
+                self.settings_dirty = true;
+                super::menu::AUTO_SORT.store(on, std::sync::atomic::Ordering::Relaxed);
+                log::info!("auto-sort {}", if on { "on" } else { "off" });
+            }
+            Item::SortType(n) => {
+                self.settings_dirty = true;
+                super::menu::SORT_TYPE.store(n % 2, std::sync::atomic::Ordering::Relaxed);
+                log::info!("sort type: {}", super::menu::SORT_TYPE_NAMES[n as usize % 2]);
+            }
             Item::Page(p) => {
                 m.open(p);
                 if p == Page::Scripts {
@@ -5596,6 +5624,8 @@ impl World {
             music_muted: self.muted.0,
             effects_muted: self.muted.1,
             tell_sound: self.tell_sound,
+            auto_sort: super::menu::AUTO_SORT.load(Relaxed),
+            sort_type: super::menu::SORT_TYPE.load(Relaxed),
         }
     }
 
@@ -5609,6 +5639,8 @@ impl World {
         self.volumes = (s.music.min(100), s.effects.min(100));
         self.muted = (s.music_muted, s.effects_muted);
         self.tell_sound = s.tell_sound;
+        super::menu::AUTO_SORT.store(s.auto_sort, Relaxed);
+        super::menu::SORT_TYPE.store(s.sort_type % 2, Relaxed);
         self.volumes_out();
     }
 
@@ -6637,6 +6669,7 @@ impl World {
                 // A hand-over is titled with the NPC's name.
                 Page::Trade => self.trade.npc.map(|(n, _)| format!("Trade: {}", self.trade_name(n))),
                 p if p.is_shop() => self.shop_title(p),
+                Page::Items => Some("Items   (TRIANGLE: Sort)".into()),
                 _ => None,
             };
             let theirs = m.page == Page::Trade && self.trade.theirs_at.is_some();
@@ -6967,8 +7000,11 @@ impl World {
     fn item_rows(&self) -> Vec<(String, Item)> {
         // Gil is not listed (user: it isn't an item to pick; Status / Trade show it).
         let mut v = Vec::new();
-        for c in [3u8, 0] {
-            for (&(_, i), &(id, count, _)) in self.inv.range((c, 1)..=(c, 255)) {
+        // Temporary items, then the inventory in its list order (vita/itemsort.rs).
+        let temp = self.inv.range((3u8, 1u8)..=(3, 255)).map(|(&(_, i), &(id, n, _))| (3u8, i, id, n));
+        let listed: Vec<_> = temp.chain(self.inv_listed().into_iter().map(|(i, id, n)| (0u8, i, id, n))).collect();
+        {
+            for (c, i, id, count) in listed {
                 let rec = self.item_rec(id);
                 // Worn items show green (draw_menu), no "(worn)" mark (user).
                 let label =
@@ -8479,6 +8515,7 @@ impl World {
         self.trade_update();
         self.shop_update();
         self.synth_update();
+        self.sort_tick();
         if self.settings_dirty
             && !self.menu.as_ref().is_some_and(|m| {
                 matches!(m.page, Page::ConfigGraphics | Page::ConfigUi | Page::ConfigSound | Page::Debug)

@@ -128,7 +128,7 @@ impl World {
             }
             Page::SynthPick(k) => {
                 let mut v = Vec::new();
-                for (&(_, i), &(id, n, _)) in self.inv.range((0u8, 1u8)..=(0, 255)) {
+                for (i, id, n) in self.inv_listed() {
                     if id == 0 {
                         continue;
                     }

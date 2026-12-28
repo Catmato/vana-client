@@ -57,6 +57,9 @@ pub enum Page {
     ShopCount(bool, u8),
     /// Synthesis (vita/synth.rs): our crystals, the window (crystal + 8 slots), slot k's inventory, how many of a
     /// stack (slot, inventory slot).
+    /// The Items list's Sort menu (TRIANGLE; vita/itemsort.rs) and Auto sort's Yes / No.
+    ItemSort,
+    ItemSortAsk,
     SynthCrystal,
     Synth,
     SynthPick(u8),
@@ -154,6 +157,11 @@ pub enum Item {
     SynthCountOk,
     SynthGo,
     SynthNo,
+    /// Sort now / back (vita/itemsort.rs); the Config rows Auto-sort and Sort type (the setting to change to).
+    SortNow,
+    SortCancel,
+    AutoSort(bool),
+    SortType(u8),
     /// Opens the keyboard.
     Type,
     /// Config > Sound: the /tell notification sound on / off.
@@ -349,7 +357,18 @@ fn ui_rows(v: &mut Vec<(String, Item)>) {
         format!("Party member icons: {}", PARTY_ICON_NAMES[icons as usize % 4]),
         Item::PartyIcons((icons + 1) % 4),
     ));
+    let auto = AUTO_SORT.load(std::sync::atomic::Ordering::Relaxed);
+    v.push((format!("Auto-sort: {}", if auto { "On" } else { "Off" }), Item::AutoSort(!auto)));
+    let ty = SORT_TYPE.load(std::sync::atomic::Ordering::Relaxed);
+    v.push((format!("Sort type: {}", SORT_TYPE_NAMES[ty as usize % 2]), Item::SortType((ty + 1) % 2)));
 }
+
+/// Config "Auto-sort" (retail 0x9a): the inventory sorts itself when it fills a slot (vita/itemsort.rs). Off by
+/// default.
+pub static AUTO_SORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Config "Sort type" (retail 0xca): 0 by category (the item record's key, then id), 1 identical items together.
+pub static SORT_TYPE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+pub const SORT_TYPE_NAMES: [&str; 2] = ["By category", "Same items together"];
 
 /// Config > Sound: the volumes (when there is sound output) and the tell's notification sound.
 fn sound_rows(c: &Ctx, v: &mut Vec<(String, Item)>) {
@@ -781,6 +800,8 @@ impl Menu {
             Page::Synth => "Synthesis",
             Page::SynthPick(_) => "Synthesis: choose a material",
             Page::SynthCount(..) => "Synthesis: how many?",
+            Page::ItemSort => "Sort",
+            Page::ItemSortAsk => "Sort the inventory?",
             Page::ConfigGraphics => "Graphics",
             Page::ConfigUi => "UI",
             Page::ConfigSound => "Sound",
@@ -873,6 +894,8 @@ impl Menu {
             | Page::Synth
             | Page::SynthPick(_)
             | Page::SynthCount(..)
+            | Page::ItemSort
+            | Page::ItemSortAsk
             | Page::Party
             | Page::PartyKick
             | Page::PartyLeader
