@@ -60,6 +60,7 @@ pub enum Page {
     /// The Items list's Sort menu (TRIANGLE; vita/itemsort.rs) and Auto sort's Yes / No.
     ItemSort,
     ItemSortAsk,
+    ItemSortManual,
     SynthCrystal,
     Synth,
     SynthPick(u8),
@@ -160,6 +161,8 @@ pub enum Item {
     /// Sort now / back (vita/itemsort.rs); the Config rows Auto-sort and Sort type (the setting to change to).
     SortNow,
     SortCancel,
+    /// Manual sort: pick / move to this inventory slot.
+    SortMove(u8),
     AutoSort(bool),
     SortType(u8),
     /// Opens the keyboard.
@@ -802,6 +805,7 @@ impl Menu {
             Page::SynthCount(..) => "Synthesis: how many?",
             Page::ItemSort => "Sort",
             Page::ItemSortAsk => "Sort the inventory?",
+            Page::ItemSortManual => "Manual sort",
             Page::ConfigGraphics => "Graphics",
             Page::ConfigUi => "UI",
             Page::ConfigSound => "Sound",
@@ -896,6 +900,7 @@ impl Menu {
             | Page::SynthCount(..)
             | Page::ItemSort
             | Page::ItemSortAsk
+            | Page::ItemSortManual
             | Page::Party
             | Page::PartyKick
             | Page::PartyLeader

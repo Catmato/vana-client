@@ -4,7 +4,9 @@
 //! type "By category", config 0xca 0) or pulls identical ids next to their first (0xca 1), then c2s 0x03A {0} makes
 //! the server merge split stacks (LSB: merging only). Not saved: a login lists the bag in slot order, sorted at once
 //! with Auto-sort on (config 0x9a: a fall in free slots sorts, the login load included). The Items list, Sell,
-//! Trade and the synthesis material list show the bag in this order. Manual sort and the Recycle Bin are not done.
+//! Trade and the synthesis material list show the bag in this order. Manual sort (FUN_101f0b30) moves a row in the
+//! view, splits one off a stack (the same row twice) or merges a stack into another of the same item (c2s 0x029).
+//! The Recycle Bin is not done.
 
 use super::*;
 use std::sync::atomic::Ordering::Relaxed;
@@ -34,6 +36,10 @@ pub(super) struct ItemView {
     /// The login's load is in (a second without updates after the first): until then rows are listed in slot order
     /// (LSB sends the worn items first), after it a new one goes to the end.
     settled: bool,
+    /// Manual sort's picked row (its slot), and a split sent from it: the new slot it makes doesn't Auto-sort
+    /// (FUN_101f0b30 sets the inventory record's +6).
+    pub(super) held: Option<u8>,
+    hold: bool,
 }
 
 /// Seconds without updates that end the login's load.
@@ -152,11 +158,21 @@ impl World {
             self.item_view.settled = true;
             log::info!("items: inventory loaded ({} rows listed in slot order)", self.item_view.order.len());
         }
+        if self.item_view.held.is_some() && self.menu.as_ref().is_none_or(|m| m.page != Page::ItemSortManual) {
+            self.item_view.held = None;
+        }
         let Some(now) = self.inv_free() else { return };
         let v = &mut self.item_view;
         let last = if v.changed { 0x52 } else { v.free_last.unwrap_or(0x52) };
+        // Manual sort's split: its new slot keeps its place at the end.
+        if v.hold && now < last {
+            v.hold = false;
+            v.changed = false;
+            v.free_last = Some(now);
+            return;
+        }
         let auto = super::menu::AUTO_SORT.load(Relaxed);
-        if auto && now < last && v.quiet >= SORT_DELAY && self.menu.is_none() {
+        if auto && v.settled && now < last && v.quiet >= SORT_DELAY && self.menu.is_none() {
             log::info!("items: Auto-sort ({last} -> {now} free)");
             self.sort_inventory();
             self.item_view.free_last = Some(now);
@@ -171,12 +187,22 @@ impl World {
         }
     }
 
-    /// The Sort menu's rows (TRIANGLE on Items): Auto sort asks first; Manual sort and the Recycle Bin are greyed.
+    /// The Sort menu's rows (TRIANGLE on Items): Auto sort asks first; the Recycle Bin is greyed. Manual sort lists
+    /// the inventory (temporary items can't be moved), the picked row marked.
     pub(super) fn sort_rows(&self, page: Page) -> Vec<(String, Item)> {
         match page {
+            Page::ItemSortManual => self
+                .inv_listed()
+                .into_iter()
+                .map(|(i, id, n)| {
+                    let count = if n > 1 { format!(" x{n}") } else { String::new() };
+                    let mark = if self.item_view.held == Some(i) { "* " } else { "" };
+                    (format!("{mark}{}{count}", self.item_name(id)), Item::SortMove(i))
+                })
+                .collect(),
             Page::ItemSort => vec![
                 ("Auto sort".into(), Item::Page(Page::ItemSortAsk)),
-                ("Manual sort".into(), Item::NotYet("Manual sort")),
+                ("Manual sort".into(), Item::Page(Page::ItemSortManual)),
                 ("Recycle Bin".into(), Item::NotYet("Recycle Bin")),
             ],
             Page::ItemSortAsk => vec![("Yes".into(), Item::SortNow), ("No".into(), Item::SortCancel)],
@@ -184,7 +210,54 @@ impl World {
         }
     }
 
+    /// Manual sort's title: what CROSS does now.
+    pub(super) fn manual_title(&self) -> String {
+        match self.item_view.held.and_then(|i| self.inv.get(&(0, i))) {
+            Some(s) => format!("Move {} where?", self.item_name(s.0)),
+            None => "Manual sort: pick an item".into(),
+        }
+    }
+
+    /// FUN_101f0b30 / FUN_101dbed0: the first CROSS holds a row, the second moves it there: the same row splits one
+    /// off a stack (0x029 to slot 0x52), a row of the same item takes the stack (0x029: LSB moves what fits).
+    fn manual_move(&mut self, to: u8) {
+        let Some(from) = self.item_view.held.take() else {
+            self.item_view.held = Some(to);
+            return;
+        };
+        let Some(&(id, count, _)) = self.inv.get(&(0, from)) else { return };
+        let stack = self.item_rec(id).map_or(1, |r| r.stack.max(1) as u32);
+        let mv = |w: &World, n: u32, to: u8| {
+            let mut b = vec![0u8; 8];
+            b[0..4].copy_from_slice(&n.to_le_bytes());
+            (b[4], b[5], b[6], b[7]) = (0, 0, from, to);
+            let _ = w.net.commands.send(NetCommand::Packet { id: 0x029, body: b });
+        };
+        if to == from {
+            if count > 1 && stack > 1 {
+                log::info!("items: manual sort splits one off slot {from} (c2s 0x029)");
+                mv(self, 1, 0x52);
+                self.item_view.hold = true;
+            }
+            return;
+        }
+        if self.inv.get(&(0, to)).is_some_and(|s| s.0 == id) {
+            log::info!("items: manual sort merges slot {from} into slot {to} (c2s 0x029)");
+            mv(self, count, to);
+        }
+        let o = &mut self.item_view.order;
+        if let (Some(a), Some(b)) = (o.iter().position(|&i| i == from), o.iter().position(|&i| i == to)) {
+            let x = o.remove(a);
+            o.insert(b, x);
+            log::info!("items: manual sort moved slot {from} to row {b}");
+        }
+    }
+
     pub(super) fn sort_pick(&mut self, item: Item) {
+        if let Item::SortMove(i) = item {
+            self.manual_move(i);
+            return;
+        }
         if matches!(item, Item::SortNow) {
             self.sort_inventory();
         }

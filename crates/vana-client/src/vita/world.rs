@@ -2264,6 +2264,7 @@ const GREY: [u8; 4] = [128, 128, 128, 255];
 /// Items list rows: worn items, usable items.
 const WORN_GREEN: [u8; 4] = [130, 230, 130, 255];
 const USABLE_YELLOW: [u8; 4] = [240, 220, 110, 255];
+const HELD_BLUE: [u8; 4] = [130, 200, 255, 255];
 
 /// Breaks text into lines of at most `n` characters at spaces (the menu's '\n' rows); its own newlines kept.
 fn wrap_words(text: &str, n: usize) -> String {
@@ -5155,7 +5156,7 @@ impl World {
             Page::Trade | Page::TradePick(_) | Page::TradeCount(..) => return self.trade_rows(m.page),
             Page::Shop | Page::ShopBuy | Page::ShopSell | Page::ShopCount(..) => return self.shop_rows(m.page),
             p if p.is_synth() => return self.synth_rows(p),
-            Page::ItemSort | Page::ItemSortAsk => return self.sort_rows(m.page),
+            Page::ItemSort | Page::ItemSortAsk | Page::ItemSortManual => return self.sort_rows(m.page),
             _ => {}
         }
         m.items(&menu::Ctx {
@@ -5199,6 +5200,11 @@ impl World {
         // TRIANGLE on the Items list: its Sort menu (retail's itmsort2).
         if m.page == Page::Items && tap(button::TRIANGLE) {
             m.open(Page::ItemSort);
+            return;
+        }
+        // Manual sort: CIRCLE lets go of the held row first.
+        if m.page == Page::ItemSortManual && self.item_view.held.is_some() && tap(button::CIRCLE) {
+            self.item_view.held = None;
             return;
         }
         if tap(button::UP) {
@@ -5321,7 +5327,7 @@ impl World {
             | Item::SynthCountOk
             | Item::SynthGo
             | Item::SynthNo => self.synth_pick(item),
-            Item::SortNow | Item::SortCancel => self.sort_pick(item),
+            Item::SortNow | Item::SortCancel | Item::SortMove(_) => self.sort_pick(item),
             Item::AutoSort(on) => {
                 self.settings_dirty = true;
                 super::menu::AUTO_SORT.store(on, std::sync::atomic::Ordering::Relaxed);
@@ -6647,6 +6653,10 @@ impl World {
                 let colour = match i {
                     // The Items list (user): worn green, usable yellow.
                     Item::Page(Page::ItemSub(c, k)) if self.equip.contains(&Some((c, k))) => WORN_GREEN,
+                    // Manual sort: the held row light blue, else the Items list's colours.
+                    Item::SortMove(k) if self.item_view.held == Some(k) => HELD_BLUE,
+                    Item::SortMove(k) if self.equip.contains(&Some((0, k))) => WORN_GREEN,
+                    Item::SortMove(k) if self.item_usable(0, k) || self.synth_crystal_at(0, k) => USABLE_YELLOW,
                     // Crystals too (their Use opens synthesis; retail FUN_101e2a40 colours type 8 yellow).
                     Item::Page(Page::ItemSub(c, k)) if self.item_usable(c, k) || self.synth_crystal_at(c, k) => {
                         USABLE_YELLOW
@@ -6670,6 +6680,7 @@ impl World {
                 Page::Trade => self.trade.npc.map(|(n, _)| format!("Trade: {}", self.trade_name(n))),
                 p if p.is_shop() => self.shop_title(p),
                 Page::Items => Some("Items   (TRIANGLE: Sort)".into()),
+                Page::ItemSortManual => Some(self.manual_title()),
                 _ => None,
             };
             let theirs = m.page == Page::Trade && self.trade.theirs_at.is_some();
@@ -6725,7 +6736,9 @@ impl World {
                 Page::ShopCount(true, i) => Some((0, i)),
                 _ => None,
             },
-            Item::ShopRow(true, i) | Item::SynthCrystalPick(i) | Item::SynthPut(_, i) => Some((0, i)),
+            Item::ShopRow(true, i) | Item::SynthCrystalPick(i) | Item::SynthPut(_, i) | Item::SortMove(i) => {
+                Some((0, i))
+            }
             Item::SynthSlot(k) => Some(self.synth_slot_inv(k)?),
             Item::UseItem(c, i) | Item::Describe(c, i) | Item::Page(Page::ItemSub(c, i)) => Some((c, i)),
             Item::Equip(_, c, i) if i != 0 => Some((c, i)),
