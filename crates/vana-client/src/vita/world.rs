@@ -2275,9 +2275,22 @@ fn printf(f: &str, args: &[String]) -> String {
 }
 
 /// A list box at `x`, `w` wide; no cursor: a panel of lines.
-fn draw_list_at(hud: &mut Hud, x: f32, w: f32, title: &str, rows: &[(String, [u8; 4])], cursor: Option<usize>) {
+/// Returns the panel's bottom.
+fn draw_list_at(hud: &mut Hud, x: f32, w: f32, title: &str, rows: &[(String, [u8; 4])], cursor: Option<usize>) -> f32 {
+    draw_list_n(hud, x, w, title, rows, cursor, 20)
+}
+
+/// draw_list_at showing at most `shown` rows (scrolling).
+fn draw_list_n(
+    hud: &mut Hud,
+    x: f32,
+    w: f32,
+    title: &str,
+    rows: &[(String, [u8; 4])],
+    cursor: Option<usize>,
+    shown: usize,
+) -> f32 {
     let line_h = 18.0;
-    let shown = 20usize;
     let at = cursor.unwrap_or(0);
     let first = at.saturating_sub(shown - 1);
     let visible = &rows[first..rows.len().min(first + shown)];
@@ -2319,6 +2332,7 @@ fn draw_list_at(hud: &mut Hud, x: f32, w: f32, title: &str, rows: &[(String, [u8
     if rows.len() > shown {
         hud.say(&format!("{}/{}", cursor + 1, rows.len()), x + w - 60.0, y0 + 8.0, [160, 160, 200, 255]);
     }
+    y0 + h
 }
 
 /// SendResRdy's wait (client/mod.rs res_rdy, FUN_10096640): in the Mog House 20 ticks (the server then sends the
@@ -5142,9 +5156,9 @@ impl World {
             }
             return;
         }
-        // The trade count page: LEFT / RIGHT 10, L / R 1 (held, they repeat).
+        // The shop / trade count pages: LEFT / RIGHT 1, L / R 10 (held, they repeat; user).
         if let Page::ShopCount(sell, idx) = m.page {
-            let step: i32 = [(button::LEFT, -10), (button::RIGHT, 10), (button::L_TRIGGER, -1), (button::R_TRIGGER, 1)]
+            let step: i32 = [(button::LEFT, -1), (button::RIGHT, 1), (button::L_TRIGGER, -10), (button::R_TRIGGER, 10)]
                 .iter()
                 .filter(|(b, _)| tap(*b) || repeat & *b != 0)
                 .map(|b| b.1)
@@ -5155,7 +5169,7 @@ impl World {
             }
         }
         if let Page::TradeCount(_, inv) = m.page {
-            let step: i32 = [(button::LEFT, -10), (button::RIGHT, 10), (button::L_TRIGGER, -1), (button::R_TRIGGER, 1)]
+            let step: i32 = [(button::LEFT, -1), (button::RIGHT, 1), (button::L_TRIGGER, -10), (button::R_TRIGGER, 10)]
                 .iter()
                 .filter(|(b, _)| tap(*b) || repeat & *b != 0)
                 .map(|b| b.1)
@@ -6563,7 +6577,23 @@ impl World {
                 _ => None,
             };
             let theirs = m.page == Page::Trade && self.trade.theirs_at.is_some();
-            draw_list_at(hud, 24.0, 340.0, title.as_deref().unwrap_or(m.title()), &rows, (!theirs).then_some(m.cursor));
+            // A shop's lists show 16 rows, so its gil window below stays clear of the chat log.
+            let shown = if m.page.is_shop() { 16 } else { 20 };
+            let title = title.as_deref().unwrap_or(m.title());
+            let bottom = draw_list_n(hud, 24.0, 340.0, title, &rows, (!theirs).then_some(m.cursor), shown);
+            // A shop's own gil window under its list (retail's "Current Gil").
+            if m.page.is_shop() {
+                // inventory.rs gil_text (desktop-only module): thousands separated, "  G".
+                let g = self.inv.get(&(0, 0)).map_or(0, |s| s.1).min(999_999_999);
+                let gil = match g {
+                    0..1000 => format!("{g}  G"),
+                    1000..1_000_000 => format!("{},{:03}  G", g / 1000, g % 1000),
+                    _ => format!("{},{:03},{:03}  G", g / 1_000_000, g / 1000 % 1000, g % 1000),
+                };
+                hud.panel(24.0, bottom + 4.0, 200.0, 44.0, 1.0);
+                hud.say("Current Gil", 36.0, bottom + 8.0, [200, 200, 255, 255]);
+                hud.say(&gil, 24.0 + 200.0 - 12.0 - hud.say_width(&gil), bottom + 26.0, WHITE);
+            }
             if m.page == Page::Trade && self.trade.is_open() {
                 self.draw_trade_theirs(hud);
             }

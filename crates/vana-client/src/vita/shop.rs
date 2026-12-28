@@ -1,7 +1,7 @@
 //! NPC shops (client/shop.rs, MODLOG "NPC shops"): s2c 0x03E opens the shop (Buy / Sell), 0x03C fills the stock
 //! by ShopIndex; c2s 0x083 buys (s2c 0x03F answers), 0x084 appraises a slot (s2c 0x03D Type 0 its price) and 0x084 +
 //! 0x085 sell it (0x03D Type 1). The Vita's pages: Shop (Buy / Sell), ShopBuy (the stock, priced), ShopSell (the
-//! inventory, appraised prices shown), ShopCount (how many: LEFT / RIGHT 10, L / R 1; CROSS buys or sells). Closing
+//! inventory, appraised prices shown), ShopCount (how many: LEFT / RIGHT 1, L / R 10; CROSS buys or sells). Closing
 //! sends nothing. Guild shops (0x086) are not done.
 
 use super::*;
@@ -242,13 +242,10 @@ impl World {
         self.shop_packet(0x084, b);
     }
 
-    /// The shop pages' titles with the gil: Buy and Sell the gil held, the count page the total.
+    /// The count page's title with the total (the gil held has its own window, World::draw_menu).
     pub(super) fn shop_title(&self, page: Page) -> Option<String> {
         let s = self.shop.as_ref()?;
-        let gil = self.inv.get(&(0, 0)).map_or(0, |s| s.1);
         match page {
-            Page::ShopBuy => Some(format!("Buy  (you have {gil} gil)")),
-            Page::ShopSell => Some(format!("Sell  (you have {gil} gil)")),
             Page::ShopCount(sell, idx) => {
                 let unit = if sell {
                     let id = self.inv.get(&(0, idx)).map_or(0, |s| s.0);
@@ -262,7 +259,7 @@ impl World {
         }
     }
 
-    /// The count page's LEFT / RIGHT (10) and L / R (1), from 1 to the most allowed.
+    /// The count page's LEFT / RIGHT (1) and L / R (10), from 1 to the most allowed.
     pub(super) fn shop_count_step(&mut self, sell: bool, idx: u8, step: i32) {
         let max = self.shop_max(sell, idx) as i32;
         if let Some(s) = &mut self.shop {
