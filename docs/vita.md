@@ -78,9 +78,8 @@ A USB keyboard does not type on a PS TV.
 
 ## Not there yet
 
-Trade, search, linkshells, synthesis, the map, missions and quests menus, bazaar, macros, character
-creation, cutscene staging (event dialogue shows, actors are not moved), some effect kinds (distortion, rings,
-flares, morphs). Long zone loads (a few seconds, up to ~12 in the biggest zones) freeze the screen while they run.
+Trade, search, linkshells, synthesis, the map, missions and quests menus, bazaar, macros and character
+creation. Long zone loads (a few seconds, up to ~12 in the biggest zones) freeze the screen while they run.
 
 Performance: 60 fps in most towns and fields on a PS TV. The slowest places are those with heavy scenery or
 effects (The Garden of Ru'Hmet, Walk of Echoes' confluxes, Al'Taieu, Western Adoulin), at roughly 25-50 fps. Large
