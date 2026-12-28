@@ -3397,8 +3397,9 @@ struct World {
     my_plate: crate::client::net::SelfPlate,
     /// Weapon skill files counted as on each character for the effects (FxWorld.skill); cleared at a zone drop.
     fx_skill_files: HashMap<u32, Vec<u32>>,
-    /// Emotes from s2c 0x05A waiting for their actor's model and files (pump_emotes): (actor, motion index, when).
-    emote_asks: Vec<(u32, u32, Instant)>,
+    /// Emotes from s2c 0x05A waiting for their actor's model and files (pump_emotes): (actor, motion index, the
+    /// effects' second actor, when).
+    emote_asks: Vec<(u32, u32, u32, Instant)>,
     /// Actors playing an emote: the motion set key their event_sets entry holds while it plays.
     emoting: HashMap<u32, String>,
     /// The emote files each actor last played from, for the effects' look-up of its scheduler (FxWorld.files: the
@@ -9979,10 +9980,10 @@ impl World {
             }
         }
         let mut wait = Vec::new();
-        for (id, m, since) in std::mem::take(&mut self.emote_asks) {
-            match self.start_emote(id, m) {
+        for (id, m, on, since) in std::mem::take(&mut self.emote_asks) {
+            match self.start_emote(id, m, on) {
                 Some(true) => {}
-                Some(false) if since.elapsed() < EVENT_MOTION_WAIT => wait.push((id, m, since)),
+                Some(false) if since.elapsed() < EVENT_MOTION_WAIT => wait.push((id, m, on, since)),
                 Some(false) => log::warn!("emote {m} on {id:#x}: its model or files never came; skipped"),
                 None => {}
             }
@@ -9991,7 +9992,7 @@ impl World {
     }
 
     /// One emote: Some(true) started, Some(false) still loading, None impossible (not a PC look, gone, in an event).
-    fn start_emote(&mut self, id: u32, motion: u32) -> Option<bool> {
+    fn start_emote(&mut self, id: u32, motion: u32, on: u32) -> Option<bool> {
         if self.event.is_some() && self.stage.poses.contains_key(&id) {
             return None;
         }
@@ -10023,11 +10024,12 @@ impl World {
         let known = model.schedulers(Some(&set)).any(|(s, _)| *s == name);
         let a = self.anim_of(id)?;
         let n = a.play_scheduler(&model, &set, &pc, &name, OnceKind::Emote);
-        // Its particles and sounds through the effects (a job emote's `cas0`, `se00`...; motions are ours).
+        // Its particles and sounds through the effects (a job emote's `cas0`, `se00`...; motions are ours), with the
+        // targeted player as actor2.
         if known && let Ok(f) = <[u8; 4]>::try_from(name.as_bytes()) {
-            a.fx.push(f);
+            self.effects.on_scheduler_quiet_on(id, on, u32::from_le_bytes(f));
         }
-        log::info!("emote {motion} on {id:#x}: {name} from files {files:?}, {n} motion(s)");
+        log::info!("emote {motion} on {id:#x}: {name} from files {files:?}, {n} motion(s), effects' actor2 {on:#x}");
         if known {
             self.fx_emote_files.insert(id, files.clone());
         }
@@ -10056,7 +10058,12 @@ impl World {
         let mut failed = false;
         if mode != 1 && !busy && matches!(status, 0 | 4 | 0x2f | 0x30 | 0x3f..=0x53) {
             match dat::motionfile::emote_index(emote as u32, param, status, class) {
-                Ok(Some(m)) => self.emote_asks.push((caster, m, Instant::now())),
+                Ok(Some(m)) => {
+                    // The effects' actor2: the targeted player, else the caster (user, retail: /jobemote whm and smn
+                    // play on a targeted player; the desktop plays them on the caster).
+                    let on = if target != 0 && target != caster && target >> 24 == 0 { target } else { caster };
+                    self.emote_asks.push((caster, m, on, Instant::now()))
+                }
                 Ok(None) => log::info!("emote {emote}: no motion"),
                 Err(()) => failed = true,
             }
