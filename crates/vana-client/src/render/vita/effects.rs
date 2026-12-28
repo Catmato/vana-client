@@ -3,8 +3,8 @@
 //! then the drawn elements go back to front with their blend mode and the desktop's colour stages (effects.wgsl
 //! `fs` variants 0..4).
 //!
-//! Drawn: D3m / MMB meshes, D3a sprites and batched particles (CMoVuAnmElem). Not yet: morphs (D3b), rings,
-//! distortion (CMoDist and kin), ground projections, lens flares, damage numbers, after-images, the specular stage,
+//! Drawn: D3m / MMB meshes, D3a sprites and batched particles (CMoVuAnmElem), ground projections, CMoDist. Not yet:
+//! morphs (D3b), rings, the other distortions (DistModel / DistMorph / VuDist / DistRing), lens flares, damage numbers, after-images, the specular stage,
 //! lit meshes (op-1 flag 16), the glows' soft edge and the projection depth bias.
 
 use super::fxupdate::{self, Tables};
@@ -121,6 +121,10 @@ float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, float vFog : TEXCOOR
 #elif V == 3
     rgb = saturate(2.0f * dd.rgb * f.rgb);
     a = saturate(4.0f * dd.a * f.a);
+#elif V == 9
+    float4 t = tex2D(tex, vTex);
+    rgb = saturate(2.0f * dd.rgb * t.rgb);
+    a = saturate(dd.a * (128.0f / 255.0f) * 4.0f);
 #elif V == 13
     float4 t = tex2D(tex, vTex);
     rgb = saturate(2.0f * saturate(2.0f * dd.rgb * t.rgb) * f.rgb);
@@ -219,6 +223,13 @@ impl Drop for Layer {
 /// it. GP_MAX images a frame (the nearest projections first); beyond that a projection is not drawn.
 const GP_SIZE: i32 = 128;
 const GP_MAX: usize = 8;
+/// CMoDist's scene copy: the whole scene once a frame at the first distortion, half size, then halved twice more
+/// (MIRROR). Retail and the desktop copy each element's screen box into a 256 x 256 image before it (a scene break
+/// each was too much here); that copy's blur IS most of the look (the Cavernous Maw's purple fringe: its dark edge
+/// smeared onto the wall), so each fan samples the level whose texel is nearest its box's extent / 256.
+const DIST_W: i32 = W / 2;
+const DIST_H: i32 = H / 2;
+const DIST_LEVELS: usize = 3;
 
 struct GpTarget {
     fbo: GLuint,
@@ -227,25 +238,19 @@ struct GpTarget {
 
 impl GpTarget {
     fn new() -> Option<Self> {
+        Self::sized(GP_SIZE, GP_SIZE, GL_CLAMP_TO_EDGE)
+    }
+
+    fn sized(w: i32, h: i32, wrap: GLint) -> Option<Self> {
         let (mut fbo, mut tex) = (0, 0);
         let status = unsafe {
             glGenTextures(1, &mut tex);
             glBindTexture(GL_TEXTURE_2D, tex);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-            glTexImage2D(
-                GL_TEXTURE_2D,
-                0,
-                GL_RGBA as GLint,
-                GP_SIZE,
-                GP_SIZE,
-                0,
-                GL_RGBA,
-                GL_UNSIGNED_BYTE,
-                std::ptr::null(),
-            );
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap);
+            glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA as GLint, w, h, 0, GL_RGBA, GL_UNSIGNED_BYTE, std::ptr::null());
             glGenFramebuffers(1, &mut fbo);
             glBindFramebuffer(GL_FRAMEBUFFER, fbo);
             glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
@@ -255,7 +260,7 @@ impl GpTarget {
         };
         let g = GpTarget { fbo, tex };
         if status != GL_FRAMEBUFFER_COMPLETE {
-            log::warn!("ground projection image: framebuffer status {status:#x}");
+            log::warn!("effects image {w} x {h}: framebuffer status {status:#x}");
             return None;
         }
         Some(g)
@@ -280,7 +285,9 @@ pub static LATE_SIXTEENTH: std::sync::atomic::AtomicBool = std::sync::atomic::At
 const ORDER1: usize = BATCHED + 1;
 /// The ground decal's program (effects.wgsl variant 13).
 const GROUND: usize = BATCHED + 2;
-const PROGS: usize = BATCHED + 3;
+/// CMoDist's program (effects.wgsl variant 9).
+const DIST: usize = BATCHED + 3;
+const PROGS: usize = BATCHED + 4;
 /// MODEL GLOWS (a model's own generators, Owner::Actor: Walk of Echoes' conflux haze `lit0`) go to a second
 /// quarter-resolution layer laid on AFTER the characters: in the first one (laid on before them) the conflux's own
 /// crystal model covered its haze and showed dark (console run 117 shot 3). A character in front of such a glow gets
@@ -532,6 +539,8 @@ impl Prog {
             2
         } else if index == GROUND as u32 {
             13
+        } else if index == DIST as u32 {
+            9
         } else {
             index
         };
@@ -651,6 +660,10 @@ struct Uniforms {
 pub struct FxStats {
     /// Ground projections this frame: images made, decals drawn.
     pub ground: [usize; 2],
+    /// Distortions this frame: scene copies made, CMoDist fans drawn, left out (the scene's depth not kept yet).
+    pub dist: [usize; 3],
+    /// Fans drawn from each copy level (half, quarter, eighth size) this frame.
+    pub dist_levels: [usize; DIST_LEVELS],
     pub elems: usize,
     /// Threads the last element update ran on; elements updated and how many of them the workers did (summed).
     pub threads: usize,
@@ -729,6 +742,9 @@ pub struct EffectsGl {
     gp_slot: HashMap<u32, usize>,
     gp_view: Mat4,
     gp_verts: Vec<V>,
+    /// The distortions' scene copy (made on first use; None after a failure), and whether a distortion was shown
+    /// last frame (render::KEEP_DEPTH).
+    dist_copy: Option<Option<Vec<GpTarget>>>,
     /// Frames updated, for HIDDEN_EVERY's stagger.
     frame: usize,
     /// By variant (0..4).
@@ -858,6 +874,7 @@ impl EffectsGl {
             gp_slot: HashMap::new(),
             gp_view: Mat4::IDENTITY,
             gp_verts: Vec::new(),
+            dist_copy: None,
             batch: Vec::new(),
             el: Vec::new(),
             outs: Vec::new(),
@@ -923,6 +940,34 @@ impl EffectsGl {
         }
         let mut v: Vec<(String, usize)> =
             by.into_iter().map(|(n, k)| (String::from_utf8_lossy(&n).into_owned(), k)).collect();
+        v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        v.truncate(top);
+        v
+    }
+
+    /// The shown elements of kinds the Vita does not draw yet, by generator and kind (status line: what a scene
+    /// is missing).
+    pub fn skipped_by(&self, fx: &Effects, top: usize) -> Vec<(String, usize)> {
+        let mut by: HashMap<String, usize> = HashMap::new();
+        for (e, c) in fx.elems.iter().enumerate() {
+            let Some(c) = c else { continue };
+            if self.outs.get(e * OUT_WORDS + 23).is_none_or(|&d| d < 0.5) {
+                continue;
+            }
+            let kind = match c.draw {
+                Draw::Morph(_) => "morph",
+                Draw::DistModel(_) => "distmodel",
+                Draw::DistMorph(_) => "distmorph",
+                Draw::VuDist(..) => "vudist",
+                Draw::DistRing => "distring",
+                Draw::Ring => "ring",
+                Draw::Sprite(id) if fx.reg.sprite_is_flare(id) => "flare",
+                _ => continue,
+            };
+            let name = fx.insts.get(c.inst).and_then(|x| x.as_ref()).map_or([b'?'; 4], |x| x.name);
+            *by.entry(format!("{} {kind}", String::from_utf8_lossy(&name))).or_default() += 1;
+        }
+        let mut v: Vec<(String, usize)> = by.into_iter().collect();
         v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         v.truncate(top);
         v
@@ -2405,6 +2450,12 @@ impl EffectsGl {
         let commutes = |class: usize| matches!(class, 2 | 4);
         let mut split = [0u64; 5];
         let mut meshes = 0usize;
+        // CMoDist: a distortion shown this pass, and the scene copied for them.
+        let (mut dist_seen, mut dist_copied) = (false, false);
+        if !in_layer {
+            self.stats.dist = [0; 3];
+            self.stats.dist_levels = [0; DIST_LEVELS];
+        }
         macro_rules! flush {
             () => {
                 let tf0 = (npend > 0).then(Instant::now);
@@ -2865,6 +2916,135 @@ impl EffectsGl {
                         self.stats.ground[1] += 1;
                     }
                     Draw::Morph(_) => skipped[0] += 1,
+                    // FUN_100426f0 (CMoDist): a fan of the cross (centre and four tips through the element matrix)
+                    // shifted by (off, off) in view space, sampling the scene at the unshifted points; the centre has
+                    // the element colour, the tips 0x00808080 (effects.wgsl dist_vert, variant 9; alpha blend). The
+                    // scene is copied ONCE a frame at the first one (half size): a distortion does not see the ones
+                    // drawn before it this frame. Only while the scene's depth survives the copy's scene break
+                    // (render::KEEP_DEPTH, asked for the next frame when one is shown).
+                    Draw::Dist if !in_layer => {
+                        dist_seen = true;
+                        let (fb, sw, sh, kept) = super::scene_target_now();
+                        if !kept {
+                            self.stats.dist[2] += 1;
+                            continue;
+                        }
+                        if !dist_copied {
+                            if self.dist_copy.is_none() {
+                                let levels: Option<Vec<GpTarget>> = (0..DIST_LEVELS)
+                                    .map(|l| GpTarget::sized(DIST_W >> l, DIST_H >> l, GL_MIRRORED_REPEAT))
+                                    .collect();
+                                self.dist_copy = Some(levels);
+                            }
+                            let Some(Some(cp)) = self.dist_copy.as_ref() else { continue };
+                            unsafe {
+                                // Scene -> half, half -> quarter, quarter -> eighth (each a GPU draw, in order).
+                                let (mut src, mut w0, mut h0) = (fb, sw, sh);
+                                for (l, c) in cp.iter().enumerate() {
+                                    let (w1, h1) = (DIST_W >> l, DIST_H >> l);
+                                    glBindFramebuffer(GL_READ_FRAMEBUFFER, src);
+                                    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, c.fbo);
+                                    glBlitFramebuffer(
+                                        0,
+                                        0,
+                                        w0,
+                                        h0,
+                                        0,
+                                        0,
+                                        w1,
+                                        h1,
+                                        GL_COLOR_BUFFER_BIT,
+                                        GL_LINEAR as GLenum,
+                                    );
+                                    (src, w0, h0) = (c.fbo, w1, h1);
+                                }
+                                glBindFramebuffer(GL_FRAMEBUFFER, fb);
+                                glViewport(0, 0, sw, sh);
+                                glEnable(GL_DEPTH_TEST);
+                                glDepthFunc(GL_LEQUAL);
+                                glDisable(GL_CULL_FACE);
+                                glEnable(GL_POLYGON_OFFSET_FILL);
+                                glPolygonOffset(-15.0, -15.0);
+                            }
+                            dist_copied = true;
+                            self.stats.dist[0] += 1;
+                            (set_class, zwrite, cur) = (usize::MAX, None, usize::MAX);
+                        }
+                        if !matches!(self.dist_copy, Some(Some(_))) {
+                            continue;
+                        }
+                        if invisible(1, &tf) {
+                            clear += 1;
+                            continue;
+                        }
+                        if set_class != 1 {
+                            set_blend(1, false);
+                            set_class = 1;
+                        }
+                        if zwrite != Some(z) {
+                            unsafe { glDepthMask(if z { GL_TRUE } else { GL_FALSE }) };
+                            zwrite = Some(z);
+                        }
+                        let mv = Mat4::from_cols_slice(&out[..16]);
+                        let off = f32::from_bits(self.el[eb + w::DIST_OFF]);
+                        let cross = [Vec3::ZERO, Vec3::NEG_X, Vec3::NEG_Y, Vec3::X, Vec3::Y];
+                        let centre = tf.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8);
+                        let vert = |i: usize| {
+                            let p = mv.transform_point3(cross[i]);
+                            let c = *proj * p.extend(1.0);
+                            let wc = if c.w == 0.0 { 1.0 } else { c.w.abs() };
+                            V {
+                                pos: (p + Vec3::new(off, off, 0.0)).to_array(),
+                                normal: [0.0; 3],
+                                rgba: if i == 0 { centre } else { [128, 128, 128, 0] },
+                                uv: [c.x / wc * 0.5 + 0.5, c.y / wc * 0.5 + 0.5],
+                            }
+                        };
+                        let pts: [V; 5] = std::array::from_fn(vert);
+                        // The box's extent in screen pixels -> the level whose texel (2, 4, 8 pixels) is nearest
+                        // extent / 256 (the desktop's copy scale k = 255 / extent past 256).
+                        let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+                        for p in &pts {
+                            let q = [p.uv[0] * W as f32, p.uv[1] * H as f32];
+                            for k in 0..2 {
+                                lo[k] = lo[k].min(q[k]);
+                                hi[k] = hi[k].max(q[k]);
+                            }
+                        }
+                        let texel = (hi[0] - lo[0]).max(hi[1] - lo[1]) / 256.0;
+                        let level = if texel < 2.83 {
+                            0
+                        } else if texel < 5.66 {
+                            1
+                        } else {
+                            2
+                        };
+                        self.stats.dist_levels[level] += 1;
+                        let img = match &self.dist_copy {
+                            Some(Some(c)) => c[level].tex,
+                            _ => continue,
+                        };
+                        self.gp_verts.clear();
+                        for k in 0..4 {
+                            self.gp_verts.extend([pts[0], pts[k + 1], pts[(k + 1) % 4 + 1]]);
+                        }
+                        u.mv = Mat4::IDENTITY.to_cols_array();
+                        u.uv = [0.0; 2];
+                        self.prep(DIST, &mut cur, &u, &mut last_u);
+                        let base = self.gp_verts.as_ptr().cast::<u8>();
+                        let st = std::mem::size_of::<V>() as GLsizei;
+                        unsafe {
+                            glBindTexture(GL_TEXTURE_2D, img);
+                            glBindBuffer(GL_ARRAY_BUFFER, 0);
+                            glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, st, base.cast());
+                            glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, st, base.add(24).cast());
+                            glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, st, base.add(28).cast());
+                            glDrawArrays(GL_TRIANGLES, 0, self.gp_verts.len() as i32);
+                        }
+                        draws += 1;
+                        drawn += 1;
+                        self.stats.dist[1] += 1;
+                    }
                     Draw::Dist | Draw::DistModel(_) | Draw::DistMorph(_) | Draw::VuDist(..) => skipped[1] += 1,
                     Draw::Ring => skipped[2] += 1,
                     Draw::Sprite(_) => skipped[3] += 1,
@@ -2872,6 +3052,9 @@ impl EffectsGl {
                 }
             }
             split[last_kind] += (t_el.elapsed().as_micros() as u64).saturating_sub(split[3] - flush_mark);
+        }
+        if !in_layer {
+            super::KEEP_DEPTH.store(dist_seen, std::sync::atomic::Ordering::Relaxed);
         }
         // Kept for the frame's other passes.
         self.order = items;

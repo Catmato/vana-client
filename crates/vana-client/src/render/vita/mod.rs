@@ -488,6 +488,24 @@ thread_local! {
     /// The program and quad (kept when the target is remade), or the failure (logged once).
     static SCENE_PROG: std::cell::Cell<Option<(GLuint, GLuint)>> = const { std::cell::Cell::new(None) };
     static SCENE_FAILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The framebuffer whose depth is kept across scene breaks (vglSetFramebufferStoreLoadMode), if any.
+    static DEPTH_KEPT: std::cell::Cell<Option<GLuint>> = const { std::cell::Cell::new(None) };
+}
+
+/// SCENE COPIES MID-FRAME (the effects' distortions, EffectsGl): set by the effects when the last frame wanted one.
+/// While set, begin_frame keeps the scene framebuffer's depth across scene breaks, so the effects can blit the scene
+/// so far into a copy and go on drawing into it with its depth intact (vitaGL gives each framebuffer a depth of its
+/// own and drops it at a scene's end unless told to store it).
+pub static KEEP_DEPTH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The framebuffer this frame's scene is drawn into, its size, and whether its depth survives a scene break.
+pub fn scene_target_now() -> (GLuint, i32, i32, bool) {
+    let (fb, w, h) = if SCALED.get() {
+        SCENE.with_borrow(|t| t.get(SCENE_CUR.get()).map_or((0, W, H), |t| (t.fbo, t.w, t.h)))
+    } else {
+        (0, W, H)
+    };
+    (fb, w, h, DEPTH_KEPT.get() == Some(fb))
 }
 
 /// The stretch program and its quad, made on first use (or by warm_up); None when they failed (logged once).
@@ -606,6 +624,9 @@ pub fn begin_frame(sky: [f32; 3]) {
             let idle = frame.wrapping_sub(s.used) > TARGET_IDLE && !keep.contains(&Some(s.fbo));
             if idle {
                 log::info!("scene target {} x {} deleted (unused)", s.w, s.h);
+                if DEPTH_KEPT.get() == Some(s.fbo) {
+                    DEPTH_KEPT.set(None);
+                }
                 unsafe {
                     glDeleteFramebuffers(1, &s.fbo);
                     glDeleteTextures(1, &s.tex);
@@ -628,6 +649,17 @@ pub fn begin_frame(sky: [f32; 3]) {
                 glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
                 glViewport(0, 0, t.w, t.h);
             });
+        }
+        let fb = if scaled { SCENE.with_borrow(|t| t[SCENE_CUR.get()].fbo) } else { 0 };
+        let want = KEEP_DEPTH.load(std::sync::atomic::Ordering::Relaxed).then_some(fb);
+        if want != DEPTH_KEPT.get() {
+            if let Some(old) = DEPTH_KEPT.get() {
+                vglSetFramebufferStoreLoadMode(old, GL_FALSE, GL_FALSE);
+            }
+            if let Some(f) = want {
+                vglSetFramebufferStoreLoadMode(f, GL_TRUE, GL_TRUE);
+            }
+            DEPTH_KEPT.set(want);
         }
         glClearColor(sky[0], sky[1], sky[2], 1.0);
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);

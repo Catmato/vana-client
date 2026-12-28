@@ -45,6 +45,9 @@ pub const GL_LINEAR: GLint = 0x2601;
 pub const GL_REPEAT: GLint = 0x2901;
 pub const GL_CLAMP_TO_EDGE: GLint = 0x812F;
 pub const GL_FRAMEBUFFER: GLenum = 0x8D40;
+pub const GL_READ_FRAMEBUFFER: GLenum = 0x8CA8;
+pub const GL_DRAW_FRAMEBUFFER: GLenum = 0x8CA9;
+pub const GL_MIRRORED_REPEAT: GLint = 0x8370;
 pub const GL_COLOR_ATTACHMENT0: GLenum = 0x8CE0;
 pub const GL_FRAMEBUFFER_COMPLETE: GLenum = 0x8CD5;
 pub const GL_TEXTURE_MAG_FILTER: GLenum = 0x2800;
@@ -108,6 +111,20 @@ unsafe extern "C" {
     pub fn glGenFramebuffers(n: GLsizei, fbs: *mut GLuint);
     pub fn glDeleteFramebuffers(n: GLsizei, fbs: *const GLuint);
     pub fn glBindFramebuffer(target: GLenum, fb: GLuint);
+    pub fn glBlitFramebuffer(
+        sx0: GLint,
+        sy0: GLint,
+        sx1: GLint,
+        sy1: GLint,
+        dx0: GLint,
+        dy0: GLint,
+        dx1: GLint,
+        dy1: GLint,
+        mask: GLbitfield,
+        filter: GLenum,
+    );
+    /// vitaGL: the framebuffer's depth stored at a scene's end and loaded at the next one's start (0: the screen).
+    pub fn vglSetFramebufferStoreLoadMode(fb: GLuint, store: GLboolean, load: GLboolean);
     pub fn glFramebufferTexture2D(target: GLenum, attachment: GLenum, textarget: GLenum, tex: GLuint, level: GLint);
     pub fn glCheckFramebufferStatus(target: GLenum) -> GLenum;
     pub fn glCullFace(mode: GLenum);
