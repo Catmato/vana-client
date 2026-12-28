@@ -4404,7 +4404,9 @@ impl World {
             NetEvent::Emote { caster, target, emote, param, mode } => self.on_emote(caster, target, emote, param, mode),
             NetEvent::TradeRequest { id, index } => self.on_trade_request(id, index),
             NetEvent::TradeResponse { id, kind, index } => self.on_trade_response(id, kind, index),
-            NetEvent::TradeTheirs { n, counter, item, slot, .. } => self.on_trade_theirs(n, counter, item, slot),
+            NetEvent::TradeTheirs { n, counter, item, slot, attr } => {
+                self.on_trade_theirs(n, counter, item, slot, attr)
+            }
             NetEvent::TradeMine { n, item, slot, inv } => self.on_trade_mine(n, item, slot, inv),
             NetEvent::Logout { state } => {
                 log::info!("logged out (state {state})");
@@ -5106,6 +5108,11 @@ impl World {
     /// offer closed so is declined).
     fn menu_buttons(&mut self, tap: &dyn Fn(u32) -> bool, repeat: u32) {
         let rows = self.menu_rows();
+        // The trade page: LEFT / RIGHT go between our window and the partner's (user); there UP / DOWN move over
+        // their slots and gil, and CIRCLE comes back to ours (on Cancel).
+        if self.menu.as_ref().is_some_and(|m| m.page == Page::Trade) && self.trade_window_buttons(tap, rows.len()) {
+            return;
+        }
         let Some(m) = &mut self.menu else { return };
         if tap(button::UP) {
             m.move_cursor(-1, rows.len());
@@ -6527,7 +6534,8 @@ impl World {
                 Page::ItemSub(c, i) => self.inv.get(&(c, i)).map(|s| self.item_name(s.0)),
                 _ => None,
             };
-            draw_list(hud, title.as_deref().unwrap_or(m.title()), &rows, m.cursor);
+            let theirs = m.page == Page::Trade && self.trade.theirs_at.is_some();
+            draw_list_at(hud, 24.0, 340.0, title.as_deref().unwrap_or(m.title()), &rows, (!theirs).then_some(m.cursor));
             if m.page == Page::Trade {
                 self.draw_trade_theirs(hud);
             }
@@ -6568,23 +6576,41 @@ impl World {
     /// The item's description panel at (x, y); `worn` Some(k): the k-th worn item beside an Equip row (its own cache
     /// and icon, always its first page). Returns the panel's bottom.
     fn draw_item_info(&self, hud: &mut Hud, (c, i): (u8, u8), x: f32, y: f32, worn: Option<usize>) -> f32 {
+        let Some(&(id, _, ext)) = self.inv.get(&(c, i)) else { return y };
+        let equipped = self.equip.contains(&Some((c, i)));
+        self.draw_item_panel(hud, (c, i), id, ext, Some(c), equipped, x, y, worn)
+    }
+
+    /// draw_item_info for any item: `key` names it in the cache (an inventory slot, or (0xff, k) a trade partner's
+    /// slot k), `container` None for items not ours.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_item_panel(
+        &self,
+        hud: &mut Hud,
+        (c, i): (u8, u8),
+        id: u16,
+        ext: Option<[u8; 24]>,
+        container: Option<u8>,
+        equipped: bool,
+        x: f32,
+        y: f32,
+        worn: Option<usize>,
+    ) -> f32 {
         use crate::client::iteminfo;
         let (cache, icon_of, icon_id) = match worn {
             Some(k) => (&self.item_info_worn[k], &self.info_icon_worn[k], INFO_ICON_WORN + k as u16),
             None => (&self.item_info, &self.info_icon, INFO_ICON),
         };
         let worn = worn.is_some();
-        let Some(&(id, _, ext)) = self.inv.get(&(c, i)) else { return y };
         let Some(rec) = self.item_rec(id) else { return y };
         // Worn or not is part of the key (the name's tint), so an Equip / Unequip redraws it.
-        let equipped = self.equip.contains(&Some((c, i)));
         // A charged item's timer (time to reuse / until ready) counts down: its key takes the second, so the panel
         // is rebuilt once a second (user) and not every frame.
         let now = self.vana_secs();
         let key = (c, i, id, equipped, if rec.max_charges != 0 { now } else { 0 });
         let fresh = cache.borrow().as_ref().is_none_or(|(k, _)| *k != key);
         if fresh {
-            let cx = iteminfo::Ctx { now, equipped, container: Some(c), ..Default::default() };
+            let cx = iteminfo::Ctx { now, equipped, container, ..Default::default() };
             let t = &self.item_texts;
             let aug = t.aug_ctx();
             let info =

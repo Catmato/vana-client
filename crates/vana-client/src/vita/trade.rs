@@ -25,6 +25,10 @@ pub(super) struct Trade {
     counter: u16,
     mine: [(u32, u16, u8); 9],
     theirs: [(u32, u16); 9],
+    /// Their slots' extdata (0x023 attr; all zero = none), for the description.
+    theirs_ext: [[u8; 24]; 9],
+    /// The cursor is in the partner's window (LEFT / RIGHT), on row k (0..8 their slots 1..8, 8 gil).
+    pub(super) theirs_at: Option<usize>,
     /// The trade window is open (s2c 0x022 Start came).
     open: bool,
     /// The count asked on Page::TradeCount.
@@ -202,6 +206,7 @@ impl World {
                 self.trade.open = true;
                 (self.trade.state, self.trade.partner_ok, self.trade.mine, self.trade.theirs) =
                     (3, false, Default::default(), Default::default());
+                (self.trade.theirs_ext, self.trade.theirs_at) = (Default::default(), None);
                 self.menu = Some(Menu::new(Page::Trade));
             }
             2 => self.trade.partner_ok = true,
@@ -235,10 +240,11 @@ impl World {
     }
 
     /// s2c 0x023: their slot; any change voids both OKs.
-    pub(super) fn on_trade_theirs(&mut self, n: u32, counter: u16, item: u16, slot: u8) {
+    pub(super) fn on_trade_theirs(&mut self, n: u32, counter: u16, item: u16, slot: u8, attr: [u8; 24]) {
         self.trade.counter = counter;
         if let Some(e) = self.trade.theirs.get_mut(slot as usize) {
             *e = (n, item);
+            self.trade.theirs_ext[slot as usize] = attr;
         }
         if self.trade.open {
             (self.trade.state, self.trade.partner_ok) = (3, false);
@@ -426,7 +432,33 @@ impl World {
         self.trade_offer(n.min(gil), GIL, 0, 0);
     }
 
-    /// Their offer beside our list (Page::Trade).
+    /// Page::Trade's buttons while the window focus matters: LEFT / RIGHT switch windows; in theirs UP / DOWN move,
+    /// CIRCLE returns to ours on Cancel, CROSS does nothing. True when the press was taken.
+    pub(super) fn trade_window_buttons(&mut self, tap: &dyn Fn(u32) -> bool, our_rows: usize) -> bool {
+        const THEIR_ROWS: usize = 9;
+        if tap(button::LEFT | button::RIGHT) {
+            self.trade.theirs_at = match self.trade.theirs_at {
+                Some(_) => None,
+                None => Some(self.menu.as_ref().map_or(0, |m| m.cursor).min(THEIR_ROWS - 1)),
+            };
+            return true;
+        }
+        let Some(k) = self.trade.theirs_at else { return false };
+        if tap(button::UP) {
+            self.trade.theirs_at = Some((k + THEIR_ROWS - 1) % THEIR_ROWS);
+        } else if tap(button::DOWN) {
+            self.trade.theirs_at = Some((k + 1) % THEIR_ROWS);
+        } else if tap(button::CIRCLE) {
+            self.trade.theirs_at = None;
+            if let Some(m) = &mut self.menu {
+                m.cursor = our_rows.saturating_sub(1);
+            }
+        }
+        // Everything else (CROSS, L / R) is taken too while in their window.
+        true
+    }
+
+    /// Their offer beside our list (Page::Trade); with the cursor in it, the highlighted item's description below.
     pub(super) fn draw_trade_theirs(&self, hud: &mut Hud) {
         let name = self.trade.partner.map(|p| self.trade_name(p.0)).unwrap_or_default();
         let mut rows: Vec<(String, [u8; 4])> = (1..=8)
@@ -447,6 +479,15 @@ impl World {
         } else {
             (format!("{name} is choosing"), GREY)
         });
-        draw_list_at(hud, 24.0 + 340.0 + 8.0, 300.0, &format!("{name}'s offer"), &rows, None);
+        let x = 24.0 + 340.0 + 8.0;
+        draw_list_at(hud, x, 300.0, &format!("{name}'s offer"), &rows, self.trade.theirs_at);
+        if let Some(k) = self.trade.theirs_at.filter(|&k| k < 8) {
+            let (n, item) = self.trade.theirs[k + 1];
+            if n > 0 && item != 0 && item != GIL {
+                let ext = self.trade.theirs_ext[k + 1];
+                let ext = ext.iter().any(|&b| b != 0).then_some(ext);
+                self.draw_item_panel(hud, (0xff, k as u8 + 1), item, ext, None, false, x, 300.0, Some(0));
+            }
+        }
     }
 }
