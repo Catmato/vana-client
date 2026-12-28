@@ -821,6 +821,10 @@ pub struct EffectsGl {
     /// "menu    dmgnum" (its glyphs '0'..'9', ':'): the GL texture and each glyph's UV rect + (width, height) in
     /// units (render/effects.rs dmgnum_glyphs), once the lobby UI file is read.
     dmgnum: Option<(GLuint, [[f32; 4]; 22])>,
+    /// This frame's damage numbers, drawn after the name plates (draw_damage_numbers): their quads, and per number
+    /// (first vertex, count, blend class, uniforms).
+    dmg_verts: Vec<V>,
+    dmg_draws: Vec<(usize, usize, usize, Uniforms)>,
     /// The flares' sight lines this frame: rays, us.
     pub flare_rays: (u32, u32),
     gp_verts: Vec<V>,
@@ -968,6 +972,8 @@ impl EffectsGl {
             flare_out: HashMap::new(),
             flare_tick: 0,
             dmgnum: None,
+            dmg_verts: Vec::new(),
+            dmg_draws: Vec::new(),
             flare_rays: (0, 0),
             gp_verts: Vec::new(),
             dist_copy: None,
@@ -2108,6 +2114,58 @@ impl EffectsGl {
     /// The distortions' scene copy: the scene so far into the half-size level, then halved twice more (each blit a
     /// GPU draw, in order), and the scene target bound again with the effects pass's state. False when the copy
     /// targets could not be made.
+    /// This frame's damage numbers over everything drawn so far (World::draw_hud calls it after the name plates and
+    /// windows, before the menus): no depth test (user: over name plates, models and effects), each in its own
+    /// blend; then the GL state the HUD expects.
+    pub fn draw_damage_numbers(&mut self) {
+        let Some((tex, _)) = self.dmgnum else {
+            self.dmg_draws.clear();
+            self.dmg_verts.clear();
+            return;
+        };
+        if self.dmg_draws.is_empty() {
+            self.dmg_verts.clear();
+            return;
+        }
+        let draws = std::mem::take(&mut self.dmg_draws);
+        let id = Mat4::IDENTITY.to_cols_array();
+        let mut cur = DAMV;
+        let mut last: [Option<Uniforms>; PROGS] = [None; PROGS];
+        let st = std::mem::size_of::<V>() as GLsizei;
+        unsafe {
+            glDisable(GL_DEPTH_TEST);
+            glDepthMask(GL_FALSE);
+            glDisable(GL_CULL_FACE);
+            glUseProgram(self.progs[DAMV].prog);
+            glUniformMatrix4fv(self.progs[DAMV].u_proj, 1, GL_FALSE, id.as_ptr());
+            for i in 0..3 {
+                glEnableVertexAttribArray(i);
+            }
+            glBindBuffer(GL_ARRAY_BUFFER, 0);
+            glBindTexture(GL_TEXTURE_2D, tex);
+            let base = self.dmg_verts.as_ptr().cast::<u8>();
+            glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, st, base.cast());
+            glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, st, base.add(24).cast());
+            glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, st, base.add(28).cast());
+        }
+        for (first, count, class, u) in &draws {
+            set_blend(*class, false);
+            self.prep(DAMV, &mut cur, u, &mut last);
+            unsafe { glDrawArrays(GL_TRIANGLES, *first as GLint, *count as GLsizei) };
+        }
+        // Depth writes back on: the next frame's depth clear needs them (left off, the scene's depth was never
+        // cleared and our character showed as a flat silhouette of the clear colour, console run 328 shots 10-13).
+        unsafe {
+            glDepthMask(GL_TRUE);
+            glBlendEquation(GL_FUNC_ADD);
+            glEnable(GL_BLEND);
+            glBlendFunc(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+        }
+        self.dmg_verts.clear();
+        self.dmg_draws = draws;
+        self.dmg_draws.clear();
+    }
+
     /// The damage number glyph sheet (RGBA, w x h) and its glyph table.
     pub fn set_dmgnum(&mut self, w: u32, h: u32, rgba: &[u8], glyphs: [[f32; 4]; 22]) {
         let mut t = 0;
@@ -2271,7 +2329,7 @@ impl EffectsGl {
                         4.0
                     }
                 }
-                4 | 5 => is(64.0) as u32 as f32,
+                4 | 5 | DAMV => is(64.0) as u32 as f32,
                 _ => 0.0,
             };
             glUniform4f(p.u_sw, 0.0, (vonly > 0.5) as u32 as f32, z, 0.0);
@@ -3607,7 +3665,7 @@ impl EffectsGl {
                     // (the name plate's rule, FUN_100830c0); diffuse = the element colour, the message colour where
                     // that is grey 0x808080. Depth tested, no depth write.
                     Draw::DamValue if !in_layer && DAMAGE_NUMBERS.load(std::sync::atomic::Ordering::Relaxed) => {
-                        let Some((dtex, glyphs)) = self.dmgnum else { continue };
+                        let Some((_, glyphs)) = self.dmgnum else { continue };
                         let info = self.el[eb + w::GLARE];
                         let n = (info >> 24).min(16) as usize;
                         let vo = Vec3::new(out[12], out[13], out[14]);
@@ -3646,7 +3704,7 @@ impl EffectsGl {
                             [(tf[0] * 255.0) as u8, (tf[1] * 255.0) as u8, (tf[2] * 255.0) as u8]
                         };
                         let rgba = [rgb[0], rgb[1], rgb[2], (tf[3] * 255.0).round().clamp(0.0, 255.0) as u8];
-                        self.gp_verts.clear();
+                        let first = self.dmg_verts.len();
                         let mut x0 = 0i32;
                         for q in 0..n {
                             let id = glyph(q);
@@ -3659,7 +3717,7 @@ impl EffectsGl {
                                 let ux = if right { x + gw } else { x } as f32;
                                 let uy = if bottom { gh / 2 } else { -(gh / 2) } as f32;
                                 let (sx, sy) = (px + ux * kx, py + uy * ky);
-                                self.gp_verts.push(V {
+                                self.dmg_verts.push(V {
                                     pos: [(sx + 0.5) / hw - 1.0, 1.0 - (sy + 0.5) / hh, zn],
                                     normal: [0.0; 3],
                                     rgba,
@@ -3667,35 +3725,15 @@ impl EffectsGl {
                                 });
                             }
                         }
-                        class = blend_class(mode, false).unwrap_or(class);
-                        if set_class != class {
-                            set_blend(class, in_layer);
-                            set_class = class;
-                        }
-                        if zwrite != Some(false) {
-                            unsafe { glDepthMask(GL_FALSE) };
-                            zwrite = Some(false);
-                        }
-                        u.mv = Mat4::IDENTITY.to_cols_array();
-                        u.uv = [0.0; 2];
-                        u.tf = tf;
-                        u.zfix = [0.0; 4];
-                        u.sw = [0.0, (flags & 0x1000_0000 != 0) as u32 as f32, (mode == 0x40) as u32 as f32];
-                        self.prep(DAMV, &mut cur, &u, &mut last_u);
-                        let base = self.gp_verts.as_ptr().cast::<u8>();
-                        let st = std::mem::size_of::<V>() as GLsizei;
-                        let id = Mat4::IDENTITY.to_cols_array();
-                        unsafe {
-                            glUniformMatrix4fv(self.progs[DAMV].u_proj, 1, GL_FALSE, id.as_ptr());
-                            glBindBuffer(GL_ARRAY_BUFFER, 0);
-                            glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, st, base.cast());
-                            glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, st, base.add(24).cast());
-                            glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, st, base.add(28).cast());
-                            glBindTexture(GL_TEXTURE_2D, dtex);
-                            glDrawArrays(GL_TRIANGLES, 0, self.gp_verts.len() as i32);
-                        }
-                        last_u[DAMV] = None;
-                        draws += 1;
+                        let cl = blend_class(mode, false).unwrap_or(class);
+                        let du = Uniforms {
+                            mv: Mat4::IDENTITY.to_cols_array(),
+                            uv: [0.0; 2],
+                            zfix: [0.0; 4],
+                            tf,
+                            sw: [(flags & 0x1000_0000 != 0) as u32 as f32, mode as f32, 0.0],
+                        };
+                        self.dmg_draws.push((first, self.dmg_verts.len() - first, cl, du));
                         drawn += 1;
                         self.stats.damage_numbers += 1;
                     }

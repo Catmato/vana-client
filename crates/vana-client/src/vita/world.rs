@@ -10063,6 +10063,8 @@ impl World {
         let w = hud.width(&build) as f32;
         hud.text(&build, sw - w - 8.0, 22.0, [200, 200, 200, 255]);
         hud.draw();
+        // Damage numbers over the name plates (user: over plates, models and effects), under the menus.
+        self.fx_gl.draw_damage_numbers();
         // The menus as a second layer: the HUD draws its rectangles before its text, so name plates and the log
         // would show through the boxes.
         self.draw_menu(&mut hud);
