@@ -6,7 +6,9 @@
 //! with Auto-sort on (config 0x9a: a fall in free slots sorts, the login load included). The Items list, Sell,
 //! Trade and the synthesis material list show the bag in this order. Manual sort (FUN_101f0b30) moves a row in the
 //! view, splits one off a stack (the same row twice) or merges a stack into another of the same item (c2s 0x029).
-//! The Recycle Bin is not done.
+//! The Recycle Bin (container 17; LSB puts what we drop there, 10 slots, emptied at each zone-in) lists its items:
+//! one goes back to the inventory whole (c2s 0x029 to slot 0x52), not a Rare one we already hold nor into a full bag
+//! (client/items.rs judge).
 
 use super::*;
 use std::sync::atomic::Ordering::Relaxed;
@@ -41,6 +43,9 @@ pub(super) struct ItemView {
     pub(super) held: Option<u8>,
     hold: bool,
 }
+
+/// The recycle bin's container (LSB xi::Container::RecycleBin).
+const BIN: u8 = 17;
 
 /// Seconds without updates that end the login's load.
 const LOAD_QUIET: f32 = 1.0;
@@ -203,9 +208,32 @@ impl World {
             Page::ItemSort => vec![
                 ("Auto sort".into(), Item::Page(Page::ItemSortAsk)),
                 ("Manual sort".into(), Item::Page(Page::ItemSortManual)),
-                ("Recycle Bin".into(), Item::NotYet("Recycle Bin")),
+                ("Recycle Bin".into(), Item::Page(Page::RecycleBin)),
             ],
             Page::ItemSortAsk => vec![("Yes".into(), Item::SortNow), ("No".into(), Item::SortCancel)],
+            Page::RecycleBin => {
+                let full = self.inv_free().is_some_and(|f| f == 0);
+                let mut v: Vec<(String, Item)> = self
+                    .inv
+                    .range((BIN, 1u8)..=(BIN, 255))
+                    .filter(|(_, s)| s.0 != 0)
+                    .map(|(&(_, i), &(id, n, _))| {
+                        let count = if n > 1 { format!(" x{n}") } else { String::new() };
+                        let rare = self.item_rec(id).is_some_and(|r| r.flags & 0x8000 != 0)
+                            && self.inv.iter().any(|(&(c, _), s)| s.0 == id && c != 3 && c != BIN);
+                        let item = match () {
+                            _ if rare => Item::BinNo(i, "Rare: you already hold one."),
+                            _ if full => Item::BinNo(i, "Your inventory is full."),
+                            _ => Item::BinTake(i),
+                        };
+                        (format!("{}{count}", self.item_name(id)), item)
+                    })
+                    .collect();
+                if v.is_empty() {
+                    v.push(("(empty)".into(), Item::Line));
+                }
+                v
+            }
             _ => Vec::new(),
         }
     }
@@ -253,9 +281,30 @@ impl World {
         }
     }
 
+    /// The Recycle Bin's title with its count.
+    pub(super) fn bin_title(&self) -> String {
+        let n = self.inv.range((BIN, 1u8)..=(BIN, 255)).filter(|(_, s)| s.0 != 0).count();
+        let size = (self.inv_max[BIN as usize] as usize).saturating_sub(1);
+        if size > 0 { format!("Recycle Bin ({n}/{size}): take back") } else { "Recycle Bin: take back".into() }
+    }
+
     pub(super) fn sort_pick(&mut self, item: Item) {
         if let Item::SortMove(i) = item {
             self.manual_move(i);
+            return;
+        }
+        if let Item::BinNo(_, why) = item {
+            self.refused = true;
+            self.print(why, [0x80, 0x80, 0x80, 0x80]);
+            return;
+        }
+        if let Item::BinTake(i) = item {
+            let Some(&(id, count, _)) = self.inv.get(&(BIN, i)) else { return };
+            let mut b = vec![0u8; 8];
+            b[0..4].copy_from_slice(&count.to_le_bytes());
+            (b[4], b[5], b[6], b[7]) = (BIN, 0, i, 0x52);
+            log::info!("items: recycle bin slot {i} (item {id:#x} x{count}) back to the inventory (c2s 0x029)");
+            let _ = self.net.commands.send(NetCommand::Packet { id: 0x029, body: b });
             return;
         }
         if matches!(item, Item::SortNow) {

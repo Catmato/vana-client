@@ -61,6 +61,7 @@ pub enum Page {
     ItemSort,
     ItemSortAsk,
     ItemSortManual,
+    RecycleBin,
     SynthCrystal,
     Synth,
     SynthPick(u8),
@@ -163,6 +164,9 @@ pub enum Item {
     SortCancel,
     /// Manual sort: pick / move to this inventory slot.
     SortMove(u8),
+    /// The Recycle Bin: take this slot back; or refused, with why.
+    BinTake(u8),
+    BinNo(u8, &'static str),
     AutoSort(bool),
     SortType(u8),
     /// Opens the keyboard.
@@ -315,7 +319,10 @@ pub const SOCIAL: [&str; 12] = [
 
 /// Whether a row can be picked (the greyed rows are not).
 pub fn usable(item: &Item) -> bool {
-    !matches!(item, Item::NotYet(_) | Item::Line | Item::TradeNo | Item::Off | Item::ShopNo | Item::SynthNo)
+    !matches!(
+        item,
+        Item::NotYet(_) | Item::Line | Item::TradeNo | Item::Off | Item::ShopNo | Item::SynthNo | Item::BinNo(..)
+    )
 }
 
 /// The rows Config and the debug menu share: weather effects, near effects at quarter resolution, scene resolution,
@@ -806,6 +813,7 @@ impl Menu {
             Page::ItemSort => "Sort",
             Page::ItemSortAsk => "Sort the inventory?",
             Page::ItemSortManual => "Manual sort",
+            Page::RecycleBin => "Recycle Bin",
             Page::ConfigGraphics => "Graphics",
             Page::ConfigUi => "UI",
             Page::ConfigSound => "Sound",
@@ -901,6 +909,7 @@ impl Menu {
             | Page::ItemSort
             | Page::ItemSortAsk
             | Page::ItemSortManual
+            | Page::RecycleBin
             | Page::Party
             | Page::PartyKick
             | Page::PartyLeader

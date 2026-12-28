@@ -5156,7 +5156,9 @@ impl World {
             Page::Trade | Page::TradePick(_) | Page::TradeCount(..) => return self.trade_rows(m.page),
             Page::Shop | Page::ShopBuy | Page::ShopSell | Page::ShopCount(..) => return self.shop_rows(m.page),
             p if p.is_synth() => return self.synth_rows(p),
-            Page::ItemSort | Page::ItemSortAsk | Page::ItemSortManual => return self.sort_rows(m.page),
+            Page::ItemSort | Page::ItemSortAsk | Page::ItemSortManual | Page::RecycleBin => {
+                return self.sort_rows(m.page);
+            }
             _ => {}
         }
         m.items(&menu::Ctx {
@@ -5327,7 +5329,9 @@ impl World {
             | Item::SynthCountOk
             | Item::SynthGo
             | Item::SynthNo => self.synth_pick(item),
-            Item::SortNow | Item::SortCancel | Item::SortMove(_) => self.sort_pick(item),
+            Item::SortNow | Item::SortCancel | Item::SortMove(_) | Item::BinTake(_) | Item::BinNo(..) => {
+                self.sort_pick(item)
+            }
             Item::AutoSort(on) => {
                 self.settings_dirty = true;
                 super::menu::AUTO_SORT.store(on, std::sync::atomic::Ordering::Relaxed);
@@ -6681,6 +6685,7 @@ impl World {
                 p if p.is_shop() => self.shop_title(p),
                 Page::Items => Some("Items   (TRIANGLE: Sort)".into()),
                 Page::ItemSortManual => Some(self.manual_title()),
+                Page::RecycleBin => Some(self.bin_title()),
                 _ => None,
             };
             let theirs = m.page == Page::Trade && self.trade.theirs_at.is_some();
@@ -6739,6 +6744,7 @@ impl World {
             Item::ShopRow(true, i) | Item::SynthCrystalPick(i) | Item::SynthPut(_, i) | Item::SortMove(i) => {
                 Some((0, i))
             }
+            Item::BinTake(i) | Item::BinNo(i, _) => Some((17, i)),
             Item::SynthSlot(k) => Some(self.synth_slot_inv(k)?),
             Item::UseItem(c, i) | Item::Describe(c, i) | Item::Page(Page::ItemSub(c, i)) => Some((c, i)),
             Item::Equip(_, c, i) if i != 0 => Some((c, i)),
