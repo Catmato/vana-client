@@ -2244,6 +2244,28 @@ struct Cam {
     dist: f32,
 }
 
+/// The locked camera (client/target.rs step_camera): its eased look and eye, the target, and the target's height
+/// (point 7, or 5 x 0.8 for a legged model body; read from its first posed frame and then held, as retail).
+struct Lock {
+    target: u32,
+    look: Vec3,
+    eye: Vec3,
+    height: Option<f32>,
+}
+
+/// FUN_100a6210 (client/target.rs locked_step): locked movement relative to the target. Side input circles it at the
+/// same radius, forward / back changes the radius (at least 0.8).
+fn locked_step(pos: Vec3, target: Vec3, fwd: f32, side: f32, dist: f32) -> Vec3 {
+    let r = Vec3::new(pos.x - target.x, 0.0, pos.z - target.z);
+    let radius = r.length().max(1e-3);
+    let facing = -r / radius;
+    let right = facing.cross(Vec3::NEG_Y);
+    let moved = r + right * side * dist;
+    let new_r = (radius - fwd * dist).max(0.8);
+    let p = target + moved.normalize_or(r / radius) * new_r;
+    Vec3::new(p.x, pos.y, p.z)
+}
+
 /// Frame figures, logged every 10 s.
 /// What one frame did before drawing (the budget pass's hitch hunt, console run 037: 88-199 ms frames in West
 /// Adoulin); logged with the frame's split when the frame takes HITCH or more.
@@ -2575,6 +2597,9 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         fp_look: (0.0, 0.0),
         fp_height: 1.5,
         ride_look: None,
+        lock: None,
+        lock_mid: 1.5,
+        fov_deg: 50.0,
         mounting: HashMap::new(),
         stats_now: false,
         spot_face: None,
@@ -2706,6 +2731,7 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
             Some(c) => (c.eye, c.target, c.up, c.fov_y.to_degrees()),
             None => {
                 let (eye, target) = w.camera();
+                w.fov_deg = s.fov;
                 (eye, target, Vec3::NEG_Y, w.fov(s.fov))
             }
         };
@@ -3245,6 +3271,13 @@ struct World {
     /// Riding (client/ride.rs look_height, FUN_1001ee60): the rider's riding box height plus the mount's camera add;
     /// the third-person camera looks at 0.6 of it (else 1.5 above our feet). Set as we are drawn.
     ride_look: Option<f32>,
+    /// LOCK-ON (retail's key function, numpad * / H on the PC; R3 here, script `lockon`): the camera and our facing
+    /// held on the target (client/target.rs step_camera / locked_step).
+    lock: Option<Lock>,
+    /// Our attach point 13's height over our feet (posed, every frame we are drawn): the lock's look.
+    lock_mid: f32,
+    /// The settings' field of view (degrees), for the lock's distances.
+    fov_deg: f32,
     /// client/ride.rs Phase::Mounting (FUN_1008b460 state 0xe) per rider on a mount: ticks waited hidden, then the
     /// load fade's progress (None while hidden).
     mounting: HashMap<u32, (f32, Option<f32>)>,
@@ -6444,10 +6477,14 @@ impl World {
         } else {
             0.0
         };
+        // Locked: we face the target, and the stick circles it / closes in (locked_step).
+        let lock_at = self.lock.as_ref().and_then(|l| self.actors.get(&l.target)).map(|a| a.drawn);
+        let face_at = lock_at.or(face_at);
         let f = Vec3::new(self.cam.yaw.cos(), 0.0, self.cam.yaw.sin());
         let right = f.cross(Vec3::NEG_Y);
         let step = (f * -y + right * x).normalize_or_zero();
         let moving = tier > 0.0 && step != Vec3::ZERO;
+        let (lx, ly) = if mag > 0.0 { (x / mag, y / mag) } else { (0.0, 0.0) };
         let speed = {
             let s = me.motion.speed as f32 * 0.1;
             (if matches!(me.motion.status, 5 | 0x55) { s * 2.0 } else { s }).min(30.0)
@@ -6457,7 +6494,12 @@ impl World {
         while me.acc >= ticks {
             me.acc -= ticks;
             me.prev = me.pos;
-            let mut to = if moving { me.pos + step * speed * tier * ticks / 60.0 } else { me.pos };
+            let dist = speed * tier * ticks / 60.0;
+            let mut to = match lock_at {
+                Some(t) if moving => locked_step(me.pos, t, -ly, lx, dist),
+                _ if moving => me.pos + step * dist,
+                _ => me.pos,
+            };
             if let Some(push) = me.push.as_mut() {
                 let (p, done) = push.step(me.pos, ticks);
                 to = p;
@@ -6476,7 +6518,7 @@ impl World {
             }
         }
         me.drawn = me.prev.lerp(me.pos, me.acc / ticks);
-        if moving {
+        if moving && lock_at.is_none() {
             me.dir = dir_from_forward(step);
         } else if let Some(p) = face_at {
             let d = Vec3::new(p.x - me.pos.x, 0.0, p.z - me.pos.z);
@@ -6572,6 +6614,16 @@ impl World {
     /// Right stick: x turns, y raises / lowers; D-pad up / down zoom.
     fn turn_camera(&mut self, pad: &Pad, dt: f32) {
         let y = if self.invert_y { -pad.right[1] } else { pad.right[1] };
+        if self.lock.is_some() {
+            // The target gone, changed or no longer drawn: the lock ends.
+            let t = self.lock.as_ref().map(|l| l.target);
+            if self.target != t || t.and_then(|t| self.actors.get(&t)).is_none_or(|a| a.server_hidden) {
+                self.set_lock(false);
+            } else {
+                self.step_lock(-pad.right[0] * 2.5 * dt, -y * 4.0 * dt, dt);
+                return;
+            }
+        }
         if self.first_person {
             // client/camera.rs first_person: the stick's look (up to 1.41 rad pitch, 1.88 yaw) eased 0.25 of the gap
             // every 2 ticks, back to straight ahead when let go; moves go the way we look.
@@ -6829,6 +6881,82 @@ impl World {
         log::info!("first-person view {}", if on { "on" } else { "off" });
     }
 
+    /// Lock-on on / off (client/target.rs: the lock needs a target; first person ends). Off, the free camera takes
+    /// the locked one's direction and distance, so the view doesn't jump.
+    fn set_lock(&mut self, on: bool) {
+        if on {
+            let Some(t) = self.target.filter(|t| self.actors.contains_key(t)) else {
+                log::info!("lock-on: no target");
+                return;
+            };
+            if self.first_person {
+                self.set_first_person(false);
+            }
+            let (eye, look) = self.camera();
+            self.lock = Some(Lock { target: t, look, eye, height: None });
+            log::info!("lock-on: on ({:#x})", t);
+        } else if let Some(l) = self.lock.take() {
+            let v = l.look - l.eye;
+            let dist = v.length();
+            if dist > 1e-3 {
+                let d = v / dist;
+                self.cam.yaw = d.z.atan2(d.x);
+                self.cam.pitch = d.y.clamp(-1.0, 1.0).asin().clamp(-0.5, 1.3);
+                self.cam.dist = dist.clamp(2.0, 25.0);
+            }
+            log::info!("lock-on: off");
+        }
+    }
+
+    /// client/target.rs step_camera (FUN_1001e030's locked branch), in 1/60 s ticks: look at the midpoint of our point
+    /// 13 and the target's lock height (eased 25% a tick); keep the eye within atan(4 / (near + d)) of the
+    /// target-to-us line and ease its distance into [near + d / 2, far + d / 2]; a ray from us (1 up) to the eye
+    /// pulls it 0.2 in front of a hit. `turn` orbits (x 6 / |eye - look|), `rise` lifts the eye.
+    fn step_lock(&mut self, turn: f32, rise: f32, dt: f32) {
+        let (Some(me), Some(l)) = (self.me.as_ref(), self.lock.as_ref()) else { return };
+        let Some(tpos) = self.actors.get(&l.target).map(|a| a.drawn) else { return };
+        let me = me.drawn;
+        let ticks = dt * 60.0;
+        let p = me - Vec3::new(0.0, self.lock_mid, 0.0);
+        let q = tpos - Vec3::new(0.0, l.height.unwrap_or(1.5), 0.0);
+        let k = 1.0 - 0.75f32.powf(ticks);
+        let look = l.look + (p.lerp(q, 0.5) - l.look) * k;
+        let d = (me - tpos).length();
+        let e = (me - tpos).normalize_or(Vec3::X);
+        let mut dv = l.eye - look;
+        if turn != 0.0 {
+            let len = dv.length().max(0.01);
+            dv = glam::Quat::from_rotation_y(turn * 6.0 / len) * dv;
+        }
+        dv.y += rise;
+        // near / far by the focal length (FUN_100145d0): ours from the field of view as the effects' (192 / tan).
+        let f = 192.0 / (self.fov_deg.to_radians() * 0.5).tan();
+        let near = (7.2 + 0.125 * d) * f * 0.001;
+        let far = (8.6 + 0.125 * d) * f * 0.001;
+        let allowed = (4.0 / (near + d)).atan();
+        let len = dv.length().max(1e-3);
+        let dir = dv / len;
+        let angle = dir.dot(e).clamp(-1.0, 1.0).acos();
+        let dir = if angle > allowed {
+            let axis = dir.cross(e).normalize_or(Vec3::Y);
+            glam::Quat::from_axis_angle(axis, angle - allowed) * dir
+        } else {
+            dir
+        };
+        let goal = len.clamp(near + d / 2.0, far + d / 2.0);
+        let len = len + (goal - len) * k;
+        let mut eye = look + dir * len;
+        let from = me + Vec3::new(0.0, -1.0, 0.0);
+        if let Some(z) = &self.zone
+            && let Some(h) = z.ground.cam_ray(from, eye)
+        {
+            eye = h + (h - eye).normalize_or_zero() * 0.2;
+        }
+        if let Some(l) = self.lock.as_mut() {
+            (l.look, l.eye) = (look, eye);
+        }
+    }
+
     /// The vertical field of view in degrees: the settings', or first person's focal 280.
     fn fov(&self, settings: f32) -> f32 {
         if self.first_person { crate::dat::title::fov_y(FIRST_FOCAL).to_degrees() } else { settings }
@@ -6845,6 +6973,9 @@ impl World {
             let (p, y) = (self.fp_look.0, -me.face + self.fp_look.1);
             let fwd = Vec3::new(y.cos(), 0.0, y.sin());
             return (eye, eye + fwd * 5.0 * p.cos() + Vec3::new(0.0, 5.0 * p.sin() + 0.25, 0.0));
+        }
+        if let Some(l) = &self.lock {
+            return (l.eye, l.look);
         }
         let (p, y) = (self.cam.pitch, self.cam.yaw);
         let dir = Vec3::new(p.cos() * y.cos(), p.sin(), p.cos() * y.sin());
@@ -6988,6 +7119,10 @@ impl World {
             .filter(|(_, a)| *a < 1.0)
             .collect();
         let mut my_eye = None;
+        // The lock's heights (client/target.rs point_height / lock_height): our point 13 every frame, the target's
+        // point 7 once, from its first posed frame (the legged-model rule, point 5 x 0.8, not ported).
+        let lock_want = self.lock.as_ref().filter(|l| l.height.is_none()).map(|l| l.target);
+        let (mut my_mid, mut lock_h) = (None, None);
         let mut draw = |m: &Model,
                         set: Option<&MotionSet>,
                         anim: &mut Anim,
@@ -7063,6 +7198,15 @@ impl World {
             }
             // First person: our eye's height (client/camera.rs first_person: point 6 resting or seated, else 0.91 x
             // point 12, at most 2), and we aren't drawn (the desktop fades us out).
+            let height = |k: usize| {
+                let &(bone, off) = m.ch.skeleton.points.get(k)?;
+                anim.posed.get(bone as usize).map(|b| -b.at(off).y * scale)
+            };
+            if salt == my_id {
+                my_mid = height(13).or(my_mid);
+            } else if Some(salt) == lock_want {
+                lock_h = height(7).or(lock_h);
+            }
             if salt == my_id && fp {
                 let k = if matches!(motion.status, 7 | 0x21 | 0x2c | 0x2f | 0x30 | 0x3f..=0x53) { 6 } else { 12 };
                 if let Some(&(bone, off)) = m.ch.skeleton.points.get(k)
@@ -7171,6 +7315,12 @@ impl World {
             let _ = draw(&m, sets.get(&id).map(|s| &**s), &mut a.anim, &a.motion, at, face, moved, id, !rider, None);
         }
         prog.end();
+        if let Some(h) = my_mid {
+            self.lock_mid = h;
+        }
+        if let (Some(h), Some(l)) = (lock_h, self.lock.as_mut()) {
+            l.height = Some(h);
+        }
         if let Some(h) = my_eye {
             self.fp_height = h;
         }
@@ -7309,6 +7459,10 @@ impl World {
         // L3: first person on / off (retail's key function 0x10; the desktop's toggle_first).
         if tap(button::L3) {
             self.set_first_person(!self.first_person);
+        }
+        // R3: lock-on (retail's numpad * / H).
+        if tap(button::R3) {
+            self.set_lock(self.lock.is_none());
         }
         // START opens and closes the menu; while it is up it has the D-pad, CROSS and CIRCLE. The debug menu is its
         // first row (user: the START + SELECT combo was easy to miss and took screenshots).
@@ -9987,7 +10141,7 @@ impl World {
         let k = frames.max(1) as f64;
         let [t, g, e] = self.effects.counts();
         log::info!(
-            "effects: update {:.2} ms on {} threads (workers did {:.0}% of it), draw {:.2} ms, {:.0} elements drawn (last frame: {} GL draws, {} of them sprite batches; draw ms: sort {:.2}, {} meshes {:.2}, sprites {:.2}, batch flushes {:.2}, other {:.2}), {:.0} particles, {} invisible left out, {} hidden not updated, {} far not updated, {} left out by the budget (beyond {:.0}), {} behind walls (generators on screen {}, hidden {}; last frame {} us preparing, {} rays in {} us, {} in sight from last time, a pass in {} frames), {} in the quarter-resolution layer ({} glows covering {:.1} screens; auto: {}), not drawn yet (morph, distortion, ring, flare, other) {:?} ({}); ground projections (images, decals) {:?}; distortions (scene copies, drawn, waiting for the depth) {:?} by copy level {:?} most in a frame since the last line by kind (dist, vudist, distmodel, distring) {:?}; drawn most (last frame): {}; tasks {}/{}, generators {}/{}, elements {}/{}; textures {:.1} MiB; most: {}",
+            "effects: update {:.2} ms on {} threads (workers did {:.0}% of it), draw {:.2} ms, {:.0} elements drawn (last frame: {} GL draws, {} of them sprite batches; draw ms: sort {:.2}, {} meshes {:.2}, sprites {:.2}, batch flushes {:.2}, other {:.2}), {:.0} particles, {} invisible left out, {} hidden not updated, {} far not updated, {} left out by the budget (beyond {:.0}), {} behind walls (generators on screen {}, hidden {}; last frame {} us preparing, {} rays in {} us, {} in sight from last time, a pass in {} frames), {} in the quarter-resolution layer ({} glows covering {:.1} screens; auto: {}), not drawn yet (morph, distortion, ring, flare, other) {:?} ({}); ground projections (images, decals) {:?}; distortions (scene copies, drawn, waiting for the depth) {:?} by copy level {:?} most in a frame since the last line by kind (dist, vudist, distmodel, distring) {:?}, scene copies {}; drawn most (last frame): {}; tasks {}/{}, generators {}/{}, elements {}/{}; textures {:.1} MiB; most: {}",
             up as f64 / k / 1000.0,
             self.fx_gl.stats.threads,
             self.fx_gl.stats.helped as f64 * 100.0 / self.fx_gl.stats.updated.max(1) as f64,
@@ -10030,6 +10184,7 @@ impl World {
             self.fx_gl.stats.dist,
             self.fx_gl.stats.dist_levels,
             self.fx_gl.dist_peak.take(),
+            self.fx_gl.dist_copy_peak.take(),
             self.fx_gl
                 .drawn_by(&self.effects, 6)
                 .into_iter()

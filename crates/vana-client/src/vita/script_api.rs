@@ -347,10 +347,11 @@ fn set_setting(w: &mut World, name: &str, v: &Value) {
             log::info!("lamps {}", if on { "on" } else { "off" });
         }
         "firstperson" => w.set_first_person(on),
+        "lockon" => w.set_lock(on),
         "weather" => w.force_weather(text.parse().ok()),
         "time" => w.set_time(text.parse().ok()),
         _ => log::warn!(
-            "script: no setting {name:?} (weatherfx, nearlayer, glowlayer, latelayer, wallcheck, fxthreads, fxbudget, chars, arealight, overlays, scenemerge, scenery, scenescale, lamps, fxhide, firstperson, weather, time)"
+            "script: no setting {name:?} (weatherfx, nearlayer, glowlayer, latelayer, wallcheck, fxthreads, fxbudget, chars, arealight, overlays, scenemerge, scenery, scenescale, lamps, fxhide, firstperson, lockon, weather, time)"
         ),
     }
 }

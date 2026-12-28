@@ -65,6 +65,7 @@ to NPCs and enter towns' interiors, with music, sound and most effects.
 | START | Main menu (Status, Equipment, Magic, Items, Abilities, Key Items, Config, Communication, Log out...) |
 | SELECT | Screenshot (saved in `ux0:data/vana-client/logs/`) |
 | L3 (PS TV + DualShock) | First-person view on / off |
+| R3 (PS TV + DualShock) | Lock-on: the camera and your facing stay on the target; the left stick circles it and closes in |
 | L2 + D-pad left / right (PS TV + DualShock) | Turn exactly 90 degrees |
 
 On a handheld Vita, first person is also in the debug menu (the main menu's first row). The debug menu also has
