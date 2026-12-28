@@ -6559,6 +6559,7 @@ impl World {
                 Page::ItemSub(c, i) => self.inv.get(&(c, i)).map(|s| self.item_name(s.0)),
                 // A hand-over is titled with the NPC's name.
                 Page::Trade => self.trade.npc.map(|(n, _)| format!("Trade: {}", self.trade_name(n))),
+                p if p.is_shop() => self.shop_title(p),
                 _ => None,
             };
             let theirs = m.page == Page::Trade && self.trade.theirs_at.is_some();

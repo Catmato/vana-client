@@ -19,8 +19,6 @@ pub(super) struct Shop {
     origin: (f32, f32),
     /// Appraised unit prices by item id.
     prices: HashMap<u16, u32>,
-    /// The slot whose appraisal we wait for (its count page opens when it comes).
-    appraising: Option<u8>,
     /// The item last sold (0x03D's line names it; the slot may be empty by then).
     sold: u16,
     /// The count page's quantity.
@@ -41,7 +39,6 @@ impl World {
             again: false,
             origin: at,
             prices: HashMap::new(),
-            appraising: None,
             sold: 0,
             qty: 1,
         });
@@ -73,21 +70,14 @@ impl World {
         self.print_system(if count >= 2 { 0xe6 } else { 0xe7 }, &ctx);
     }
 
-    /// s2c 0x03D: Type 0 an appraisal (the slot's item takes the price; the count page opens when we asked for it);
-    /// else a sale (7031 0xe8 / 0xe9).
+    /// s2c 0x03D: Type 0 an appraisal (the slot's item takes the price, shown on its row); else a sale (7031 0xe8 /
+    /// 0xe9).
     pub(super) fn on_shop_sell(&mut self, price: u32, slot: u8, kind: u8, count: u32) {
         let item = self.inv.get(&(0, slot)).map_or(0, |s| s.0);
         let Some(s) = &mut self.shop else { return };
         if kind == 0 {
             if item != 0 {
                 s.prices.insert(item, price);
-            }
-            if s.appraising == Some(slot) {
-                s.appraising = None;
-                s.qty = 1;
-                if let Some(m) = self.menu.as_mut().filter(|m| m.page == Page::ShopSell) {
-                    m.open(Page::ShopCount(true, slot));
-                }
             }
             return;
         }
@@ -151,7 +141,6 @@ impl World {
                 if v.is_empty() {
                     v.push(("(no wares)".into(), Item::ShopNo));
                 }
-                v.push((format!("You have {gil} gil"), Item::Line));
                 v
             }
             Page::ShopSell => {
@@ -171,18 +160,14 @@ impl World {
                 v
             }
             Page::ShopCount(sell, idx) => {
-                let (id, unit) = if sell {
-                    let id = self.inv.get(&(0, idx)).map_or(0, |s| s.0);
-                    (id, s.prices.get(&id).copied().unwrap_or(0))
+                let id = if sell {
+                    self.inv.get(&(0, idx)).map_or(0, |s| s.0)
                 } else {
-                    s.stock.get(idx as usize).copied().flatten().map_or((0, 0), |e| (e.1, e.0))
+                    s.stock.get(idx as usize).copied().flatten().map_or(0, |e| e.1)
                 };
                 let max = self.shop_max(sell, idx);
                 let verb = if sell { "Sell" } else { "Buy" };
-                vec![
-                    (format!("{verb} {} x{}\t{} / {max}", self.item_name(id), s.qty, s.qty), Item::ShopCountOk),
-                    (format!("{} gil", unit as u64 * s.qty as u64), Item::Line),
-                ]
+                vec![(format!("{verb} {} x{}\t{} / {max}", self.item_name(id), s.qty, s.qty), Item::ShopCountOk)]
             }
             _ => Vec::new(),
         }
@@ -208,8 +193,7 @@ impl World {
                         m.open(Page::ShopCount(true, slot));
                     }
                 } else {
-                    // Appraise first: the count page opens on the answer.
-                    s.appraising = Some(slot);
+                    // Appraise first (retail): the price shows on the row; picking it again asks how many.
                     self.shop_sell_req(slot, id, 1);
                 }
             }
@@ -256,6 +240,26 @@ impl World {
         b[6] = slot;
         log::info!("shop: c2s 0x084 {qty} of item {item} (slot {slot})");
         self.shop_packet(0x084, b);
+    }
+
+    /// The shop pages' titles with the gil: Buy and Sell the gil held, the count page the total.
+    pub(super) fn shop_title(&self, page: Page) -> Option<String> {
+        let s = self.shop.as_ref()?;
+        let gil = self.inv.get(&(0, 0)).map_or(0, |s| s.1);
+        match page {
+            Page::ShopBuy => Some(format!("Buy  (you have {gil} gil)")),
+            Page::ShopSell => Some(format!("Sell  (you have {gil} gil)")),
+            Page::ShopCount(sell, idx) => {
+                let unit = if sell {
+                    let id = self.inv.get(&(0, idx)).map_or(0, |s| s.0);
+                    s.prices.get(&id).copied().unwrap_or(0)
+                } else {
+                    s.stock.get(idx as usize).copied().flatten().map_or(0, |e| e.0)
+                };
+                Some(format!("How many?  ({} gil)", unit as u64 * s.qty as u64))
+            }
+            _ => None,
+        }
     }
 
     /// The count page's LEFT / RIGHT (10) and L / R (1), from 1 to the most allowed.
