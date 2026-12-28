@@ -1067,6 +1067,9 @@ impl Anim {
         }
         if src.is_none() {
             let (mut name, mut rate) = crate::motion::choose(&m.ch.motions, motion.status, self.ratio);
+            // A mount's status motions at its rate (client/ride.rs rate_scale, FUN_10022380: info[15] / 100; a
+            // chocobo keeps step).
+            rate *= m.ch.mount.map_or(1.0, |mi| mi.rate());
             // Op 0x6b: the event's standing motion in place of the status one.
             if let Some(i) = self.idle.filter(|i| name == m.ch.motions.idle && !m.chunks_with(set, i).is_empty()) {
                 (name, rate) = (i, 1.0);
@@ -2483,6 +2486,7 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         item_texts,
         feet: HashMap::new(),
         contacts: HashMap::new(),
+        step_models: HashMap::new(),
         step_count: 0,
         se_started: Default::default(),
         item_info: Default::default(),
@@ -3114,6 +3118,10 @@ struct World {
     /// Each stepping actor's last foot contact and the floor normal under it (client/mod.rs contacts: fx foot /
     /// floor, where a step's dust starts).
     contacts: HashMap<u32, (Vec3, Vec3)>,
+    /// The model file each actor last stepped with: a rider and its chocobo / mount share the actor's id here, so a
+    /// change (on foot, on a chocobo, on mount N) empties its footstep folder (fx forget_steps), as retail's new
+    /// animal actor starts without one.
+    step_models: HashMap<u32, Option<u32>>,
     step_count: u32,
     /// Sound effects started by the effects since the last status line: se number -> times.
     se_started: std::collections::BTreeMap<u32, u32>,
@@ -7129,6 +7137,7 @@ impl World {
         let actors = &self.actors;
         self.feet.retain(|id, _| *id == my_id || actors.contains_key(id));
         self.contacts.retain(|id, _| *id == my_id || actors.contains_key(id));
+        self.step_models.retain(|id, _| *id == my_id || actors.contains_key(id));
         let mut hits: HashMap<u32, Foot> = HashMap::new();
         for f in at {
             let prev = self.feet.entry(f.id).or_insert([0.0; 4]);
@@ -7156,6 +7165,9 @@ impl World {
             // Walking (ratio < 0.5) a little softer than running.
             let level = if f.ratio < 0.5 { 101 } else { 127 };
             self.contacts.insert(id, (f.at, z.ground.floor_normal(f.pos).unwrap_or(Vec3::Y)));
+            if self.step_models.insert(id, f.model).is_some_and(|was| was != f.model) {
+                self.effects.forget_steps(id);
+            }
             // client/footsteps.rs: the dust unless leg mode 3.
             let dust = (f.cib[0] != 3).then_some([if level == 101 { b'w' } else { b'0' }, b'0' + surface, b'0', b'0']);
             self.effects.footstep(id, f.model, f.pos, Some(name), dust, false, rain && !covered, level);

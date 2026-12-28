@@ -1707,6 +1707,13 @@ impl Effects {
         }
     }
 
+    /// An actor's footstep folder (model +0x800) starts empty again. Retail's riding animal is a new actor each ride;
+    /// the Vita draws a rider and its animal under one id, so it calls this when the model stepping changes.
+    #[cfg(target_os = "vita")]
+    pub fn forget_steps(&mut self, id: u32) {
+        self.foot_folder.remove(&id);
+    }
+
     /// FUN_100d2970 step 4: a new set ('fses', or 'fser' in the rain) takes that folder from the zone's scope; None
     /// when the zone has none (no step).
     fn foot_set(&mut self, id: u32, rain: bool) -> Option<(usize, usize)> {
