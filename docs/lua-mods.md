@@ -29,6 +29,8 @@ Built (client/lua/, modern/modwin.rs), each checked live:
   - from packets: `chat_message`, `action` (0x028 decoded), `battle_message`
   - `event_start` / `event_end`: an event (cutscene, NPC talk) begins its script / is over, with whether it was cut
     short (unit-tested; seen in game 2026-12-01)
+  - `message` / `message_end`: a line of dialogue opens (its id, speaker and whole text) / is gone, with how
+    (unit-tested; seen in game)
   - `settings_changed`
 - **State:**
   - `game.player`, `entity` / `entities` / `target` (ourselves included; race, model, look, party flags), `party`,
@@ -128,12 +130,13 @@ Built (client/lua/, modern/modwin.rs), each checked live:
 - **Audio** (`audio`): the mod's WAV files (16-bit PCM, any rate) through our mixer at the effects volume, the game's
   sound effects and interface sounds by id; the music held on a track or silenced and given back (`audio.music`,
   `mute_music`). Checked live (a WAV, a game effect, an 8-bit file refused; track 115 over the zone's, muted, back).
-- **World space** (`draw`): lines, rings (outline or filled) and wire boxes in entity coordinates, drawn after the
-  effects and tested against the scene's depth (no writes); `draw.to_screen` for labels (window pixels, as `hud` takes).
-  Checked live (rings at our feet, a line and a box at an NPC, a label over her head). `draw.text` (text at a world
-  point) and `draw.image` (a PNG of the mod's on a world quad: on the ground, upright toward a yaw, or turned to the
-  camera; in 8 x 8 pieces for its perspective), both drawn with the HUD behind what stands in front; checked live (a
-  circle under us, a label over us, an upright and a camera-facing panel).
+- **World space** (`draw`): lines, rings (outline or filled), wire boxes and filled quads (`draw.quad`, a colour per
+  corner) in entity coordinates, drawn after the effects and tested against the scene's depth (no writes);
+  `draw.to_screen` for labels (window pixels, as `hud` takes). Checked live (rings at our feet, a line and a box at an
+  NPC, a label over her head). `draw.text` (text at a world point) and `draw.image` (a PNG of the mod's on a world quad:
+  on the ground, upright toward a yaw, or turned to the camera; in 8 x 8 pieces for its perspective), both drawn with
+  the HUD behind what stands in front; checked live (a circle under us, a label over us, an upright and a camera-facing
+  panel).
 - **Network and other windows:** `net.request` (HTTP(S) on a separate thread, the answer to a callback in a later mod
   phase; `net`), `net.open_url`; `ipc.send` and the `ipc_message` event between game windows on one machine (local
   UDP, ports listed in the runtime folder; `multibox`). Checked live against a local server and a stand-in window.
@@ -593,8 +596,8 @@ Requires `actions` or `automation`.
 - A shared timer-bar service, through Timers, for Windower's Timers-plugin pattern.
 
 ### 4.14 `audio`
-Play the mod's sound files (WAV, OGG, MP3) through our mixer with volume; play game sound effects by id; override or
-mute music. The chime.
+Play the mod's sound files (16-bit WAV) through our mixer with volume, each under a handle to stop it, set
+its volume and ask whether it still plays; play game sound effects by id; override or mute music. The chime.
 
 ### 4.15 `ipc`, `net`, `client`
 - **Between mods:** a message bus.

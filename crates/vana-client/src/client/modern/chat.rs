@@ -1,5 +1,5 @@
 //! The modern chat window: the log's lines in their colours (in-line codes applied as the font does), filter tabs,
-//! timestamps as the log has them, the chat line while typing, the Enter key cap while a message waits for a key, and
+//! timestamps as the log has them, the chat line while typing, the kaipage arrow while a message waits for a key, and
 //! its settings (the font size) behind the button at the tabs' right. It grows and shrinks by the retail log's rule
 //! (logwin::LogAnim) on its rows.
 
@@ -204,7 +204,7 @@ fn tabs(ui: &mut Ui, m: &Modern, alpha: f32, unread: &[u32; 11], hidden: &[Strin
                 egui::Align2::CENTER_CENTER,
                 text,
                 f,
-                Color32::from_rgb(0x18, 0x14, 0x0c).gamma_multiply(alpha),
+                m.theme.color("badge_text").gamma_multiply(alpha),
             );
         }
         if resp.clicked() {
@@ -277,9 +277,7 @@ fn settings(
                         } else {
                             "controls/button_normal"
                         };
-                        if let Some(s) = m.art.sprite(face) {
-                            ui.painter().add(paint::nine_slice(&s, r, 0.5, Color32::WHITE));
-                        }
+                        super::chrome::nine(ui.painter(), m, face, r, super::chrome::Scale::Fixed(0.5), Color32::WHITE);
                         let c = if can { m.theme.color("text") } else { m.theme.color("muted") };
                         ui.painter().text(
                             r.center(),
@@ -520,17 +518,20 @@ fn view_of(w: &World, ks: impl IntoIterator<Item = usize>) -> ChatView<'_> {
 /// The chat line in the pack's focused input at `r`: the channel, the text (phrases in their blue) at `size` and the
 /// caret.
 fn input(ui: &mut Ui, m: &Modern, v: &InputView, t: f32, size: f32, r: Rect) {
-    if let Some(s) = m.art.sprite("controls/input_focused") {
-        ui.painter().add(paint::nine_slice(&s, r, (r.height() / s.size.y).min(1.0), Color32::WHITE));
-    }
+    super::chrome::nine(
+        ui.painter(),
+        m,
+        "controls/input_focused",
+        r,
+        super::chrome::Scale::Fit(r.height()),
+        Color32::WHITE,
+    );
     let font = FontId::proportional(size);
     // The channel as a tab on the line's top edge (it takes no click); the line keeps what was typed.
     let tf = FontId::proportional(m.theme.small);
     let tw = ui.fonts_mut(|f| f.layout_no_wrap(v.channel.to_string(), tf.clone(), Color32::WHITE).size().x);
     let tab = Rect::from_min_size(pos2(r.min.x + 10.0, r.min.y - TAB_RISE), vec2(tw + 28.0, TAB_H));
-    if let Some(s) = m.art.sprite("controls/tab_active") {
-        ui.painter().add(paint::nine_slice(&s, tab, tab.height() / s.size.y, Color32::WHITE));
-    }
+    super::chrome::nine(ui.painter(), m, "controls/tab_active", tab, super::chrome::Scale::Stretch, Color32::WHITE);
     ui.painter().text(tab.center() + vec2(0.0, 1.0), egui::Align2::CENTER_CENTER, v.channel, tf, m.theme.color("gold"));
     let p = ui.painter().with_clip_rect(r.shrink(4.0));
     let mut x = r.min.x + 12.0;
@@ -549,7 +550,7 @@ fn input(ui: &mut Ui, m: &Modern, v: &InputView, t: f32, size: f32, r: Rect) {
     }
     let (mut caret_x, mut chars) = (x, 0);
     for (text, phrase) in &v.pieces {
-        let c = if *phrase { Color32::from_rgb(0x80, 0xb0, 0xff) } else { m.theme.color("text") };
+        let c = if *phrase { m.theme.color("phrase") } else { m.theme.color("text") };
         // A phrase is one unit of four chars in the line (fep.rs): the caret stands before or after it.
         let n = if *phrase { 4 } else { text.chars().count() };
         if v.caret >= chars && v.caret <= chars + n {
@@ -913,7 +914,7 @@ fn full(p: &mut Panels, w: &mut World) {
     let place = p.place("chat");
     // Retail's full log starts at 48 of the 448 layout; what rides on the chat window (the location panel ...) keeps
     // its room above it (last frame's stack).
-    let bottom = if place.dock.is_none() && place.b > 0.0 { place.b * sh } else { sh * 0.985 };
+    let bottom = if place.anchor.is_none() && place.b > 0.0 { place.b * sh } else { sh * 0.985 };
     let riders = {
         let rects = m.rects.borrow();
         rects.get("chat").map_or(0.0, |c| {
@@ -975,9 +976,14 @@ fn full(p: &mut Panels, w: &mut World) {
             let area = match &find {
                 Some(f) => {
                     let fr = Rect::from_min_size(area.min, vec2(area.width().min(420.0), 26.0));
-                    if let Some(s) = m.art.sprite("controls/input_focused") {
-                        ui.painter().add(paint::nine_slice(&s, fr, (fr.height() / s.size.y).min(1.0), Color32::WHITE));
-                    }
+                    super::chrome::nine(
+                        ui.painter(),
+                        m,
+                        "controls/input_focused",
+                        fr,
+                        super::chrome::Scale::Fit(fr.height()),
+                        Color32::WHITE,
+                    );
                     if let Some(s) = m.art.sprite("controls/search") {
                         ui.painter().add(paint::image(
                             &s,
@@ -1139,10 +1145,26 @@ fn pin_frame(m: &Modern, r: Rect) -> Shape {
     ])
 }
 
+/// Retail's kaipage arrow (a notched copper arrowhead, 10 x 11 on a 16 px row, 6 shimmer frames) in the theme's gold,
+/// left at `at.x`, centred on `at.y`.
+fn prompt_arrow(painter: &egui::Painter, m: &Modern, at: egui::Pos2, row: f32, t: f32) {
+    let (w, h) = (row * 0.62, row * 0.68);
+    let (l, r, top) = (at.x, at.x + w, at.y - h / 2.0);
+    let (tl, tr, notch, tip) =
+        (pos2(l, top), pos2(r, top), pos2(l + w / 2.0, top + h * 0.34), pos2(l + w / 2.0, top + h));
+    let gold = m.theme.color("gold");
+    // The shimmer: the lit facet swaps sides on a 1.2 s cycle.
+    let lit = (t * std::f32::consts::TAU / 1.2).sin() * 0.5 + 0.5;
+    let facet = |k: f32| gold.lerp_to_gamma(Color32::WHITE, 0.15 + 0.35 * k);
+    painter.add(Shape::convex_polygon(vec![tl, notch, tip], facet(lit), Stroke::NONE));
+    painter.add(Shape::convex_polygon(vec![notch, tr, tip], facet(1.0 - lit), Stroke::NONE));
+    painter.add(Shape::closed_line(vec![tl, notch, tr, tip], Stroke::new(1.0, m.theme.color("bronze"))));
+}
+
 /// The chat window for the rule's frame `s`: the tabs, the rows from the displayed one up, the chat line in the bottom
 /// row with an empty row above it as retail leaves (`lift`; the channel tab's height where a row is less), the Enter
-/// key cap after the newest line while a message waits (retail's arrow). Once other lines come in under the waiting page it stays at the bottom in a raised frame
-/// with the key cap, and the newer lines run above it. The frame is the modern chat's own, not retail's rem4line:
+/// arrow after the newest line while a message waits (retail's kaipage). Once other lines come in under the waiting page it stays at the bottom in a raised frame
+/// with the arrow, and the newer lines run above it. The frame is the modern chat's own, not retail's rem4line:
 /// that shows the page (4 rows of it at most) only once a log at its max lines has drawn down to a row that is
 /// still the page's, at the log's top (MODLOG "rem4line / rem4li2 and spoolmsg / splmsg2"). Ours is at the bottom
 /// from the first newer line, and only while the page waits for a key.
@@ -1294,7 +1316,7 @@ pub fn draw(p: &mut Panels, v: &ChatView, s: Shown, lift: bool) {
             if newest.is_none() && tab != 0 {
                 empty_tab(&painter, m, tab, pos2(area.min.x, base - row), size);
             }
-            // The key cap is drawn past the lines' clip when it is the frame's.
+            // The arrow is drawn past the lines' clip when it is the frame's.
             let mut painter = painter;
             if let Some(r) = callout {
                 let bottom = input_r.map_or((floor + 4.0).max(r.max.y + 2.0), |r| r.min.y);
@@ -1321,10 +1343,9 @@ pub fn draw(p: &mut Panels, v: &ChatView, s: Shown, lift: bool) {
                 });
             }
             if v.waiting
-                && let (Some(at), Some(k)) = (newest, m.art.sprite("controls/key_enter"))
+                && let Some(at) = newest
             {
-                let kw = row * 1.6;
-                painter.add(paint::image(&k, pos2(at.x + 6.0, at.y - kw / 4.0), kw, Color32::WHITE));
+                prompt_arrow(&painter, m, pos2(at.x + 4.0, at.y), row, t);
             }
             if let (Some(i), Some(r)) = (&v.input, input_r) {
                 input(ui, m, i, t, size, r);

@@ -133,7 +133,7 @@ impl Profile {
     }
 
     /// Subs 0x10..0x13: links a character no handle holds yet to the first handle with a free slot (FUN_100efe60),
-    /// then stores the character list (1/10); the link stays if the store fails (docs/modlog row 146).
+    /// then stores the character list (1/10); the link stays if the store fails (MODLOG "PlayOnline: registering").
     fn register(&mut self, index: usize) -> Result<()> {
         let Some(handle) = self.tables.free_handle() else {
             return Err(anyhow::Error::from(Failed(-1)).context("No PlayOnline handle has a free character slot."));

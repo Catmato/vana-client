@@ -3647,7 +3647,8 @@ impl World {
                     }
                 }
             }
-            NetEvent::ItemNum { container, index, count } => {
+            // The LockFlg (@0xa) marks a stack in use (synthesis, trade): nothing on the Vita reads it yet.
+            NetEvent::ItemNum { container, index, count, lock: _ } => {
                 if count == 0 {
                     self.inv.remove(&(container, index));
                 } else if let Some(s) = self.inv.get_mut(&(container, index)) {

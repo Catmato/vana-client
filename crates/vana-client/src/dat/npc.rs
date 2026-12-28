@@ -298,9 +298,14 @@ pub fn load_npc(index: &DatIndex, look: &NpcLook) -> Result<Character> {
 /// Zone NPC names (FUN_10093bd0): file 0x1a40 + zone (0x150db + zone from 256), 0x20-byte records of
 /// name (24 bytes; the client clears +0x18) and u32 server id at +0x1c.
 pub fn zone_names(index: &DatIndex, zone: u16) -> HashMap<u32, String> {
+    read_zone_names(index, zone).unwrap_or_default()
+}
+
+/// [`zone_names`], or why the zone's file could not be read (`event-run --json` fails on it).
+pub fn read_zone_names(index: &DatIndex, zone: u16) -> Result<HashMap<u32, String>> {
     let id = if zone < 0x100 { 0x1a40 + zone as u32 } else { 0x150db + zone as u32 };
-    let Ok(d) = index.read(id) else { return Default::default() };
-    d.as_chunks::<0x20>()
+    let d = index.read(id)?;
+    Ok(d.as_chunks::<0x20>()
         .0
         .iter()
         .filter_map(|r| {
@@ -310,7 +315,7 @@ pub fn zone_names(index: &DatIndex, zone: u16) -> HashMap<u32, String> {
         })
         // FUN_1008a930 takes the first record with the id.
         .rev()
-        .collect()
+        .collect())
 }
 
 #[cfg(test)]
@@ -435,7 +440,8 @@ mod tests {
     }
 
     /// Iroha (model 2449, file 52744): init starts w4of and w3of with op 0x57, whose op 0xa3 hides wep4 and wep3
-    /// (the bow), which an event shows with w3on / w4on.
+    /// (the bow), which an event shows with w3on / w4on. Reads the model from the game files and passes without
+    /// them, so CI does not run it.
     #[test]
     fn iroha_init_hides_both_weapons() {
         let Ok(index) = crate::dat::DatIndex::open(&crate::config::Config::load().ffxi_dir()) else { return };
