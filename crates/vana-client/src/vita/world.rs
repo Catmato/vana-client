@@ -50,7 +50,7 @@ use crate::render::hud::Hud;
 use crate::render::zone::{Atmos, PointLight, Programs, ZoneGpu};
 use crate::render::{self, SkinMesh};
 use anyhow::{Context, Result, bail};
-use glam::{Mat4, Vec3};
+use glam::{Mat4, Vec2, Vec3};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
@@ -2599,6 +2599,7 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         ride_look: None,
         lock: None,
         lock_mid: 1.5,
+        bodies: Vec::new(),
         fov_deg: 50.0,
         mounting: HashMap::new(),
         stats_now: false,
@@ -3276,6 +3277,9 @@ struct World {
     lock: Option<Lock>,
     /// Our attach point 13's height over our feet (posed, every frame we are drawn): the lock's look.
     lock_mid: f32,
+    /// Last frame's drawn characters as (feet, height, width): they hide a lens flare's light (retail counts sky pixels of
+    /// the scene's depth, which they cover).
+    bodies: Vec<(Vec3, f32, f32)>,
     /// The settings' field of view (degrees), for the lock's distances.
     fov_deg: f32,
     /// client/ride.rs Phase::Mounting (FUN_1008b460 state 0xe) per rider on a mount: ticks waited hidden, then the
@@ -4993,6 +4997,11 @@ impl World {
         let server = self.vana_minute();
         self.time_offset = hour.map(|h| (h as f32 * 60.0 - server).rem_euclid(1440.0));
         log::info!("time set: {hour:?} (server's {:02}:{:02})", server as u32 / 60, server as u32 % 60);
+        // The sky's sun / moon elements keep the place they were made at (their parent snapshot), so a jump in
+        // the time restarts the weather folder's generators: the sun, moon and flares come back where the new time
+        // puts them.
+        self.effects.drop_weathers(usize::MAX);
+        self.effects.set_weather(dat::weather::weather_tag(self.shown_weather()), 0.0);
     }
 
     /// The Vana'diel minute of the day we show: the server's clock (dat::weather::vana_minute in integer
@@ -5285,6 +5294,26 @@ impl World {
             self.fx_gl.check_walls(&self.effects, &f, &blocked);
         }
         self.fx_gl.update(&mut self.effects, &f);
+        {
+            let ground = self.zone.as_ref().map(|z| &z.ground);
+            let bodies = &self.bodies;
+            // A character in the line hides it too: an upright cylinder from its feet up its height (y points
+            // down), as wide as its bones reach; the line tested at the point nearest the body's axis.
+            let blocked = |a: Vec3, b: Vec3, stop: f32, hint: &mut u32| {
+                let d = (b - a).normalize_or_zero();
+                bodies.iter().any(|&(p, h, w)| {
+                    let flat = Vec2::new(d.x, d.z);
+                    let to = Vec2::new(p.x - a.x, p.z - a.z);
+                    let t = if flat.length_squared() > 1e-6 { to.dot(flat) / flat.length_squared() } else { 0.0 };
+                    if t <= 0.0 {
+                        return false;
+                    }
+                    let q = a + d * t;
+                    Vec2::new(q.x - p.x, q.z - p.z).length() < w && q.y <= p.y && q.y >= p.y - h
+                }) || ground.is_some_and(|g| g.sight_blocked(a, b, stop, hint))
+            };
+            self.fx_gl.flare_step(&self.effects, &f, &blocked);
+        }
     }
 
     /// client/mod.rs's model schedulers for the others: FUN_1008c480's `init` once a model is in (`inte` for status
@@ -7123,6 +7152,7 @@ impl World {
         // point 7 once, from its first posed frame (the legged-model rule, point 5 x 0.8, not ported).
         let lock_want = self.lock.as_ref().filter(|l| l.height.is_none()).map(|l| l.target);
         let (mut my_mid, mut lock_h) = (None, None);
+        let mut bodies: Vec<(Vec3, f32, f32)> = Vec::new();
         let mut draw = |m: &Model,
                         set: Option<&MotionSet>,
                         anim: &mut Anim,
@@ -7222,6 +7252,12 @@ impl World {
             let lamp = if points.is_empty() { None } else { lamp_at(pos, pos - Vec3::Y * scale) };
             prog.set_fade(fade);
             let (d, _) = prog.draw(&m.gpu, vp, &actor_matrix(pos, face, scale), &anim.posed, rows, lamp);
+            // Its posed bones' reach: the highest one's height, the widest one's distance from the feet (point 7
+            // sits low on some monsters' skeletons: a Quadav's never hid the flare, console run 323 shot 6).
+            let (h, w) = anim.posed.iter().fold((0.5f32, 0.3f32), |(h, w), b| {
+                (h.max(-b.t.y * scale), w.max(Vec2::new(b.t.x, b.t.z).length() * scale))
+            });
+            bodies.push((pos, h, w + 0.3));
             first += seen.insert(m as *const Model as usize) as u32;
             t[1] += t2 - t1;
             t[2] += t2.elapsed();
@@ -7315,6 +7351,7 @@ impl World {
             let _ = draw(&m, sets.get(&id).map(|s| &**s), &mut a.anim, &a.motion, at, face, moved, id, !rider, None);
         }
         prog.end();
+        self.bodies = bodies;
         if let Some(h) = my_mid {
             self.lock_mid = h;
         }
@@ -10141,7 +10178,7 @@ impl World {
         let k = frames.max(1) as f64;
         let [t, g, e] = self.effects.counts();
         log::info!(
-            "effects: update {:.2} ms on {} threads (workers did {:.0}% of it), draw {:.2} ms, {:.0} elements drawn (last frame: {} GL draws, {} of them sprite batches; draw ms: sort {:.2}, {} meshes {:.2}, sprites {:.2}, batch flushes {:.2}, other {:.2}), {:.0} particles, {} invisible left out, {} hidden not updated, {} far not updated, {} left out by the budget (beyond {:.0}), {} behind walls (generators on screen {}, hidden {}; last frame {} us preparing, {} rays in {} us, {} in sight from last time, a pass in {} frames), {} in the quarter-resolution layer ({} glows covering {:.1} screens; auto: {}), not drawn yet (morph, distortion, ring, flare, other) {:?} ({}); ground projections (images, decals) {:?}; morphs {} (most in a frame since the last line {}); rings {} (most {}); distortions (scene copies, drawn, waiting for the depth) {:?} by copy level {:?} most in a frame since the last line by kind (dist, vudist, distmodel, distring, distmorph) {:?}, scene copies {}; drawn most (last frame): {}; tasks {}/{}, generators {}/{}, elements {}/{}; textures {:.1} MiB; most: {}",
+            "effects: update {:.2} ms on {} threads (workers did {:.0}% of it), draw {:.2} ms, {:.0} elements drawn (last frame: {} GL draws, {} of them sprite batches; draw ms: sort {:.2}, {} meshes {:.2}, sprites {:.2}, batch flushes {:.2}, other {:.2}), {:.0} particles, {} invisible left out, {} hidden not updated, {} far not updated, {} left out by the budget (beyond {:.0}), {} behind walls (generators on screen {}, hidden {}; last frame {} us preparing, {} rays in {} us, {} in sight from last time, a pass in {} frames), {} in the quarter-resolution layer ({} glows covering {:.1} screens; auto: {}), not drawn yet (morph, distortion, ring, flare, other) {:?} ({}); ground projections (images, decals) {:?}; morphs {} (most in a frame since the last line {}); rings {} (most {}); flares {} ({} sight lines in {} us); distortions (scene copies, drawn, waiting for the depth) {:?} by copy level {:?} most in a frame since the last line by kind (dist, vudist, distmodel, distring, distmorph) {:?}, scene copies {}; drawn most (last frame): {}; tasks {}/{}, generators {}/{}, elements {}/{}; textures {:.1} MiB; most: {}",
             up as f64 / k / 1000.0,
             self.fx_gl.stats.threads,
             self.fx_gl.stats.helped as f64 * 100.0 / self.fx_gl.stats.updated.max(1) as f64,
@@ -10185,6 +10222,9 @@ impl World {
             self.fx_gl.morph_peak.take(),
             self.fx_gl.stats.rings,
             self.fx_gl.ring_peak.take(),
+            self.fx_gl.stats.flares,
+            self.fx_gl.flare_rays.0,
+            self.fx_gl.flare_rays.1,
             self.fx_gl.stats.dist,
             self.fx_gl.stats.dist_levels,
             self.fx_gl.dist_peak.take(),

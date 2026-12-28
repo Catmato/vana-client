@@ -125,6 +125,10 @@ float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, float vFog : TEXCOOR
     float4 t = tex2D(tex, vTex);
     rgb = saturate(2.0f * dd.rgb * t.rgb);
     a = saturate(dd.a * (128.0f / 255.0f) * 4.0f);
+#elif V == 15
+    float4 t = tex2D(tex, vTex);
+    rgb = saturate(2.0f * dd.rgb * t.rgb);
+    a = saturate(saturate(dd.a * t.a) * f.a * 2.0f);
 #elif V == 13
     float4 t = tex2D(tex, vTex);
     rgb = saturate(2.0f * saturate(2.0f * dd.rgb * t.rgb) * f.rgb);
@@ -297,7 +301,15 @@ const ORDER1: usize = BATCHED + 1;
 const GROUND: usize = BATCHED + 2;
 /// CMoDist's program (effects.wgsl variant 9).
 const DIST: usize = BATCHED + 3;
-const PROGS: usize = BATCHED + 4;
+/// Lens flares and their glare (effects.wgsl variant 5: colour 2 x diffuse x texture, alpha diffuse x texture x
+/// TFACTOR x 2), drawn in clip space (its projection uniform set to the identity for the draw).
+const FLARE: usize = BATCHED + 4;
+const PROGS: usize = BATCHED + 5;
+/// A flare's visibility: 3 x 3 sight lines toward points around its light (+- 2/3 of retail's W/32 x H/32 box),
+/// one a frame each FLARE_EVERY frames in turn, against the zone's collision (retail counts 8 x 8 sky pixels of
+/// the scene's depth there: the Vita can't read its depth back cheaply), at most FLARE_REACH long.
+const FLARE_EVERY: u32 = 1;
+const FLARE_REACH: f32 = 400.0;
 /// MODEL GLOWS (a model's own generators, Owner::Actor: Walk of Echoes' conflux haze `lit0`) go to a second
 /// quarter-resolution layer laid on AFTER the characters: in the first one (laid on before them) the conflux's own
 /// crystal model covered its haze and showed dark (console run 117 shot 3). A character in front of such a glow gets
@@ -551,6 +563,8 @@ impl Prog {
             13
         } else if index == DIST as u32 {
             9
+        } else if index == FLARE as u32 {
+            15
         } else {
             index
         };
@@ -608,6 +622,14 @@ fn morph_corner(m: &crate::fx::lib::Morph, out: &[f32], k: usize) -> (Vec3, Vec3
         }
     }
     (pos, normal, c[2].to_le_bytes(), [f32::from_bits(c[3]), f32::from_bits(c[4])])
+}
+
+/// A lens flare's light: which of its 3 x 3 sample lines reach the sky, their blocking-face hints, the next to test.
+#[derive(Default)]
+struct FlareSeen {
+    sky: [bool; 9],
+    hints: [u32; 9],
+    next: usize,
 }
 
 /// A batched sprite vertex (program BATCHED): already in view space, the uv offset added, the element's tf and
@@ -696,6 +718,7 @@ pub struct FxStats {
     /// Morphs (D3b) and rings drawn this frame.
     pub morphs: usize,
     pub rings: usize,
+    pub flares: usize,
     /// Distortions this frame: scene copies made, CMoDist fans drawn, left out (the scene's depth not kept yet).
     pub dist: [usize; 3],
     /// Fans drawn from each copy level (half, quarter, eighth size) this frame.
@@ -764,6 +787,7 @@ impl FxStats {
         self.late = 0;
         self.morphs = 0;
         self.rings = 0;
+        self.flares = 0;
     }
 }
 
@@ -781,6 +805,13 @@ pub struct EffectsGl {
     gp_targets: Vec<GpTarget>,
     gp_slot: HashMap<u32, usize>,
     gp_view: Mat4,
+    /// Lens flares: each light's sight samples (by parent slot: the sun's, the moon's), and each flare element's
+    /// (screen x, y, visibility 0..256) this frame.
+    flare_seen: HashMap<u32, FlareSeen>,
+    flare_out: HashMap<usize, [f32; 3]>,
+    flare_tick: u32,
+    /// The flares' sight lines this frame: rays, us.
+    pub flare_rays: (u32, u32),
     gp_verts: Vec<V>,
     /// The distortions' scene copy (made on first use; None after a failure), and whether a distortion was shown
     /// last frame (render::KEEP_DEPTH).
@@ -922,6 +953,10 @@ impl EffectsGl {
             gp_targets: Vec::new(),
             gp_slot: HashMap::new(),
             gp_view: Mat4::IDENTITY,
+            flare_seen: HashMap::new(),
+            flare_out: HashMap::new(),
+            flare_tick: 0,
+            flare_rays: (0, 0),
             gp_verts: Vec::new(),
             dist_copy: None,
             dist_peak: Default::default(),
@@ -1009,7 +1044,7 @@ impl EffectsGl {
                 continue;
             }
             let kind = match c.draw {
-                Draw::Sprite(id) if fx.reg.sprite_is_flare(id) => "flare",
+                Draw::DamValue => "damage number",
                 _ => continue,
             };
             let name = fx.insts.get(c.inst).and_then(|x| x.as_ref()).map_or([b'?'; 4], |x| x.name);
@@ -2061,6 +2096,80 @@ impl EffectsGl {
     /// The distortions' scene copy: the scene so far into the half-size level, then halved twice more (each blit a
     /// GPU draw, in order), and the scene target bound again with the effects pass's state. False when the copy
     /// targets could not be made.
+    /// FUN_1006b350's visibility count, here by sight lines (FLARE_EVERY / FLARE_REACH): each shown flare's light
+    /// (its parent's translation as a direction from the eye x 65535, else its own position) projected to the screen
+    /// (W x H, 1 / |w|), and vis = 4 x 64 x (lines reaching the sky) / 9. Run after `update`.
+    pub fn flare_step(&mut self, fx: &Effects, f: &Frame, blocked: &dyn Fn(Vec3, Vec3, f32, &mut u32) -> bool) {
+        self.flare_out.clear();
+        self.flare_rays = (0, 0);
+        let t0 = std::time::Instant::now();
+        self.flare_tick = self.flare_tick.wrapping_add(1);
+        let fovy = 2.0 * (192.0 / f.focal.max(1.0)).atan();
+        let proj = glam::camera::rh::proj::opengl::perspective(fovy, W as f32 / H as f32, 0.1, 1000.0);
+        let (w, h) = (W as f32, H as f32);
+        let inv_rot = f.view_rot.inverse();
+        let n = fx.elems.len().min(self.outs.len() / OUT_WORDS);
+        let mut used = Vec::new();
+        for e in 0..n {
+            let Some(c) = fx.elems[e].as_ref() else { continue };
+            let Draw::Sprite(id) = c.draw else { continue };
+            if !self.sprite_gl.get(id as usize).copied().flatten().is_some_and(|s| s.1) {
+                continue;
+            }
+            if self.outs[e * OUT_WORDS + 23] < 0.5 {
+                continue;
+            }
+            let eb = e * w::WORDS;
+            let parent = self.el[eb + w::PARENT];
+            let sf = |k: usize| f32::from_bits(self.slots[parent as usize * crate::fx::elem::SLOT_WORDS + k]);
+            let has = parent != crate::fx::elem::NONE
+                && self
+                    .slots
+                    .get(parent as usize * crate::fx::elem::SLOT_WORDS + crate::fx::elem::slot::HAS_MATRIX)
+                    .is_some_and(|&v| v != 0);
+            let dv = if has {
+                (Vec3::new(sf(12), sf(13), sf(14)) - f.eye).normalize_or_zero() * 65535.0
+            } else {
+                Vec3::new(
+                    f32::from_bits(self.el[eb + w::POS]),
+                    f32::from_bits(self.el[eb + w::POS + 1]),
+                    f32::from_bits(self.el[eb + w::POS + 2]),
+                )
+            };
+            let v = f.view_rot.transform_vector3(dv);
+            let cl = proj * v.extend(1.0);
+            if cl.w < 0.0 {
+                continue;
+            }
+            let k = if cl.w == 0.0 { 1.0 } else { 1.0 / cl.w.abs() };
+            let (sx, sy) = ((cl.x * k + 1.0) * w / 2.0, (1.0 - cl.y * k) * h / 2.0);
+            let key = if has { parent } else { u32::MAX - e as u32 };
+            used.push(key);
+            let seen = self.flare_seen.entry(key).or_default();
+            if self.flare_tick % FLARE_EVERY == 0 {
+                let i = seen.next;
+                seen.next = (i + 1) % 9;
+                let px = sx + (i % 3) as f32 * (w / 32.0) * (2.0 / 3.0) - (w / 32.0) * (2.0 / 3.0);
+                let py = sy + (i / 3) as f32 * (h / 32.0) * (2.0 / 3.0) - (h / 32.0) * (2.0 / 3.0);
+                seen.sky[i] = if px < 0.0 || py < 0.0 || px >= w || py >= h {
+                    false
+                } else {
+                    let (nx, ny) = (px / w * 2.0 - 1.0, 1.0 - py / h * 2.0);
+                    let d = inv_rot
+                        .transform_vector3(Vec3::new(nx / proj.x_axis.x, ny / proj.y_axis.y, -1.0))
+                        .normalize_or_zero();
+                    let reach = f.draw_distance.clamp(50.0, FLARE_REACH);
+                    self.flare_rays.0 += 1;
+                    !blocked(f.eye, f.eye + d * reach, 0.0, &mut seen.hints[i])
+                };
+            }
+            let sky = seen.sky.iter().filter(|&&s| s).count() as f32;
+            self.flare_out.insert(e, [sx, sy, (4.0 * 64.0 * sky / 9.0).floor()]);
+        }
+        self.flare_seen.retain(|k, _| used.contains(k));
+        self.flare_rays.1 = t0.elapsed().as_micros() as u32;
+    }
+
     /// The scene so far into the copy's levels through `upto` (each from the one above it); `fresh` starts a new
     /// copy, else only the levels the current one lacks are made.
     fn copy_scene(&mut self, fb: GLuint, sw: i32, sh: i32, upto: usize, fresh: bool) -> bool {
@@ -3364,6 +3473,95 @@ impl EffectsGl {
                         drawn += 1;
                         layered += in_layer as usize;
                         self.stats.rings += 1;
+                    }
+                    // Lens flare (FUN_1003ddb0, effects.wgsl vs_flare): every group's quads in screen space along
+                    // the line from the light (sx, sy) through the centre; file units W / 16 x H / 16 pixels; the
+                    // group's t in normal.x; alpha x vis / 256; additive, no depth test. Then its glare
+                    // (FUN_100125c0, vs_glare): g = max(0, 1 - 2/3 r) from the centre, f = g x 0.5 x (vis >> 3) / 128,
+                    // the op 0x4b colour (else grey) x f added over the whole view.
+                    Draw::Sprite(_) if sprite.is_some_and(|s| s.1) && !in_layer => {
+                        let Some(&[sx, sy, vis]) = self.flare_out.get(&(e as usize)) else { continue };
+                        if vis <= 0.0 {
+                            continue;
+                        }
+                        let t = sprite.map_or(self.white, |s| s.0);
+                        let fi = self.el[eb + w::SFRAMES] as usize;
+                        let Some(&[first, quads]) = fx.reg.sprite_frame_table.get(fi) else { continue };
+                        let (sw_, sh_) = (W as f32, H as f32);
+                        self.gp_verts.clear();
+                        for sv in fx.reg.sprite_verts.get(first as usize..(first + 6 * quads) as usize).unwrap_or(&[]) {
+                            let (px, py, tt) = (f32::from_bits(sv[0]), f32::from_bits(sv[1]), f32::from_bits(sv[3]));
+                            let x = px * sw_ / 16.0 + (sw_ - 2.0 * sx) * tt + sx;
+                            let y = py * sh_ / 16.0 + (sh_ - 2.0 * sy) * tt + sy;
+                            let mut rgba = sv[6].to_le_bytes();
+                            rgba[3] = ((rgba[3] as u32 * vis as u32) >> 8).min(255) as u8;
+                            self.gp_verts.push(V {
+                                pos: [x / sw_ * 2.0 - 1.0, 1.0 - y / sh_ * 2.0, 0.5],
+                                normal: [0.0; 3],
+                                rgba,
+                                uv: [f32::from_bits(sv[7]), f32::from_bits(sv[8])],
+                            });
+                        }
+                        // The glare's triangle over the view.
+                        let (hw, hh) = ((sw_ / 2.0).floor(), (sh_ / 2.0).floor());
+                        let (nx, ny) = ((hw - sx) / hw, (hh - sy) / hh);
+                        let g = (1.0 - (nx * nx + ny * ny).sqrt() * (2.0 / 3.0)).max(0.0);
+                        let gf = g * 0.5 * (vis / 8.0).floor() / 128.0;
+                        let gc = match self.el[eb + w::GLARE] {
+                            0 => 0x8080_8080,
+                            c => c,
+                        };
+                        let gb = |s: u32| ((((gc >> s) & 0xff) as f32 * gf).floor() / 2.0).round() as u8;
+                        let glare = gf > 0.0;
+                        let nq = self.gp_verts.len();
+                        if glare {
+                            for p in [[-1.0, -1.0], [3.0, -1.0], [-1.0, 3.0]] {
+                                self.gp_verts.push(V {
+                                    pos: [p[0], p[1], 0.5],
+                                    normal: [0.0; 3],
+                                    rgba: [gb(16), gb(8), gb(0), 255],
+                                    uv: [0.0; 2],
+                                });
+                            }
+                        }
+                        if set_class != 2 {
+                            set_blend(2, in_layer);
+                            set_class = 2;
+                        }
+                        if zwrite != Some(false) {
+                            unsafe { glDepthMask(GL_FALSE) };
+                            zwrite = Some(false);
+                        }
+                        u.mv = Mat4::IDENTITY.to_cols_array();
+                        u.uv = [0.0; 2];
+                        u.tf = [out[16], out[17], out[18], out[19]];
+                        u.zfix = [0.0; 4];
+                        u.sw[2] = 0.0;
+                        self.prep(FLARE, &mut cur, &u, &mut last_u);
+                        let base = self.gp_verts.as_ptr().cast::<u8>();
+                        let st = std::mem::size_of::<V>() as GLsizei;
+                        let id = Mat4::IDENTITY.to_cols_array();
+                        unsafe {
+                            glUniformMatrix4fv(self.progs[FLARE].u_proj, 1, GL_FALSE, id.as_ptr());
+                            glDisable(GL_DEPTH_TEST);
+                            glBindBuffer(GL_ARRAY_BUFFER, 0);
+                            glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, st, base.cast());
+                            glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, st, base.add(24).cast());
+                            glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, st, base.add(28).cast());
+                            glBindTexture(GL_TEXTURE_2D, t);
+                            glDrawArrays(GL_TRIANGLES, 0, nq as i32);
+                            if glare {
+                                // Its own tf: the glare's colour stands as computed (TFACTOR 1).
+                                glUniform4f(self.progs[FLARE].u_tf, 1.0, 1.0, 1.0, 0.5);
+                                glBindTexture(GL_TEXTURE_2D, self.white);
+                                glDrawArrays(GL_TRIANGLES, nq as i32, 3);
+                            }
+                            glEnable(GL_DEPTH_TEST);
+                        }
+                        last_u[FLARE] = None;
+                        draws += 1 + glare as usize;
+                        drawn += 1;
+                        self.stats.flares += 1;
                     }
                     Draw::Sprite(_) => skipped[3] += 1,
                     _ => skipped[4] += 1,

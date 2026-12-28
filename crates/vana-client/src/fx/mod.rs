@@ -1901,7 +1901,7 @@ impl Effects {
     }
 
     /// FUN_10183bd0 for the oldest `n` weather sets: their elements go now.
-    fn drop_weathers(&mut self, n: usize) {
+    pub(crate) fn drop_weathers(&mut self, n: usize) {
         let n = n.min(self.weathers.len());
         let gone: Vec<u32> = self.weathers.drain(..n).map(|w| w.serial).collect();
         for i in 0..self.insts.len() {
