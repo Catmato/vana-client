@@ -1461,6 +1461,11 @@ struct Actor {
     remain: f32,
     counter: u16,
     moved: f32,
+    /// net.rs EntityUpdate::ground: an NPC the client stands on the collision floor (client/mod.rs slide_frame).
+    grounded: bool,
+    /// The goal's height as the server sent it, and the server's height along the slide (unsnapped).
+    server_y: f32,
+    raw_y: f32,
     /// 0x00E's look kind (@0x30 & 7): 2..4 doors, lifts, ships (no `init`).
     look_kind: u8,
     /// client/mod.rs Entity.sub: the sub-animation wanted (0x00E), applied (8 = none yet) and the model's (+0x8a5);
@@ -3544,6 +3549,9 @@ impl World {
                     remain: 0.0,
                     counter: u.counter,
                     moved: 0.0,
+                    grounded: u.ground,
+                    server_y: u.pos.map_or(0.0, |p| p[1]),
+                    raw_y: u.pos.map_or(0.0, |p| p[1]),
                     look_kind: u.look_kind,
                     sub: [0, 8, 0],
                     sub_prev: 8,
@@ -3627,6 +3635,7 @@ impl World {
                 }
                 if let Some(p) = u.pos {
                     a.target = Vec3::from(p);
+                    (a.server_y, a.grounded) = (p[1], u.ground);
                     a.dir = u.dir;
                     // FUN_1008b610: slide over the counter's delta + 8 ticks (a smaller counter restarts it).
                     let c = u.counter;
@@ -3634,6 +3643,7 @@ impl World {
                     a.counter = c;
                     if !a.placed || (a.target - a.drawn).length() > SNAP {
                         a.drawn = a.target;
+                        a.raw_y = p[1];
                         a.face = face_of(u.dir);
                         a.placed = true;
                         a.remain = 0.0;
@@ -3922,6 +3932,7 @@ impl World {
                     }
                 } else if let Some(a) = self.actors.get_mut(&id) {
                     a.target = Vec3::from(pos);
+                    a.server_y = pos[1];
                     a.dir = dir;
                 }
             }
@@ -6370,14 +6381,28 @@ impl World {
     fn move_others(&mut self, dt: f32) {
         let ticks = dt * 60.0;
         let k = 1.0 - 0.875f32.powf(ticks);
+        let floor = self.zone.as_ref().map(|z| &z.ground).filter(|g| !g.is_empty());
         for a in self.actors.values_mut() {
             let was = a.drawn;
             if a.remain > ticks && (a.target - a.drawn).length_squared() <= 144.0 {
                 a.drawn += (a.target - a.drawn) / a.remain * ticks;
+                a.raw_y += (a.server_y - a.raw_y) / a.remain * ticks;
                 a.remain -= ticks;
             } else {
                 a.drawn = a.target;
+                a.raw_y = a.server_y;
                 a.remain = 0.0;
+            }
+            // client/mod.rs slide_frame: a grounded NPC stands on the floor under its slide, and its goal takes that
+            // height; more than 8 under the server's height, the floor nearest that height (or that height).
+            if a.grounded
+                && let Some(g) = floor
+                && let Some(mut y) = g.snap(a.drawn.x, a.drawn.z, a.drawn.y)
+            {
+                if y - a.raw_y > 8.0 {
+                    y = g.nearest(a.drawn.x, a.drawn.z, a.raw_y, 3.0).unwrap_or(a.raw_y);
+                }
+                (a.drawn.y, a.target.y) = (y, y);
             }
             a.moved = Vec3::new(a.drawn.x - was.x, 0.0, a.drawn.z - was.z).length();
             a.face = ease_angle(a.face, face_of(a.dir), k);
@@ -6782,12 +6807,21 @@ impl World {
                         face: f32,
                         moved: f32,
                         salt: u32,
-                        feet: bool| {
+                        feet: bool,
+                        rider: Option<&Model>| {
             // The motion runs whether or not it is drawn, so it is where it should be when it comes into view.
             let t0 = Instant::now();
             let anims = anim.step(m, set, motion, moved, dt);
             t[0] += t0.elapsed();
-            let scale = m.ch.scale(motion.graph_size);
+            // A riding animal (client/ride.rs, FUN_100cf210): its size info[10 + the rider's info[13]] / 100 x the
+            // rider's scale.
+            let scale = match rider {
+                Some(r) => {
+                    let big = if r.ch.size_info[3] <= 3 { r.ch.size_info[3] } else { 0 };
+                    m.ch.scale(big) * r.ch.scale(motion.graph_size)
+                }
+                None => m.ch.scale(motion.graph_size),
+            };
             let fade = alphas.get(&salt).copied().unwrap_or(1.0);
             // A stub model (a home point crystal's 51, helpers' 50 / 52: a few millimetres tall) isn't drawn, but it is
             // posed (as the desktop's): its effects ride its points.
@@ -6922,10 +6956,11 @@ impl World {
                 };
                 let rider = bird.is_some();
                 if let Some(b) = bird {
-                    let _ = draw(&b, None, &mut me.ride_anim, &me.motion, me.drawn, me.face, moved, my_id, true);
+                    let _ =
+                        draw(&b, None, &mut me.ride_anim, &me.motion, me.drawn, me.face, moved, my_id, true, Some(&m));
                 }
                 let set = sets.get(&my_id).map(|s| &**s);
-                if draw(&m, set, &mut me.anim, &me.motion, me.drawn, me.face, moved, my_id, !rider) {
+                if draw(&m, set, &mut me.anim, &me.motion, me.drawn, me.face, moved, my_id, !rider, None) {
                     self.me_drawn += 1;
                 }
                 continue;
@@ -6937,9 +6972,10 @@ impl World {
             let moved = a.moved;
             let rider = bird.is_some();
             if let Some(b) = bird {
-                let _ = draw(&b, None, &mut a.ride_anim, &a.motion, a.drawn, a.face, moved, id, true);
+                let _ = draw(&b, None, &mut a.ride_anim, &a.motion, a.drawn, a.face, moved, id, true, Some(&m));
             }
-            let _ = draw(&m, sets.get(&id).map(|s| &**s), &mut a.anim, &a.motion, a.drawn, a.face, moved, id, !rider);
+            let _ =
+                draw(&m, sets.get(&id).map(|s| &**s), &mut a.anim, &a.motion, a.drawn, a.face, moved, id, !rider, None);
         }
         prog.end();
         if let Some(h) = my_eye {
