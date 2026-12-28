@@ -606,7 +606,8 @@ fn draw_plate(
 const FX_PRINT_WAIT: Duration = Duration::from_secs(10);
 
 /// What spawn_plate_glyphs sends: the plate glyphs, and the damage number sheet (w, h, RGBA, glyph table).
-type PlateGlyphs = (Vec<(u8, i16, Vec<u8>)>, Option<(u32, u32, Vec<u8>, [[f32; 4]; 22])>, Vec<PlateLetter>);
+type PlateGlyphs =
+    (Vec<(u8, i16, Vec<u8>)>, Option<(u32, u32, Vec<u8>, [[f32; 4]; 22])>, Vec<PlateLetter>, Option<[u8; 4]>);
 
 /// A name plate letter ("font    fontshp" sprite k = byte - 0x20, screens::push_name_plate): k, its advance (the first
 /// cell's corner extent - 1), its image's size and offset (the sprite's top-left corner), the image in a PLATE_GLYPH
@@ -723,7 +724,14 @@ fn spawn_plate_glyphs(index: Arc<DatIndex>) -> Receiver<PlateGlyphs> {
             t.elapsed(),
             dmg.as_ref().map_or("missing".to_string(), |d| format!("{} x {}", d.0, d.1))
         );
-        let _ = tx.send((out, dmg, letters));
+        // "menu    ncol" 9 (screens::sprite_tint): the dead's plate colour (client/mod.rs name_colour, status 2 / 3),
+        // as shown: channel x 2 (the tint's x / 128 over the glyph's, PS2 doubled).
+        let dead = ui.lib("menu    ncol").and_then(|l| l.sprites.get(9)).and_then(|s| s.cells.first()).map(|c| {
+            let [r, g, b, _] = c.colors[0];
+            [r, g, b].map(|v| (v as u32 * 2).min(255) as u8)
+        });
+        log::info!("dead plate colour (ncol 9): {dead:?}");
+        let _ = tx.send((out, dmg, letters, dead.map(|[r, g, b]| [r, g, b, 255])));
     });
     rx
 }
@@ -2636,6 +2644,7 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         plate_glyphs: Some(spawn_plate_glyphs(index.clone())),
         glyph_at: [None; 36],
         plate_font: Vec::new(),
+        dead_plate: [160, 160, 160, 255],
         script: None,
         remote: super::remote::Server::start()
             .and_then(|srv| script::Host::remote(script_api::install).map(|h| (srv, h))),
@@ -3279,6 +3288,8 @@ struct World {
     /// The plate letters' metrics by fontshp sprite (plate_letters): advance, image w, h, offset x, y; empty until
     /// read (plates fall back to the chat font).
     plate_font: Vec<[f32; 5]>,
+    /// A dead monster's plate colour ("menu    ncol" 9 once read; grey before).
+    dead_plate: [u8; 4],
     /// 0x0DF: (hp, mp, tp, hp%, mp%).
     vitals: Option<(u32, u32, u32, u8, u8)>,
     /// The party / alliance roster (client/party.rs: s2c 0x0C8 / 0x0DD / 0x0E2 / 0x0DF), and whether a member with
@@ -9042,8 +9053,12 @@ impl World {
         }
     }
 
-    /// A name's colour: players white, NPCs green, monsters yellow unclaimed, red claimed by us, purple by others.
+    /// A name's colour: players white, NPCs green, monsters yellow unclaimed, red claimed by us, purple by others,
+    /// grey once dead (client/mod.rs name_colour: status 2 / 3 -> ncol 9) or at 0 HP until they despawn (user).
     fn name_colour(&self, a: &Actor) -> [u8; 4] {
+        if a.mob && (a.hpp == 0 || matches!(a.motion.status, 2 | 3)) {
+            return self.dead_plate;
+        }
         match a.kind {
             EntityKind::Player => WHITE,
             EntityKind::Npc if a.mob => match a.claim {
@@ -9772,7 +9787,10 @@ impl World {
         let Some(mut hud) = self.hud.take() else { return };
         if let Some(rx) = &self.plate_glyphs {
             match rx.try_recv() {
-                Ok((glyphs, dmg, letters)) => {
+                Ok((glyphs, dmg, letters, dead)) => {
+                    if let Some(c) = dead {
+                        self.dead_plate = c;
+                    }
                     if letters.len() == LETTERS {
                         self.plate_font = vec![[0.0; 5]; LETTERS];
                         for (k, m, px) in letters {
