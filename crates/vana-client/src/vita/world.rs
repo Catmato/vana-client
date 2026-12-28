@@ -256,10 +256,11 @@ enum Slot {
 /// What the loader makes.
 enum Job {
     Look(NpcLook),
-    /// A rider (status 5): the look with its riding motions (client/ride.rs motion_files, variant 0, or 3 in the
-    /// [S] zones) ahead of its own, and the riding names chi / wlk / run.
-    Ride(NpcLook, u32),
-    /// A self-contained model file: the rental chocobo (39275, 39276 in the [S] zones).
+    /// A rider (status 5 / 0x55): the look with its riding motions (client/ride.rs motion_files, variant 0, 3 in
+    /// the [S] zones, 5 on a mount) ahead of its own, and the riding names of the mount's variant digit
+    /// (ride.rs names: chi / wlk / run for 0).
+    Ride(NpcLook, u32, u8),
+    /// A self-contained riding animal's model file: the rental chocobo (39275, 39276 in the [S] zones), a mount.
     File(u32),
     /// Motion files only (a MotionSet): a PC's battle set.
     Motions(Vec<u32>),
@@ -272,6 +273,52 @@ const RIDE_SKIRT: [u32; 18] = [
     39211, 39243,
 ];
 
+/// client/ride.rs names (FUN_100c8bb0 / FUN_100c83c0): stand chi, walk wlk, run run while riding; a mount's
+/// variant digit replaces the first letter ("6hi", "6un").
+fn ride_names(k: u8) -> crate::motion::MotionNames {
+    const N: [[&str; 3]; 10] = [
+        ["chi", "wlk", "run"],
+        ["1hi", "1lk", "1un"],
+        ["2hi", "2lk", "2un"],
+        ["3hi", "3lk", "3un"],
+        ["4hi", "4lk", "4un"],
+        ["5hi", "5lk", "5un"],
+        ["6hi", "6lk", "6un"],
+        ["7hi", "7lk", "7un"],
+        ["8hi", "8lk", "8un"],
+        ["9hi", "9lk", "9un"],
+    ];
+    let [idle, walk, run] = N[if k > 9 { 0 } else { k as usize }];
+    crate::motion::MotionNames { idle, battle: idle, walk, run }
+}
+
+/// A riding animal's scale (client/ride.rs, FUN_100cf210): its size info[10 + the rider's info[13]] / 100 x the
+/// rider's scale.
+fn animal_scale(animal: &Model, rider: &Model, graph_size: u8) -> f32 {
+    let big = if rider.ch.size_info[3] <= 3 { rider.ch.size_info[3] } else { 0 };
+    animal.ch.scale(big) * rider.ch.scale(graph_size)
+}
+
+/// FUN_100c9330 on a mount: the rider drawn at `pos` + (the mount's saddle point 0x2f + race (0x30 for race 0) -
+/// the rider's point 0x6b), each from its last pose in world axes (client/ride.rs points), facing `face` + the
+/// mount's yaw for the race (FUN_100222b0). A chocobo (no mount info): as it is.
+fn seat(animal: &Model, a_anim: &Anim, rider: &Model, r_anim: &Anim, pos: Vec3, face: f32, gs: u8) -> (Vec3, f32) {
+    let Some(mi) = animal.ch.mount else { return (pos, face) };
+    let race = rider.ch.pc.as_ref().map_or(0, |p| p.race);
+    let r_face = face + mi.yaw(race);
+    let point = |m: &Model, anim: &Anim, k: usize, f: f32, s: f32| {
+        let &(bone, off) = m.ch.skeleton.points.get(k)?;
+        let p = anim.posed.get(bone as usize)?.at(off);
+        Some(actor_matrix(Vec3::ZERO, f, s).transform_point3(p))
+    };
+    let saddle = point(animal, a_anim, 0x2f + race.max(1) as usize, face, animal_scale(animal, rider, gs));
+    let at = point(rider, r_anim, 0x6b, r_face, rider.ch.scale(gs));
+    match (saddle, at) {
+        (Some(s), Some(a)) => (pos + s - a, r_face),
+        _ => (pos, r_face),
+    }
+}
+
 /// The [S] zones (client/ride.rs past).
 fn past(zone: u16) -> bool {
     matches!(zone, 80..=99 | 136 | 137)
@@ -281,8 +328,12 @@ fn load_job(index: &DatIndex, job: &Job) -> Result<Character> {
     match job {
         Job::Motions(_) => anyhow::bail!("a motion set is not a character"),
         Job::Look(look) => dat::npc::load_npc(index, look),
-        Job::File(id) => dat::npc::load_file_model(index, *id),
-        Job::Ride(look, v) => {
+        // Riding animals only: client/ride.rs gives the animal names(0) (chi / wlk / run).
+        Job::File(id) => dat::npc::load_file_model(index, *id).map(|mut ch| {
+            ch.motions = ride_names(0);
+            ch
+        }),
+        Job::Ride(look, v, k) => {
             let mut ch = dat::npc::load_npc(index, look)?;
             let pc = ch.pc.clone().context("a rider without a PC skeleton")?;
             let race = (pc.race as usize).min(8);
@@ -297,7 +348,7 @@ fn load_job(index: &DatIndex, job: &Job) -> Result<Character> {
                 riding.extend(dat::character::load_file(&f)?.animations);
             }
             ch.animations.splice(0..0, riding);
-            ch.motions = crate::motion::MotionNames { idle: "chi", battle: "chi", walk: "wlk", run: "run" };
+            ch.motions = ride_names(*k);
             Ok(ch)
         }
     }
@@ -1461,6 +1512,8 @@ struct Actor {
     remain: f32,
     counter: u16,
     moved: f32,
+    /// The mount id it rides at status 0x55 (0x00D's Ride, LSB m_mountId), 0 none.
+    mount: u8,
     /// net.rs EntityUpdate::ground: an NPC the client stands on the collision floor (client/mod.rs slide_frame).
     grounded: bool,
     /// The goal's height as the server sent it, and the server's height along the slide (unsnapped).
@@ -1497,8 +1550,10 @@ struct Me {
     motion: MotionState,
     look: Option<String>,
     anim: Anim,
-    /// The chocobo we ride (status 5).
+    /// The chocobo or mount we ride (status 5 / 0x55).
     ride_anim: Anim,
+    /// Our mount id at status 0x55 (0x037 u8 @0x5b), 0 none.
+    mount: u8,
     index: u16,
     moving: bool,
     /// FUN_10096c00's tick count while moving (SelfState.move_time).
@@ -2462,6 +2517,7 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         first_person: false,
         fp_look: (0.0, 0.0),
         fp_height: 1.5,
+        ride_look: None,
         stats_now: false,
         spot_face: None,
         spot_label: String::new(),
@@ -3122,6 +3178,9 @@ struct World {
     /// (from our pose's point 12 or 6, as the desktop).
     fp_look: (f32, f32),
     fp_height: f32,
+    /// Riding (client/ride.rs look_height, FUN_1001ee60): the rider's riding box height plus the mount's camera add;
+    /// the third-person camera looks at 0.6 of it (else 1.5 above our feet). Set as we are drawn.
+    ride_look: Option<f32>,
     /// A script's `stats`: the status lines this frame, their window restarted.
     stats_now: bool,
     /// A test spot picked (vita/spots.rs): its facing, put on us when the server places us there; then its
@@ -3406,6 +3465,7 @@ impl World {
                     look: Some(look),
                     anim: Anim::default(),
                     ride_anim: Anim::default(),
+                    mount: 0,
                     index,
                     moving: false,
                     move_acc: 0.0,
@@ -3549,6 +3609,7 @@ impl World {
                     remain: 0.0,
                     counter: u.counter,
                     moved: 0.0,
+                    mount: u.ride.map_or(0, |r| r.mount),
                     grounded: u.ground,
                     server_y: u.pos.map_or(0.0, |p| p[1]),
                     raw_y: u.pos.map_or(0.0, |p| p[1]),
@@ -3579,6 +3640,9 @@ impl World {
                     a.sub_flag = f;
                 }
                 a.index = u.index;
+                if let Some(r) = u.ride {
+                    a.mount = r.mount;
+                }
                 if let Some(h) = u.hpp {
                     a.hpp = h;
                 }
@@ -3714,7 +3778,10 @@ impl World {
                     me.look = Some(key);
                 }
             }
-            NetEvent::SelfStatus { speed, status, icons, plate, .. } => {
+            NetEvent::SelfStatus { speed, status, icons, plate, ride, .. } => {
+                if let Some(me) = &mut self.me {
+                    me.mount = ride.1;
+                }
                 self.frozen = plate.frozen;
                 self.my_plate = plate;
                 if icons != self.buffs {
@@ -3958,22 +4025,35 @@ impl World {
         key
     }
 
-    /// A rider's (status 5) look with its riding motions, and the chocobo's, their loads asked for; None for anyone
-    /// else (mounts, 0x55, are not drawn yet) or a look that is not a PC's.
-    fn ride_keys(&mut self, look: &Option<String>, status: u8) -> Option<(String, String)> {
-        if status != 5 {
-            return None;
-        }
+    /// A rider's (status 5 / 0x55) look with its riding motions, and its chocobo's or mount's, their loads asked
+    /// for; None for anyone else or a look that is not a PC's. On a mount the rider's look waits for the mount (its
+    /// variant digit names the motions) and loses its weapons (FUN_100d60c0(0)); until then the rider key is empty.
+    fn ride_keys(&mut self, look: &Option<String>, status: u8, mount: u8) -> Option<(String, String)> {
         let l = self.looks.get(look.as_ref()?)?.clone();
-        if !matches!(l, NpcLook::Equipped(_)) {
-            return None;
+        let NpcLook::Equipped(pc_look) = &l else { return None };
+        match status {
+            5 => {
+                let old = self.zone.as_ref().is_some_and(|z| past(z.id));
+                let v = if old { 3 } else { 0 };
+                let file = if old { 39_276 } else { 39_275 };
+                let rider = self.request_job(format!("ride{v}:{l:?}"), Job::Ride(l, v, 0));
+                let bird = self.request_job(format!("file:{file}"), Job::File(file));
+                Some((rider, bird))
+            }
+            // client/ride.rs Model::Mount: FUN_100c51c0(4, id - 1) = 0x19131 + n.
+            0x55 if mount != 0 => {
+                let file = 102_705 + mount as u32 - 1;
+                let animal = self.request_job(format!("file:{file}"), Job::File(file));
+                let Some(mi) = self.model(&Some(animal.clone())).and_then(|m| m.ch.mount) else {
+                    return Some((String::new(), animal));
+                };
+                let k = mi.variant(pc_look.race);
+                let bare = NpcLook::Equipped(Look { main: 0, sub: 0, range: 0, ..pc_look.clone() });
+                let rider = self.request_job(format!("ride5.{k}:{bare:?}"), Job::Ride(bare, 5, k));
+                Some((rider, animal))
+            }
+            _ => None,
         }
-        let old = self.zone.as_ref().is_some_and(|z| past(z.id));
-        let v = if old { 3 } else { 0 };
-        let file = if old { 39_276 } else { 39_275 };
-        let rider = self.request_job(format!("ride{v}:{l:?}"), Job::Ride(l, v));
-        let bird = self.request_job(format!("file:{file}"), Job::File(file));
-        Some((rider, bird))
     }
 
     /// Zone `zone`'s scene `scene` (its own map number, or a Mog House's).
@@ -6686,7 +6766,7 @@ impl World {
         }
         let (p, y) = (self.cam.pitch, self.cam.yaw);
         let dir = Vec3::new(p.cos() * y.cos(), p.sin(), p.cos() * y.sin());
-        let target = me.drawn + Vec3::new(0.0, -1.5, 0.0);
+        let target = me.drawn + Vec3::new(0.0, -self.ride_look.map_or(1.5, |h| h * 0.6), 0.0);
         let mut eye = target - dir * self.cam.dist;
         if let Some(z) = &self.zone
             && let Some(hit) = z.ground.cam_ray(target, eye)
@@ -6708,15 +6788,20 @@ impl World {
     ) -> (u32, u32) {
         // Riders first ask for their riding looks (drawn as they are until those are in).
         let mut rides: HashMap<u32, (Option<Rc<Model>>, Option<Rc<Model>>)> = HashMap::new();
-        let riders: Vec<(u32, Option<String>, u8)> = self
+        let riders: Vec<(u32, Option<String>, u8, u8)> = self
             .actors
             .iter()
-            .filter(|(_, a)| a.motion.status == 5)
-            .map(|(id, a)| (*id, a.look.clone(), 5))
-            .chain(self.me.as_ref().filter(|m| m.motion.status == 5).map(|m| (m.id, m.look.clone(), 5)))
+            .filter(|(_, a)| matches!(a.motion.status, 5 | 0x55))
+            .map(|(id, a)| (*id, a.look.clone(), a.motion.status, a.mount))
+            .chain(
+                self.me
+                    .as_ref()
+                    .filter(|m| matches!(m.motion.status, 5 | 0x55))
+                    .map(|m| (m.id, m.look.clone(), m.motion.status, m.mount)),
+            )
             .collect();
-        for (id, look, status) in riders {
-            if let Some((r, b)) = self.ride_keys(&look, status) {
+        for (id, look, status, mount) in riders {
+            if let Some((r, b)) = self.ride_keys(&look, status, mount) {
                 rides.insert(id, (self.model(&Some(r)), self.model(&Some(b))));
             }
         }
@@ -6815,13 +6900,7 @@ impl World {
             t[0] += t0.elapsed();
             // A riding animal (client/ride.rs, FUN_100cf210): its size info[10 + the rider's info[13]] / 100 x the
             // rider's scale.
-            let scale = match rider {
-                Some(r) => {
-                    let big = if r.ch.size_info[3] <= 3 { r.ch.size_info[3] } else { 0 };
-                    m.ch.scale(big) * r.ch.scale(motion.graph_size)
-                }
-                None => m.ch.scale(motion.graph_size),
-            };
+            let scale = rider.map_or_else(|| m.ch.scale(motion.graph_size), |r| animal_scale(m, r, motion.graph_size));
             let fade = alphas.get(&salt).copied().unwrap_or(1.0);
             // A stub model (a home point crystal's 51, helpers' 50 / 52: a few millimetres tall) isn't drawn, but it is
             // posed (as the desktop's): its effects ride its points.
@@ -6955,12 +7034,18 @@ impl World {
                     0.0
                 };
                 let rider = bird.is_some();
+                let (mut at, mut face) = (me.drawn, me.face);
+                self.ride_look = bird.as_ref().and_then(|b| {
+                    let x = m.ch.skeleton.boxes.get(1)?;
+                    Some(x[1] - x[0] + b.ch.mount.map_or(0.0, |mi| mi.cam_add()))
+                });
                 if let Some(b) = bird {
                     let _ =
                         draw(&b, None, &mut me.ride_anim, &me.motion, me.drawn, me.face, moved, my_id, true, Some(&m));
+                    (at, face) = seat(&b, &me.ride_anim, &m, &me.anim, at, face, me.motion.graph_size);
                 }
                 let set = sets.get(&my_id).map(|s| &**s);
-                if draw(&m, set, &mut me.anim, &me.motion, me.drawn, me.face, moved, my_id, !rider, None) {
+                if draw(&m, set, &mut me.anim, &me.motion, at, face, moved, my_id, !rider, None) {
                     self.me_drawn += 1;
                 }
                 continue;
@@ -6971,11 +7056,12 @@ impl World {
             let a = self.actors.get_mut(&id).unwrap();
             let moved = a.moved;
             let rider = bird.is_some();
+            let (mut at, mut face) = (a.drawn, a.face);
             if let Some(b) = bird {
                 let _ = draw(&b, None, &mut a.ride_anim, &a.motion, a.drawn, a.face, moved, id, true, Some(&m));
+                (at, face) = seat(&b, &a.ride_anim, &m, &a.anim, at, face, a.motion.graph_size);
             }
-            let _ =
-                draw(&m, sets.get(&id).map(|s| &**s), &mut a.anim, &a.motion, a.drawn, a.face, moved, id, !rider, None);
+            let _ = draw(&m, sets.get(&id).map(|s| &**s), &mut a.anim, &a.motion, at, face, moved, id, !rider, None);
         }
         prog.end();
         if let Some(h) = my_eye {
