@@ -2225,6 +2225,9 @@ fn party_colour(slots: &crate::client::party::Slots, id: u32, p: usize, here: bo
 
 /// Greyed rows (not usable now).
 const GREY: [u8; 4] = [128, 128, 128, 255];
+/// Items list rows: worn items, usable items.
+const WORN_GREEN: [u8; 4] = [130, 230, 130, 255];
+const USABLE_YELLOW: [u8; 4] = [240, 220, 110, 255];
 
 /// Breaks text into lines of at most `n` characters at spaces (the menu's '\n' rows); its own newlines kept.
 fn wrap_words(text: &str, n: usize) -> String {
@@ -6500,7 +6503,16 @@ impl World {
         let rows: Vec<(String, [u8; 4])> = self
             .menu_rows()
             .into_iter()
-            .map(|(l, i)| (l, if menu::usable(&i) || i_line(&i) { WHITE } else { GREY }))
+            .map(|(l, i)| {
+                let colour = match i {
+                    // The Items list (user): worn green, usable yellow.
+                    Item::Page(Page::ItemSub(c, k)) if self.equip.contains(&Some((c, k))) => WORN_GREEN,
+                    Item::Page(Page::ItemSub(c, k)) if self.item_usable(c, k) => USABLE_YELLOW,
+                    _ if menu::usable(&i) || i_line(&i) => WHITE,
+                    _ => GREY,
+                };
+                (l, colour)
+            })
             .collect();
         if m.is_main() {
             // Retail's main menu stands at the right edge, a narrow column.
@@ -6796,13 +6808,9 @@ impl World {
         for c in [3u8, 0] {
             for (&(_, i), &(id, count, _)) in self.inv.range((c, 1)..=(c, 255)) {
                 let rec = self.item_rec(id);
-                let worn = self.equip.contains(&Some((c, i)));
-                let label = format!(
-                    "{}{}{}",
-                    self.item_name(id),
-                    if count > 1 { format!(" x{count}") } else { String::new() },
-                    if worn { "  (worn)" } else { "" }
-                );
+                // Worn items show green (draw_menu), no "(worn)" mark (user).
+                let label =
+                    format!("{}{}", self.item_name(id), if count > 1 { format!(" x{count}") } else { String::new() });
                 let _ = rec;
                 v.push((label, Item::Page(Page::ItemSub(c, i))));
             }
@@ -6942,18 +6950,9 @@ impl World {
     /// equipment) and charged gear that is worn and ready; crystals (synthesis) and maze tabulae are not on the Vita.
     /// Drop while the slot's lock byte is 0 and it isn't worn.
     fn item_sub_rows(&self, c: u8, i: u8) -> Vec<(String, Item)> {
-        let Some(&(id, _, ext)) = self.inv.get(&(c, i)) else { return vec![("(gone)".into(), Item::Off)] };
+        let Some(&(id, ..)) = self.inv.get(&(c, i)) else { return vec![("(gone)".into(), Item::Off)] };
         let worn = self.equip.contains(&Some((c, i)));
-        let usable = self.item_rec(id).is_some_and(|r| {
-            let gear = matches!(r.item_type, 4 | 5);
-            // Crystals (8: synthesis) and maze tabulae (0x16 / 0x17) open windows the Vita doesn't have yet.
-            let elsewhere = matches!(r.item_type, 8 | 0x16 | 0x17);
-            (!gear && !elsewhere && r.flags & 0x400 != 0)
-                || (gear
-                    && r.max_charges != 0
-                    && worn
-                    && ext.is_some_and(|e| e[0] == 1 && u16::from_le_bytes([e[2], e[3]]) & 0x4000 != 0))
-        });
+        let usable = self.item_usable(c, i);
         let free = !self.inv_locks.contains_key(&(c, i)) && !worn;
         let mut v = vec![
             ("Use".into(), if usable { Item::UseItem(c, i) } else { Item::Off }),
@@ -6968,6 +6967,23 @@ impl World {
             v.push(("Equip".into(), if self.wearable(c, id) { Item::EquipFrom(c, i) } else { Item::Off }));
         }
         v
+    }
+
+    /// Whether the item in (container, index) has Use now: the record marks it usable (flag 0x400, not equipment),
+    /// or it is charged gear, worn and ready (extdata kind 1, u16 @2 bit 0x4000). Crystals (8: synthesis) and maze
+    /// tabulae (0x16 / 0x17) open windows the Vita doesn't have yet.
+    fn item_usable(&self, c: u8, i: u8) -> bool {
+        let Some(&(id, _, ext)) = self.inv.get(&(c, i)) else { return false };
+        let worn = self.equip.contains(&Some((c, i)));
+        self.item_rec(id).is_some_and(|r| {
+            let gear = matches!(r.item_type, 4 | 5);
+            let elsewhere = matches!(r.item_type, 8 | 0x16 | 0x17);
+            (!gear && !elsewhere && r.flags & 0x400 != 0)
+                || (gear
+                    && r.max_charges != 0
+                    && worn
+                    && ext.is_some_and(|e| e[0] == 1 && u16::from_le_bytes([e[2], e[3]]) & 0x4000 != 0))
+        })
     }
 
     /// Whether item `id` in container `c` can go on now (equip_rows' rule: our main job and level, a container we
