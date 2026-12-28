@@ -2268,6 +2268,11 @@ const WORN_GREEN: [u8; 4] = [130, 230, 130, 255];
 const USABLE_YELLOW: [u8; 4] = [240, 220, 110, 255];
 const HELD_BLUE: [u8; 4] = [130, 200, 255, 255];
 
+/// World::menu_rows' cache: the (page, cursor) it was built for, when, the rows.
+type RowsCache = (Option<(Page, usize)>, Instant, std::rc::Rc<Vec<(String, Item)>>);
+/// The longest a menu's rows go unbuilt.
+const ROWS_MAX_AGE: Duration = Duration::from_millis(250);
+
 /// Breaks text into lines of at most `n` characters at spaces (the menu's '\n' rows); its own newlines kept.
 fn wrap_words(text: &str, n: usize) -> String {
     let mut out = Vec::new();
@@ -2991,7 +2996,7 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         trade: Default::default(),
         shop: None,
         rows_cache: RefCell::new(None),
-        rows_caching: Cell::new(false),
+        rows_stale: Cell::new(true),
         guild: Default::default(),
         synth: Default::default(),
         inv_max: [0; 18],
@@ -3560,9 +3565,9 @@ struct World {
     trade: trade::Trade,
     /// The open NPC shop (vita/shop.rs).
     shop: Option<shop::Shop>,
-    /// draw_menu's rows, built once a frame (World::menu_rows).
-    rows_cache: RefCell<Option<Vec<(String, Item)>>>,
-    rows_caching: Cell<bool>,
+    /// The menu's rows kept between frames, and whether they must be built again (World::menu_rows).
+    rows_cache: RefCell<Option<RowsCache>>,
+    rows_stale: Cell<bool>,
     /// The guild shop's window and lists (vita/guild.rs).
     guild: guild::Guild,
     /// Synthesis: the window's crystal and slots, the request, the animations (vita/synth.rs).
@@ -3903,6 +3908,21 @@ fn ui_sound(a: &UiSnap, b: &UiSnap, pressed: u32) -> Option<crate::audio::Ui> {
 impl World {
     /// Handles one event; true when we are logged out.
     fn event(&mut self, e: NetEvent) -> Result<bool> {
+        // An event may change what a menu row shows (the bag, a list, the party); not the frequent ones (positions,
+        // actions, battle and chat lines): what rows take from those is picked up within ROWS_MAX_AGE.
+        let frequent = matches!(
+            e,
+            NetEvent::Entity(_)
+                | NetEvent::Action(_)
+                | NetEvent::Battle(_)
+                | NetEvent::Chat { .. }
+                | NetEvent::Scheduler { .. }
+                | NetEvent::Emote { .. }
+                | NetEvent::Wpos { .. }
+        );
+        if !frequent {
+            self.rows_stale.set(true);
+        }
         match e {
             NetEvent::ZoneIn {
                 zone,
@@ -5123,26 +5143,21 @@ impl World {
     }
 
     /// The menu's context: our state, the history, the zone names.
-    /// The open page's rows; within menu_buttons and draw_menu built once and reused (a long list's rows cost ~1 ms
-    /// to build on the Vita and were built up to five times a frame).
-    fn menu_rows(&self) -> Vec<(String, Item)> {
-        if let Some(r) = self.rows_cache.borrow().as_ref() {
-            return r.clone();
+    /// The open page's rows, kept between frames (a long list's rows cost ~3 ms to build on the Vita, and up to
+    /// five callers a frame read them): built again for another page or cursor, after a network event or a button
+    /// (rows_stale), and at least every ROWS_MAX_AGE for what changes on its own (the clock, item names read in).
+    fn menu_rows(&self) -> std::rc::Rc<Vec<(String, Item)>> {
+        let key = self.menu.as_ref().map(|m| (m.page, m.cursor));
+        if !self.rows_stale.get()
+            && let Some(c) = self.rows_cache.borrow().as_ref()
+            && c.0 == key
+            && c.1.elapsed() < ROWS_MAX_AGE
+        {
+            return c.2.clone();
         }
-        let r = self.menu_rows_built();
-        if self.rows_caching.get() {
-            *self.rows_cache.borrow_mut() = Some(r.clone());
-        }
-        r
-    }
-
-    /// Runs `f` with the rows cached for its length (cleared before and after).
-    fn with_rows_cached<R>(&self, f: impl FnOnce() -> R) -> R {
-        *self.rows_cache.borrow_mut() = None;
-        self.rows_caching.set(true);
-        let r = f();
-        self.rows_caching.set(false);
-        *self.rows_cache.borrow_mut() = None;
+        let r = std::rc::Rc::new(self.menu_rows_built());
+        *self.rows_cache.borrow_mut() = Some((key, Instant::now(), r.clone()));
+        self.rows_stale.set(false);
         r
     }
 
@@ -5226,13 +5241,16 @@ impl World {
     /// The menu's buttons: D-pad moves, CROSS picks, CIRCLE goes back (and closes it from the first page; a raise
     /// offer closed so is declined).
     fn menu_buttons(&mut self, tap: &dyn Fn(u32) -> bool, repeat: u32) {
-        // Not with_rows_cached (it borrows self): a pick changes the rows, so the cache lives only to the first
-        // change: rows are read here and the rest use their own calls uncached.
         let rows = self.menu_rows();
-        self.menu_buttons_with(rows, tap, repeat);
+        let pressed = tap(!0) || repeat != 0;
+        self.menu_buttons_with(&rows, tap, repeat);
+        // A press may change anything a row shows (a pick, a count, a setting).
+        if pressed {
+            self.rows_stale.set(true);
+        }
     }
 
-    fn menu_buttons_with(&mut self, rows: Vec<(String, Item)>, tap: &dyn Fn(u32) -> bool, repeat: u32) {
+    fn menu_buttons_with(&mut self, rows: &[(String, Item)], tap: &dyn Fn(u32) -> bool, repeat: u32) {
         // The trade page: LEFT / RIGHT go between our window and the partner's (user); there UP / DOWN move over
         // their slots and gil, and CIRCLE comes back to ours (on Cancel).
         if self.trade.is_open()
@@ -6696,10 +6714,6 @@ impl World {
 
     /// The menu, or the Mog House door's: a list box on the left.
     fn draw_menu(&self, hud: &mut Hud) {
-        self.with_rows_cached(|| self.draw_menu_cached(hud));
-    }
-
-    fn draw_menu_cached(&self, hud: &mut Hud) {
         if let Some(m) = &self.mogdoor {
             let (title, rows) = self.mogdoor_rows();
             draw_list(hud, &title, &rows, m.sel);
@@ -6713,7 +6727,8 @@ impl World {
         let Some(m) = &self.menu else { return };
         let rows: Vec<(String, [u8; 4])> = self
             .menu_rows()
-            .into_iter()
+            .iter()
+            .cloned()
             .map(|(l, i)| {
                 let colour = match i {
                     // The Items list (user): worn green, usable yellow.
