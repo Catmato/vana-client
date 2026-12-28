@@ -145,6 +145,8 @@ const SEND_GAP: Duration = Duration::from_millis(1000);
 /// The game side of the Lua API (vita/script.rs runs the scripts).
 #[path = "script_api.rs"]
 mod script_api;
+#[path = "trade.rs"]
+mod trade;
 
 /// A look, loaded: what posing needs, its GPU side, and its region chunks by motion name.
 struct Model {
@@ -2899,6 +2901,7 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         emote_motion: false,
         muted: (false, false),
         vol_repeat: None,
+        trade: Default::default(),
     };
     // The Config menu's settings from settings.txt (vita/settings.rs; made with these defaults when missing).
     let (kept, notes) = super::settings::at_start(w.settings());
@@ -3459,6 +3462,8 @@ struct World {
     muted: (bool, bool),
     /// The menu's held LEFT / RIGHT / L / R: the button and when it next repeats.
     vol_repeat: Option<(u32, Instant)>,
+    /// Player trade (vita/trade.rs).
+    trade: trade::Trade,
     /// The Emotes page's Motion box: emotes go out as "/<emote> motion" (motion only).
     emote_motion: bool,
     /// 0x0DF: (hp, mp, tp, hp%, mp%).
@@ -4346,6 +4351,10 @@ impl World {
             NetEvent::Battle(m) => self.on_battle(&m),
             NetEvent::Action(a) => self.on_action(&a),
             NetEvent::Emote { caster, target, emote, param, mode } => self.on_emote(caster, target, emote, param, mode),
+            NetEvent::TradeRequest { id, index } => self.on_trade_request(id, index),
+            NetEvent::TradeResponse { id, kind, index } => self.on_trade_response(id, kind, index),
+            NetEvent::TradeTheirs { n, counter, item, slot, .. } => self.on_trade_theirs(n, counter, item, slot),
+            NetEvent::TradeMine { n, item, slot, inv } => self.on_trade_mine(n, item, slot, inv),
             NetEvent::Logout { state } => {
                 log::info!("logged out (state {state})");
                 return Ok(true);
@@ -5003,6 +5012,7 @@ impl World {
             | Page::AllianceKick
             | Page::AllianceLeader
             | Page::Invite { .. } => return self.party_rows(m.page),
+            Page::Trade | Page::TradePick(_) | Page::TradeCount(..) => return self.trade_rows(m.page),
             _ => {}
         }
         m.items(&menu::Ctx {
@@ -5050,6 +5060,19 @@ impl World {
             }
             return;
         }
+        // The trade count page: LEFT / RIGHT 10, L / R 1 (held, they repeat).
+        if let Page::TradeCount(_, inv) = m.page {
+            let step: i32 = [(button::LEFT, -10), (button::RIGHT, 10), (button::L_TRIGGER, -1), (button::R_TRIGGER, 1)]
+                .iter()
+                .filter(|(b, _)| tap(*b) || repeat & *b != 0)
+                .map(|b| b.1)
+                .sum();
+            if step != 0 {
+                self.trade_count_step(inv, step);
+                return;
+            }
+        }
+        let Some(m) = &mut self.menu else { return };
         // A highlighted volume slider: LEFT / RIGHT 10%, L / R 1% (unmuting it).
         if let Some((_, Item::Volume(music))) = rows.get(m.cursor) {
             let step: i32 = [(button::LEFT, -10), (button::RIGHT, 10), (button::L_TRIGGER, -1), (button::R_TRIGGER, 1)]
@@ -5084,6 +5107,11 @@ impl World {
             return;
         }
         let Some(m) = &mut self.menu else { return };
+        // The trade page: CIRCLE moves to Cancel (retail's Escape); its sub-pages go back as usual.
+        if tap(button::CIRCLE) && m.page == Page::Trade {
+            m.cursor = rows.len().saturating_sub(1);
+            return;
+        }
         if tap(button::CIRCLE) && !m.back() {
             if m.page == Page::Raise {
                 self.answer_raise(false);
@@ -5100,6 +5128,14 @@ impl World {
         // menu would be in the way: the keyboard, logging out / home point, a test spot (its first-person view and
         // measurement) and a script (its screenshots).
         match item {
+            Item::Trade => self.trade_start(),
+            Item::TradeSlot(_)
+            | Item::TradeGil
+            | Item::TradeOk
+            | Item::TradeCancel
+            | Item::TradePut(..)
+            | Item::TradeNo
+            | Item::TradeCountOk => self.trade_pick(item),
             Item::Page(p) => {
                 m.open(p);
                 if p == Page::Scripts {
@@ -6209,6 +6245,10 @@ impl World {
         self.ime = None;
         // The keyboard's buttons are still down this frame: they must not act again in the world.
         self.pad_was = u32::MAX;
+        if self.trade.asking_gil {
+            self.trade_gil_typed(r);
+            return;
+        }
         if let Some(line) = r {
             self.send_line(&line);
         }
@@ -6392,6 +6432,9 @@ impl World {
             draw_list_at(hud, 24.0, 520.0, m.title(), &rows, None);
         } else {
             draw_list(hud, m.title(), &rows, m.cursor);
+            if m.page == Page::Trade {
+                self.draw_trade_theirs(hud);
+            }
             if let Some(key) = self.hovered_item(m) {
                 self.draw_item_info(hud, key, 24.0 + 340.0 + 8.0, 72.0);
             }
@@ -7996,6 +8039,7 @@ impl World {
         if tap(button::START) && self.menu.take().is_none() {
             self.menu = Some(Menu::new(Page::Commands));
         }
+        self.trade_update();
         if self.settings_dirty
             && !self.menu.as_ref().is_some_and(|m| {
                 matches!(m.page, Page::ConfigGraphics | Page::ConfigUi | Page::ConfigSound | Page::Debug)
@@ -8348,6 +8392,11 @@ impl World {
             0xa | cmd::CHECK => {
                 self.actmenu = None;
                 self.check();
+            }
+            // A player target (vita/trade.rs); an NPC's hand-over (cmd::TRADE_NPC) is not done yet.
+            cmd::TRADE => {
+                self.actmenu = None;
+                self.trade_start();
             }
             0xf => {
                 self.actmenu = None;

@@ -321,6 +321,7 @@ pub fn command_done(c: u8) -> bool {
             | 0x19
             | 0xf
             | cmd::RELEASE
+            | cmd::TRADE
     )
 }
 

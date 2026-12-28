@@ -45,6 +45,11 @@ pub const HISTORY: usize = 15;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
+    /// Player trade (vita/trade.rs): our offer (the panel beside it shows theirs), the inventory for slot k, the
+    /// count of a stack (slot, inventory slot).
+    Trade,
+    TradePick(u8),
+    TradeCount(u8, u8),
     /// Retail's main menu (START): page 1 the commands, page 2 the rest (FUN_10140400 / FUN_1014e7b0's children).
     Commands,
     Social,
@@ -108,6 +113,18 @@ pub enum Page {
 /// What a row does.
 #[derive(Clone, Debug)]
 pub enum Item {
+    /// The main menu's Trade: accept a request, else ask the target (vita/trade.rs trade_start).
+    Trade,
+    /// Trade page rows: slot 1..8 (pick an item / take it back), gil (the keyboard), OK, Cancel.
+    TradeSlot(u8),
+    TradeGil,
+    TradeOk,
+    TradeCancel,
+    /// The inventory row for a slot (slot, inventory slot); TradeNo an Ex or worn item (grey).
+    TradePut(u8, u8),
+    TradeNo,
+    /// The count page's row: offer that many.
+    TradeCountOk,
     /// Opens the keyboard.
     Type,
     /// Config > Sound: the /tell notification sound on / off.
@@ -247,7 +264,7 @@ pub const SOCIAL: [&str; 12] = [
 
 /// Whether a row can be picked (the greyed rows are not).
 pub fn usable(item: &Item) -> bool {
-    !matches!(item, Item::NotYet(_) | Item::Line)
+    !matches!(item, Item::NotYet(_) | Item::Line | Item::TradeNo)
 }
 
 /// The rows Config and the debug menu share: weather effects, near effects at quarter resolution, scene resolution,
@@ -683,6 +700,12 @@ pub struct Ctx<'a> {
     pub remote: bool,
 }
 
+impl Page {
+    pub fn is_trade(&self) -> bool {
+        matches!(self, Page::Trade | Page::TradePick(_) | Page::TradeCount(..))
+    }
+}
+
 impl Menu {
     pub fn new(page: Page) -> Menu {
         Menu { page, cursor: 0, back: Vec::new() }
@@ -694,6 +717,9 @@ impl Menu {
             Page::Social => "Main Menu  < 2/2 >",
             Page::Status => "Status",
             Page::Config => "Config",
+            Page::Trade => "Trade",
+            Page::TradePick(_) => "Trade: choose an item",
+            Page::TradeCount(..) => "Trade: how many?",
             Page::ConfigGraphics => "Graphics",
             Page::ConfigUi => "UI",
             Page::ConfigSound => "Sound",
@@ -746,6 +772,7 @@ impl Menu {
                         2 => Item::Cats(true),
                         4 => Item::Cats(false),
                         5 => Item::Page(Page::Party),
+                        6 => Item::Trade,
                         _ => Item::NotYet(name),
                     };
                     v.push((name.into(), item));
@@ -770,7 +797,10 @@ impl Menu {
                 .collect(),
             Page::Status => c.status.iter().map(|l| (l.clone(), Item::Line)).collect(),
             // The world builds these (World::menu_rows).
-            Page::Party
+            Page::Trade
+            | Page::TradePick(_)
+            | Page::TradeCount(..)
+            | Page::Party
             | Page::PartyKick
             | Page::PartyLeader
             | Page::AllianceKick
