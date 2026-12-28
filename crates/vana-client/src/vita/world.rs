@@ -3542,10 +3542,10 @@ struct World {
     step_count: u32,
     /// Sound effects started by the effects since the last status line: se number -> times.
     se_started: std::collections::BTreeMap<u32, u32>,
-    item_info: RefCell<Option<((u8, u8, u16, bool), Rc<crate::client::iteminfo::Info>)>>,
+    item_info: RefCell<Option<((u8, u8, u16, bool, u32), Rc<crate::client::iteminfo::Info>)>>,
     /// The same for the worn item shown beside an Equip row (its own cache, so the two don't rebuild each frame).
     /// (Two: a full ear / ring pair shows both.)
-    item_info_worn: [RefCell<Option<((u8, u8, u16, bool), Rc<crate::client::iteminfo::Info>)>>; 2],
+    item_info_worn: [RefCell<Option<((u8, u8, u16, bool, u32), Rc<crate::client::iteminfo::Info>)>>; 2],
     /// The worn items' icons (INFO_ICON_WORN + k).
     info_icon_worn: [std::cell::Cell<Option<(u16, u32)>>; 2],
     info_page: std::cell::Cell<usize>,
@@ -6578,10 +6578,13 @@ impl World {
         let Some(rec) = self.item_rec(id) else { return y };
         // Worn or not is part of the key (the name's tint), so an Equip / Unequip redraws it.
         let equipped = self.equip.contains(&Some((c, i)));
-        let key = (c, i, id, equipped);
+        // A charged item's timer (time to reuse / until ready) counts down: its key takes the second, so the panel
+        // is rebuilt once a second (user) and not every frame.
+        let now = self.vana_secs();
+        let key = (c, i, id, equipped, if rec.max_charges != 0 { now } else { 0 });
         let fresh = cache.borrow().as_ref().is_none_or(|(k, _)| *k != key);
         if fresh {
-            let cx = iteminfo::Ctx { now: self.vana_secs(), equipped, container: Some(c), ..Default::default() };
+            let cx = iteminfo::Ctx { now, equipped, container: Some(c), ..Default::default() };
             let t = &self.item_texts;
             let aug = t.aug_ctx();
             let info =
