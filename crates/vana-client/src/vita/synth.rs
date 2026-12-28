@@ -33,6 +33,8 @@ struct SynthAnim {
     state: u8,
     timer: f32,
     since: Instant,
+    /// Seconds until res0's kneel is reached (frst waits for it).
+    kneel: f32,
 }
 
 fn fourcc(s: &[u8; 4]) -> u32 {
@@ -52,6 +54,11 @@ fn hash(crystal: u16, items: u8, first: u16) -> u8 {
 impl World {
     fn is_crystal(&self, id: u16) -> bool {
         self.item_rec(id).is_some_and(|r| r.item_type == 8)
+    }
+
+    /// A crystal in the inventory (container 0: synthesis takes them from there only).
+    pub(super) fn synth_crystal_at(&self, c: u8, i: u8) -> bool {
+        c == 0 && self.inv.get(&(0, i)).is_some_and(|e| self.is_crystal(e.0))
     }
 
     /// A crystal's Use (or a pick in the crystal list): the window with that crystal, its slots empty.
@@ -312,7 +319,7 @@ impl World {
         let file = if effect < 100 { (0x1330 + effect as i32) as u32 } else { (effect as i32 - 0x235b) as u32 };
         let end = fourcc([b"ednn", b"edmm", b"edxx"][kind.clamp(0, 2) as usize]);
         log::info!("synth: animation on {id:#x}: file {file}, type {kind}, timer {timer}");
-        let anim = SynthAnim { file, end, state: 0, timer: timer as f32, since: Instant::now() };
+        let anim = SynthAnim { file, end, state: 0, timer: timer as f32, since: Instant::now(), kneel: 0.0 };
         self.synth.anims.insert(id, anim);
     }
 
@@ -329,14 +336,15 @@ impl World {
         }
     }
 
-    /// An actor's scheduler motions (res0 / res2), as an action's start plays them.
-    fn synth_motion(&mut self, id: u32, name: &str) {
+    /// An actor's scheduler motions (res0 / res2), as an action's start plays them; res0's kneel held (returns the
+    /// seconds until it is reached).
+    fn synth_motion(&mut self, id: u32, name: &str) -> f32 {
         let look = if id == self.my_id() {
             self.me.as_ref().and_then(|m| m.look.clone())
         } else {
             self.actors.get(&id).and_then(|x| x.look.clone())
         };
-        let Some(m) = self.model(&look) else { return };
+        let Some(m) = self.model(&look) else { return 0.0 };
         let set = self.battle_set(&look);
         let anim = if id == self.my_id() {
             self.me.as_mut().map(|me| &mut me.anim)
@@ -344,8 +352,14 @@ impl World {
             self.actors.get_mut(&id).map(|x| &mut x.anim)
         };
         if let Some(anim) = anim {
+            if name == "res0" {
+                let (found, wait) = anim.start_held(&m, set.as_deref(), name);
+                log::info!("synth: res0 on {id:#x}: motions (name, count) {found:?}, kneel after {wait} ticks");
+                return wait / 60.0;
+            }
             anim.start_action(&m, set.as_deref(), name);
         }
+        0.0
     }
 
     /// Per frame: the request's time-out and the animations (FUN_1009f4c0): res0, the file's frst (its timer, or our
@@ -366,21 +380,14 @@ impl World {
             } else {
                 self.actors.get(&id).map_or(0, |x| x.motion.status)
             };
-            let idle = |w: &World| {
-                if id == w.my_id() {
-                    w.me.as_ref().is_none_or(|m| m.anim.once.is_none())
-                } else {
-                    w.actors.get(&id).is_none_or(|x| x.anim.once.is_none())
-                }
-            };
             let age = a.since.elapsed();
             let next = |a: &mut SynthAnim, s: u8| (a.state, a.since) = (s, Instant::now());
             match a.state {
                 0 => {
-                    self.synth_motion(id, "res0");
+                    a.kneel = self.synth_motion(id, "res0").min(3.0);
                     next(&mut a, 1);
                 }
-                1 if idle(self) || age > Duration::from_secs(3) => {
+                1 if age.as_secs_f32() >= a.kneel => {
                     self.effects.on_event_scheduler(a.file, fourcc(b"frst"), me, me);
                     next(&mut a, 2);
                 }

@@ -1485,6 +1485,36 @@ impl Anim {
         n
     }
 
+    /// Synthesis's `res0` (vita/synth.rs): its motions in turn, the kneel held until `res2` replaces it: a motion
+    /// with play count 0 loops (as event_steps), else the last one stays on its last frame. Returns the motions as
+    /// (name, count) for the log, and the ticks until the held one is reached (a held last motion's own included).
+    fn start_held(&mut self, m: &Model, set: Option<&MotionSet>, name: &str) -> (Vec<(String, u8)>, f32) {
+        let motions = sched_motions(m, set, name);
+        let found = motions.iter().map(|x| (x.name.clone(), x.count)).collect();
+        let mut steps: VecDeque<Once> = VecDeque::new();
+        let mut wait = 0.0;
+        for x in &motions {
+            let mut o = Once::op(m, set, x, OnceKind::Other);
+            if x.count == 0 {
+                o.hold = Some(EVENT_LOOP);
+                steps.push_back(o);
+                break;
+            }
+            wait += x.ticks as f32 * x.count.max(1) as f32;
+            steps.push_back(o);
+        }
+        if let Some(last) = steps.back_mut()
+            && last.hold.is_none()
+        {
+            last.stay = true;
+        }
+        self.queue.clear();
+        self.once = steps.pop_front();
+        self.queue = steps;
+        self.name = "";
+        (found, wait)
+    }
+
     /// An effect file's motions on this actor, one after another (fx_plan): each stretched over its op's
     /// ticks, from the file's own chunks when it has them, else the model's.
     fn play_fx(
@@ -6581,7 +6611,10 @@ impl World {
                 let colour = match i {
                     // The Items list (user): worn green, usable yellow.
                     Item::Page(Page::ItemSub(c, k)) if self.equip.contains(&Some((c, k))) => WORN_GREEN,
-                    Item::Page(Page::ItemSub(c, k)) if self.item_usable(c, k) => USABLE_YELLOW,
+                    // Crystals too (their Use opens synthesis; retail FUN_101e2a40 colours type 8 yellow).
+                    Item::Page(Page::ItemSub(c, k)) if self.item_usable(c, k) || self.synth_crystal_at(c, k) => {
+                        USABLE_YELLOW
+                    }
                     _ if menu::usable(&i) || i_line(&i) => WHITE,
                     _ => GREY,
                 };
@@ -7080,7 +7113,7 @@ impl World {
         let usable = self.item_usable(c, i);
         let free = !self.inv_locks.contains_key(&(c, i)) && !worn;
         // A crystal's Use opens the synthesis window with it (retail).
-        let crystal = c == 0 && self.item_rec(id).is_some_and(|r| r.item_type == 8);
+        let crystal = self.synth_crystal_at(c, i);
         let use_item = match () {
             _ if crystal => Item::SynthCrystalPick(i),
             _ if usable => Item::UseItem(c, i),
