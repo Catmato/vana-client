@@ -2123,6 +2123,8 @@ struct Foot {
 
 /// The atlas id of the item info window's icon (one cell, replaced per item shown).
 const INFO_ICON: u16 = 0xe000;
+/// The worn item's icon beside an Equip row.
+const INFO_ICON_WORN: u16 = 0xe001;
 
 /// The item info window's texts (game_ui.rs: lobby groups 9..0xc, file slot 0x1c's formats) and augment data (slot
 /// 0x1b texts, group 0x16 server names, FFXiMain's tables, file 81's mnc2 chunk), loaded once at start.
@@ -2841,6 +2843,8 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         step_count: 0,
         se_started: Default::default(),
         item_info: Default::default(),
+        item_info_worn: Default::default(),
+        info_icon_worn: Default::default(),
         info_page: Default::default(),
         info_icon: Default::default(),
         emote_list,
@@ -3533,7 +3537,12 @@ struct World {
     step_count: u32,
     /// Sound effects started by the effects since the last status line: se number -> times.
     se_started: std::collections::BTreeMap<u32, u32>,
-    item_info: RefCell<Option<((u8, u8, u16), Rc<crate::client::iteminfo::Info>)>>,
+    item_info: RefCell<Option<((u8, u8, u16, bool), Rc<crate::client::iteminfo::Info>)>>,
+    /// The same for the worn item shown beside an Equip row (its own cache, so the two don't rebuild each frame).
+    /// (Two: a full ear / ring pair shows both.)
+    item_info_worn: [RefCell<Option<((u8, u8, u16, bool), Rc<crate::client::iteminfo::Info>)>>; 2],
+    /// The worn items' icons (INFO_ICON_WORN + k).
+    info_icon_worn: [std::cell::Cell<Option<(u16, u32)>>; 2],
     info_page: std::cell::Cell<usize>,
     /// The item whose icon is in the atlas as INFO_ICON (its id and tint).
     info_icon: std::cell::Cell<Option<(u16, u32)>>,
@@ -6509,7 +6518,17 @@ impl World {
                 self.draw_trade_theirs(hud);
             }
             if let Some(key) = self.hovered_item(m) {
-                self.draw_item_info(hud, key, 24.0 + 340.0 + 8.0, 72.0);
+                let x = 24.0 + 340.0 + 8.0;
+                let mut y = self.draw_item_info(hud, key, x, 72.0, None);
+                // The worn item(s) it would replace, below, while room is left on screen.
+                for (k, worn) in self.worn_for_equip(m).into_iter().enumerate() {
+                    if y + 22.0 + 8.0 + 48.0 > render::H as f32 - 80.0 {
+                        break;
+                    }
+                    hud.panel(x, y + 4.0, 370.0, 20.0, 1.0);
+                    hud.say("Equipped now:", x + 8.0, y + 6.0, [160, 160, 200, 255]);
+                    y = self.draw_item_info(hud, worn, x, y + 24.0, Some(k));
+                }
             }
         }
     }
@@ -6532,31 +6551,37 @@ impl World {
     /// Retail's item info window (client/iteminfo.rs build: name, Rare / Ex / Aug / Temp marks, skill or slot and
     /// races, description, level and jobs, augments, charges / signature / item level) beside the list; a long one
     /// in pages that L / R turn.
-    fn draw_item_info(&self, hud: &mut Hud, (c, i): (u8, u8), x: f32, y: f32) {
+    /// The item's description panel at (x, y); `worn` Some(k): the k-th worn item beside an Equip row (its own cache
+    /// and icon, always its first page). Returns the panel's bottom.
+    fn draw_item_info(&self, hud: &mut Hud, (c, i): (u8, u8), x: f32, y: f32, worn: Option<usize>) -> f32 {
         use crate::client::iteminfo;
-        let Some(&(id, _, ext)) = self.inv.get(&(c, i)) else { return };
-        let Some(rec) = self.item_rec(id) else { return };
-        let key = (c, i, id);
-        let fresh = self.item_info.borrow().as_ref().is_none_or(|(k, _)| *k != key);
+        let (cache, icon_of, icon_id) = match worn {
+            Some(k) => (&self.item_info_worn[k], &self.info_icon_worn[k], INFO_ICON_WORN + k as u16),
+            None => (&self.item_info, &self.info_icon, INFO_ICON),
+        };
+        let worn = worn.is_some();
+        let Some(&(id, _, ext)) = self.inv.get(&(c, i)) else { return y };
+        let Some(rec) = self.item_rec(id) else { return y };
+        // Worn or not is part of the key (the name's tint), so an Equip / Unequip redraws it.
+        let equipped = self.equip.contains(&Some((c, i)));
+        let key = (c, i, id, equipped);
+        let fresh = cache.borrow().as_ref().is_none_or(|(k, _)| *k != key);
         if fresh {
-            let cx = iteminfo::Ctx {
-                now: self.vana_secs(),
-                equipped: self.equip.contains(&Some((c, i))),
-                container: Some(c),
-                ..Default::default()
-            };
+            let cx = iteminfo::Ctx { now: self.vana_secs(), equipped, container: Some(c), ..Default::default() };
             let t = &self.item_texts;
             let aug = t.aug_ctx();
             let info =
                 iteminfo::build(&rec, ext.as_ref(), &cx, &|g, k| t.msg(g, k), &|s| hud.say_width(s), aug.as_ref());
-            *self.item_info.borrow_mut() = Some((key, Rc::new(info)));
-            self.info_page.set(0);
+            *cache.borrow_mut() = Some((key, Rc::new(info)));
+            if !worn {
+                self.info_page.set(0);
+            }
         }
-        let Some(info) = self.item_info.borrow().as_ref().map(|i| i.1.clone()) else { return };
-        let page = self.info_page.get().min(info.pages.len().saturating_sub(1));
-        let Some(codes) = info.pages.get(page) else { return };
+        let Some(info) = cache.borrow().as_ref().map(|i| i.1.clone()) else { return y };
+        let page = if worn { 0 } else { self.info_page.get().min(info.pages.len().saturating_sub(1)) };
+        let Some(codes) = info.pages.get(page) else { return y };
         // The icon, tinted (a linkshell's colour), into the atlas once per item shown.
-        if self.info_icon.get() != Some((id, info.icon_tint))
+        if icon_of.get() != Some((id, info.icon_tint))
             && let Some((w, h, mut px)) = rec.icon_rgba()
         {
             let [b, g, r, _] = info.icon_tint.to_le_bytes().map(|v| v as u32);
@@ -6565,8 +6590,8 @@ impl World {
                     p[k] = (p[k] as u32 * m / 0x80).min(255) as u8;
                 }
             }
-            hud.set_icon(INFO_ICON, w, h, &px);
-            self.info_icon.set(Some((id, info.icon_tint)));
+            hud.set_icon(icon_id, w, h, &px);
+            icon_of.set(Some((id, info.icon_tint)));
         }
         const W: f32 = 370.0;
         let rows = codes.len().clamp(3, 12);
@@ -6586,7 +6611,7 @@ impl World {
             };
             match code {
                 1 => {
-                    hud.icon(INFO_ICON, x + 8.0, y + 12.0, 32.0, 255);
+                    hud.icon(icon_id, x + 8.0, y + 12.0, 32.0, 255);
                     text(hud, &info.name, info.name_tint);
                     // The marks (windowps 293 Aug, 294 Rare, 295 Ex, 296 Temp; 842 Alt) as tags at the right.
                     let mut tags: Vec<&str> = info
@@ -6648,11 +6673,41 @@ impl World {
                 _ => {}
             }
         }
-        if info.pages.len() > 1 {
+        let bottom = y + 8.0 + 16.0 * rows as f32;
+        if info.pages.len() > 1 && !worn {
             let s = format!("L / R  page {} of {}", page + 1, info.pages.len());
             let w = hud.say_width(&s);
-            hud.rect(x, y + 8.0 + 16.0 * rows as f32, W, 20.0, [10, 10, 30, 225]);
-            hud.say(&s, x + W - 8.0 - w, y + 10.0 + 16.0 * rows as f32, [160, 160, 200, 255]);
+            hud.rect(x, bottom, W, 20.0, [10, 10, 30, 225]);
+            hud.say(&s, x + W - 8.0 - w, bottom + 2.0, [160, 160, 200, 255]);
+            return bottom + 20.0;
+        }
+        bottom
+    }
+
+    /// The worn items an Equip row would replace (user): on an item's Equip row its slot's (a pair: none while one
+    /// of the two is empty, both when full, as equip_from), on the slot question the highlighted slot's.
+    fn worn_for_equip(&self, m: &Menu) -> Vec<(u8, u8)> {
+        let rows = self.menu_rows();
+        // The Equip row, greyed or not (a greyed one still shows what's worn there, for reference).
+        let on_equip = rows.get(m.cursor).is_some_and(|r| r.0 == "Equip");
+        match (m.page, rows.get(m.cursor).map(|r| &r.1)) {
+            (Page::ItemSub(c, i), Some(_)) if on_equip => {
+                let Some(r) = self.inv.get(&(c, i)).and_then(|s| self.item_rec(s.0)) else { return Vec::new() };
+                let first = r.slots.trailing_zeros() as usize;
+                if first >= 16 {
+                    return Vec::new();
+                }
+                if matches!(first, 11 | 13) && r.slots & (1 << (first + 1)) != 0 {
+                    match (self.equip[first], self.equip[first + 1]) {
+                        (Some(a), Some(b)) => vec![a, b],
+                        _ => Vec::new(),
+                    }
+                } else {
+                    self.equip[first].into_iter().collect()
+                }
+            }
+            (Page::EquipPick(..), Some(&Item::Equip(s, ..))) => self.equip[s as usize].into_iter().collect(),
+            _ => Vec::new(),
         }
     }
 
