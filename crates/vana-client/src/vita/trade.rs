@@ -31,6 +31,9 @@ pub(super) struct Trade {
     pub(super) theirs_at: Option<usize>,
     /// The trade window is open (s2c 0x022 Start came).
     open: bool,
+    /// An NPC hand-over (client/trade.rs Handover): the NPC (id, index). `mine` then holds our picks locally
+    /// (nothing goes out until OK sends c2s 0x036).
+    pub(super) npc: Option<(u32, u16)>,
     /// The count asked on Page::TradeCount.
     pub(super) count: u32,
     /// The keyboard is up for the gil.
@@ -93,7 +96,7 @@ impl World {
         a.drawn.distance_squared(me.pos) <= REACH * REACH
     }
 
-    fn trade_name(&self, id: u32) -> String {
+    pub(super) fn trade_name(&self, id: u32) -> String {
         self.actors.get(&id).map(|a| a.name.clone()).unwrap_or_default()
     }
 
@@ -123,8 +126,18 @@ impl World {
             return;
         }
         if t >= 0x0100_0000 {
-            self.refused = true;
-            self.print("Trading with NPCs is not on the Vita yet.", [0x80, 0x80, 0x80, 0x80]);
+            // FUN_1013fd30's NPC side: out of reach 7031 9, else the hand-over window.
+            if !self.trade_in_reach(t) {
+                self.trade_line(9, 0);
+                return;
+            }
+            if self.event.is_some() {
+                self.refused = true;
+                return;
+            }
+            self.trade.reset();
+            self.trade.npc = Some((t, index));
+            self.menu = Some(Menu::new(Page::Trade));
             return;
         }
         self.menu = None;
@@ -265,6 +278,16 @@ impl World {
     /// Per frame (FUN_101518b0): the partner out of reach cancels (7031 9); an event cancels (7031 0x1a). The
     /// trade page comes back if the menu was closed.
     pub(super) fn trade_update(&mut self) {
+        // A hand-over ends out of reach (7031 9), in an event, or when its window is closed.
+        if let Some((n, _)) = self.trade.npc {
+            if !self.trade_in_reach(n) {
+                self.trade_line(9, 0);
+                self.trade_close();
+            } else if self.event.is_some() || !self.menu.as_ref().is_some_and(|m| m.page.is_trade()) {
+                self.trade_close();
+            }
+            return;
+        }
         let Some((p, _)) = self.trade.partner.filter(|_| self.trade.open) else { return };
         if !self.trade_in_reach(p) {
             self.trade_line(9, 0);
@@ -317,7 +340,11 @@ impl World {
                     if id == 0 {
                         continue;
                     }
-                    let ex = self.item_rec(id).is_some_and(|r| r.flags & 0x4000 != 0);
+                    // A hand-over takes Ex items (quests); linkshell items (0x201..0x203) never (FUN_10139750).
+                    let ex = match self.trade.npc {
+                        Some(_) => (0x201..=0x203).contains(&id),
+                        None => self.item_rec(id).is_some_and(|r| r.flags & 0x4000 != 0),
+                    };
                     let worn = self.equip.contains(&Some((0, i)));
                     let on = self.trade.mine.iter().any(|e| offered(e) && e.2 == i);
                     let label = format!(
@@ -326,6 +353,8 @@ impl World {
                         if count > 1 { format!(" x{count}") } else { String::new() },
                         if worn {
                             "  (worn)"
+                        } else if ex && self.trade.npc.is_some() {
+                            "  (linkshell)"
                         } else if ex {
                             "  (Ex)"
                         } else if on {
@@ -364,7 +393,7 @@ impl World {
             Item::TradeSlot(k) if !locked => {
                 let e = self.trade.mine[k as usize];
                 if offered(&e) {
-                    self.trade_offer(0, e.1, e.2, k);
+                    self.trade_set(0, e.1, e.2, k);
                 } else if let Some(m) = &mut self.menu {
                     m.open(Page::TradePick(k));
                 }
@@ -374,12 +403,21 @@ impl World {
                 self.ime = Ime::open_number("Gil to offer", &current.to_string());
                 self.trade.asking_gil = self.ime.is_some();
             }
+            Item::TradeOk if self.trade.npc.is_some() => {
+                if self.handover_send() {
+                    self.trade_close();
+                } else {
+                    self.refused = true;
+                }
+            }
             Item::TradeOk if !locked => {
                 self.trade_respond(2);
                 self.trade.state = 4;
             }
             Item::TradeCancel => {
-                self.trade_respond(1);
+                if self.trade.npc.is_none() {
+                    self.trade_respond(1);
+                }
                 self.trade_close();
             }
             Item::TradeNo => self.refused = true,
@@ -408,11 +446,46 @@ impl World {
     /// FUN_101511a0: an inventory slot already offered is taken back; else the slot takes it. Back to the trade page.
     fn trade_place(&mut self, slot: u8, inv: u8, item: u16, n: u32) {
         if let Some(k) = self.trade.mine.iter().position(|e| offered(e) && e.2 == inv) {
-            self.trade_offer(0, item, inv, k as u8);
+            self.trade_set(0, item, inv, k as u8);
+        } else {
+            self.trade_set(n, item, inv, slot);
+        }
+        self.menu = Some(Menu::new(Page::Trade));
+    }
+
+    /// A slot's change: a player trade offers it (c2s 0x034; the server's 0x025 fills `mine`); a hand-over keeps it.
+    fn trade_set(&mut self, n: u32, item: u16, inv: u8, slot: u8) {
+        if self.trade.npc.is_some() {
+            if let Some(e) = self.trade.mine.get_mut(slot as usize) {
+                *e = if n == 0 { Default::default() } else { (n, item, inv) };
+            }
         } else {
             self.trade_offer(n, item, inv, slot);
         }
-        self.menu = Some(Menu::new(Page::Trade));
+    }
+
+    /// c2s 0x036 (FUN_10139cd0): UniqueNo, counts, inventory slots, ActIndex, the number of entries; gil first
+    /// (inventory slot 0). False with nothing picked.
+    fn handover_send(&self) -> bool {
+        let Some((id, index)) = self.trade.npc else { return false };
+        let g = self.trade.mine[0];
+        let gil = (g.1 == GIL && g.0 > 0).then_some((g.0, 0u8));
+        let entries: Vec<(u32, u8)> =
+            gil.into_iter().chain(self.trade.mine[1..].iter().filter(|e| offered(e)).map(|e| (e.0, e.2))).collect();
+        if entries.is_empty() {
+            return false;
+        }
+        let mut b = vec![0u8; 0x3c];
+        b[0..4].copy_from_slice(&id.to_le_bytes());
+        for (k, (n, inv)) in entries.iter().enumerate() {
+            b[4 + 4 * k..8 + 4 * k].copy_from_slice(&n.to_le_bytes());
+            b[0x2c + k] = *inv;
+        }
+        b[0x36..0x38].copy_from_slice(&index.to_le_bytes());
+        b[0x38] = entries.len() as u8;
+        log::info!("trade: c2s 0x036 to {id:#x}: {entries:?}");
+        self.trade_packet(0x036, b);
+        true
     }
 
     /// The count page's LEFT / RIGHT (10) and L / R (1), from 1 to the stack.
@@ -425,11 +498,11 @@ impl World {
     pub(super) fn trade_gil_typed(&mut self, text: Option<String>) {
         self.trade.asking_gil = false;
         let Some(n) = text.and_then(|t| t.trim().parse::<u32>().ok()) else { return };
-        if !self.trade.open || self.trade.state == 4 {
+        if !(self.trade.open || self.trade.npc.is_some()) || self.trade.state == 4 {
             return;
         }
         let gil = self.inv.get(&(0, 0)).map_or(0, |s| s.1);
-        self.trade_offer(n.min(gil), GIL, 0, 0);
+        self.trade_set(n.min(gil), GIL, 0, 0);
     }
 
     /// Page::Trade's buttons while the window focus matters: LEFT / RIGHT switch windows; in theirs UP / DOWN move,

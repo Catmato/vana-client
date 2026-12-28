@@ -5110,7 +5110,10 @@ impl World {
         let rows = self.menu_rows();
         // The trade page: LEFT / RIGHT go between our window and the partner's (user); there UP / DOWN move over
         // their slots and gil, and CIRCLE comes back to ours (on Cancel).
-        if self.menu.as_ref().is_some_and(|m| m.page == Page::Trade) && self.trade_window_buttons(tap, rows.len()) {
+        if self.trade.is_open()
+            && self.menu.as_ref().is_some_and(|m| m.page == Page::Trade)
+            && self.trade_window_buttons(tap, rows.len())
+        {
             return;
         }
         let Some(m) = &mut self.menu else { return };
@@ -6532,11 +6535,13 @@ impl World {
             // An item's sub-menu is titled with its name.
             let title = match m.page {
                 Page::ItemSub(c, i) => self.inv.get(&(c, i)).map(|s| self.item_name(s.0)),
+                // A hand-over is titled with the NPC's name.
+                Page::Trade => self.trade.npc.map(|(n, _)| format!("Trade: {}", self.trade_name(n))),
                 _ => None,
             };
             let theirs = m.page == Page::Trade && self.trade.theirs_at.is_some();
             draw_list_at(hud, 24.0, 340.0, title.as_deref().unwrap_or(m.title()), &rows, (!theirs).then_some(m.cursor));
-            if m.page == Page::Trade {
+            if m.page == Page::Trade && self.trade.is_open() {
                 self.draw_trade_theirs(hud);
             }
             if let Some(key) = self.hovered_item(m) {
