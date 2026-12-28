@@ -330,6 +330,18 @@ impl Hud {
         Self::quad(&mut self.icons, x, y, w, h, [u, v, u + du, v + dv], half(rgba));
     }
 
+    /// Glyph slot `slot`'s top-left `sw` x `sh` texels (a smaller cell than PLATE_GLYPH) at (x, y), w x h.
+    #[allow(clippy::too_many_arguments)]
+    pub fn glyph_part(&mut self, slot: usize, x: f32, y: f32, w: f32, h: f32, sw: f32, sh: f32, rgba: [u8; 4]) {
+        let per = ICON_SIZE / PLATE_GLYPH;
+        let (u, v) = (
+            (slot % per * PLATE_GLYPH) as f32 / ICON_SIZE as f32,
+            (ICON_SIZE + slot / per * PLATE_GLYPH) as f32 / ICON_H as f32,
+        );
+        let (du, dv) = (sw / ICON_SIZE as f32, sh / ICON_H as f32);
+        Self::quad(&mut self.icons, x, y, w, h, [u, v, u + du, v + dv], half(rgba));
+    }
+
     /// Plain text (UTF-8, ASCII mostly), as `text`.
     pub fn say(&mut self, s: &str, x: f32, y: f32, rgba: [u8; 4]) -> f32 {
         self.text(&crate::dat::font::encode_sjis(s), x, y, rgba)

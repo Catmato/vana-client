@@ -488,9 +488,11 @@ fn actor_plate(id: u32, a: &Actor) -> crate::client::plate::Plate {
 /// (FUN_10086210 / FUN_10086900): a glyph 15 x 15 (corner extent - 1), badges after the first at 0.8 overlapping it,
 /// a rank's stars at half size; icons in 0x80808080 or the linkshell's colour (the pearl). Without the glyphs (not
 /// read yet) the name alone.
+#[allow(clippy::too_many_arguments)]
 fn draw_plate(
     hud: &mut Hud,
     glyph_at: &[Option<i16>; 36],
+    font: &[[f32; 5]],
     p: &crate::client::plate::Plate,
     name: &str,
     cx: f32,
@@ -549,7 +551,9 @@ fn draw_plate(
             }
         });
     }
-    let name_w = hud.say_width(name);
+    // The name in fontshp's letters (each advancing its full width), else the chat font until they are read.
+    let letters = if font.len() == LETTERS { plate_letters(&dat::font::encode_sjis(name)) } else { Vec::new() };
+    let name_w = if font.len() == LETTERS { letters.iter().map(|&k| font[k][0]).sum() } else { hud.say_width(name) };
     total += name_w;
     let x0 = (cx - total / 2.0).round();
     let ps2 = |v: u32| ((v & 0xff) * 2).min(255) as u8;
@@ -573,7 +577,15 @@ fn draw_plate(
             }
         }
     }
-    hud.say(name, x0 + pen, top, color);
+    if font.len() == LETTERS {
+        for &k in &letters {
+            let [adv, w, h, ox, oy] = font[k];
+            hud.glyph_part(LETTER_SLOT + k, x0 + pen + ox, top + oy, w, h, w, h, color);
+            pen += adv;
+        }
+    } else {
+        hud.say(name, x0 + pen, top, color);
+    }
     if crate::client::plate::stars(p)
         && let Some(s) = slot(0xad).filter(|&s| glyph_at[s].is_some())
     {
@@ -588,7 +600,33 @@ fn draw_plate(
 const FX_PRINT_WAIT: Duration = Duration::from_secs(10);
 
 /// What spawn_plate_glyphs sends: the plate glyphs, and the damage number sheet (w, h, RGBA, glyph table).
-type PlateGlyphs = (Vec<(u8, i16, Vec<u8>)>, Option<(u32, u32, Vec<u8>, [[f32; 4]; 22])>);
+type PlateGlyphs = (Vec<(u8, i16, Vec<u8>)>, Option<(u32, u32, Vec<u8>, [[f32; 4]; 22])>, Vec<PlateLetter>);
+
+/// A name plate letter ("font    fontshp" sprite k = byte - 0x20, screens::push_name_plate): k, its advance (the first
+/// cell's corner extent - 1), its image's size and offset (the sprite's top-left corner), the image in a PLATE_GLYPH
+/// square (RGBA).
+type PlateLetter = (usize, [f32; 5], Vec<u8>);
+
+/// The plate letters' glyph slots start after the icons' 36.
+const LETTER_SLOT: usize = 36;
+/// fontshp's letters: bytes 0x20..0xac (screens::shape_glyphs), sprites 0..0x8c.
+const LETTERS: usize = 0x8c;
+
+/// screens::shape_glyphs: a name's bytes as fontshp sprites (0x85 0xda / 0x85 0xc8 the two two-byte ones).
+fn plate_letters(s: &[u8]) -> Vec<usize> {
+    let mut out = Vec::with_capacity(s.len());
+    for (i, &c) in s.iter().enumerate() {
+        let prev = if i > 0 { s[i - 1] } else { 0 };
+        out.push(match (prev, c) {
+            (_, 0x85) => continue,
+            (0x85, 0xda) => 95,
+            (0x85, 0xc8) => 96,
+            _ if (0x20..0x20 + LETTERS as u8).contains(&c) => (c - 0x20) as usize,
+            _ => continue,
+        });
+    }
+    out
+}
 
 /// The name plate glyphs (client/plate.rs bytes 0x8e..0xb1: "font    fontshp" sprite byte - 0x20, 16 x 16 cells of
 /// "menu    ustatshd", as screens::push_name_plate draws them) read from the lobby UI file and its companions on a
@@ -626,6 +664,31 @@ fn spawn_plate_glyphs(index: Arc<DatIndex>) -> Receiver<PlateGlyphs> {
             }
             out.push((b, top, cell));
         }
+        // The letters (user: retail and the desktop draw plates in fontshp, not the chat font).
+        let mut letters: Vec<PlateLetter> = Vec::new();
+        let mut biggest = (0u32, 0u32);
+        for k in 0..LETTERS {
+            let Some(sp) = ui.lib(LIB).and_then(|l| l.sprites.get(k)) else { continue };
+            let Some(c) = sp.cells.first() else { continue };
+            let adv = (c.corners[1][0] - c.corners[0][0] - 1) as f32;
+            let off = sp
+                .cells
+                .iter()
+                .flat_map(|c| c.corners)
+                .fold([f32::MAX; 2], |m, p| [m[0].min(p[0] as f32), m[1].min(p[1] as f32)]);
+            let Some((w, h, px)) = ui.sprite_rgba(LIB, k) else { continue };
+            biggest = (biggest.0.max(w), biggest.1.max(h));
+            let (cw, ch) = ((w as usize).min(g), (h as usize).min(g));
+            let mut cell = vec![0u8; g * g * 4];
+            for y in 0..ch {
+                for x in 0..cw {
+                    let (s, d) = ((y * w as usize + x) * 4, (y * g + x) * 4);
+                    cell[d..d + 4].copy_from_slice(&px[s..s + 4]);
+                }
+            }
+            letters.push((k, [adv, cw as f32, ch as f32, off[0], off[1]], cell));
+        }
+        log::info!("name plate letters: {} (largest image {} x {})", letters.len(), biggest.0, biggest.1);
         // render/effects.rs dmgnum_glyphs (FUN_10120730): sprites 0..10's UV rects and sizes.
         let dmg = ui.lib("menu    dmgnum").and_then(|lib| {
             let tex = lib.sprites.first()?.cells.first()?.texture.as_str();
@@ -651,7 +714,7 @@ fn spawn_plate_glyphs(index: Arc<DatIndex>) -> Receiver<PlateGlyphs> {
             t.elapsed(),
             dmg.as_ref().map_or("missing".to_string(), |d| format!("{} x {}", d.0, d.1))
         );
-        let _ = tx.send((out, dmg));
+        let _ = tx.send((out, dmg, letters));
     });
     rx
 }
@@ -2563,6 +2626,7 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         my_sync: 0,
         plate_glyphs: Some(spawn_plate_glyphs(index.clone())),
         glyph_at: [None; 36],
+        plate_font: Vec::new(),
         script: None,
         remote: super::remote::Server::start()
             .and_then(|srv| script::Host::remote(script_api::install).map(|h| (srv, h))),
@@ -3203,6 +3267,9 @@ struct World {
     plate_glyphs: Option<std::sync::mpsc::Receiver<PlateGlyphs>>,
     /// Per glyph byte - 0x8e: its slot's top offset from the name's top (corner y), None not loaded.
     glyph_at: [Option<i16>; 36],
+    /// The plate letters' metrics by fontshp sprite (plate_letters): advance, image w, h, offset x, y; empty until
+    /// read (plates fall back to the chat font).
+    plate_font: Vec<[f32; 5]>,
     /// 0x0DF: (hp, mp, tp, hp%, mp%).
     vitals: Option<(u32, u32, u32, u8, u8)>,
     /// The party / alliance roster (client/party.rs: s2c 0x0C8 / 0x0DD / 0x0E2 / 0x0DF), and whether a member with
@@ -9696,7 +9763,14 @@ impl World {
         let Some(mut hud) = self.hud.take() else { return };
         if let Some(rx) = &self.plate_glyphs {
             match rx.try_recv() {
-                Ok((glyphs, dmg)) => {
+                Ok((glyphs, dmg, letters)) => {
+                    if letters.len() == LETTERS {
+                        self.plate_font = vec![[0.0; 5]; LETTERS];
+                        for (k, m, px) in letters {
+                            hud.set_glyph(LETTER_SLOT + k, &px);
+                            self.plate_font[k] = m;
+                        }
+                    }
                     if let Some((w, h, px, g)) = dmg {
                         self.fx_gl.set_dmgnum(w, h, &px, g);
                     }
@@ -9790,7 +9864,7 @@ impl World {
         }
         for (_, name, head, color, p) in plates {
             if let Some((x, y)) = to_screen(head) {
-                draw_plate(&mut hud, &self.glyph_at, &p, name, x, (y - 16.0).round(), color);
+                draw_plate(&mut hud, &self.glyph_at, &self.plate_font, &p, name, x, (y - 16.0).round(), color);
             }
         }
         self.plate_sight = sight;
@@ -9808,7 +9882,7 @@ impl World {
             let name = self.shown_name(a);
             let (x, y) = (x.round(), (y - 16.0).round());
             let id = self.target.unwrap_or(0);
-            draw_plate(&mut hud, &self.glyph_at, &actor_plate(id, a), name, x, y, color);
+            draw_plate(&mut hud, &self.glyph_at, &self.plate_font, &actor_plate(id, a), name, x, y, color);
             let t = self.banner_at.map_or(0.0, |t| t.elapsed().as_secs_f32());
             let alpha = (200.0 + 55.0 * (t * 5.0).sin()) as u8;
             let bob = (t * 4.0).sin() * 2.0;
