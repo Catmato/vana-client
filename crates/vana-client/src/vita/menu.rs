@@ -297,9 +297,8 @@ fn ui_rows(v: &mut Vec<(String, Item)>) {
 /// Config > Sound: the volumes (when there is sound output) and the tell's notification sound.
 fn sound_rows(c: &Ctx, v: &mut Vec<(String, Item)>) {
     if let Some((m, e)) = c.volumes {
-        // Two looks for the user to choose from: bars for music, boxes for sound effects.
-        v.push((slider("Music volume", m, c.muted.0, "\u{ff5c}", "\u{3000}"), Item::Volume(true)));
-        v.push((slider("Sound effects volume", e, c.muted.1, "\u{25a0}", "\u{25a1}"), Item::Volume(false)));
+        v.push((slider("Music volume", m, c.muted.0), Item::Volume(true)));
+        v.push((slider("Sound effects volume", e, c.muted.1), Item::Volume(false)));
     }
     v.push((
         format!("/tell notification sound: {}", if c.tell_sound { "On" } else { "Off" }),
@@ -313,12 +312,14 @@ fn checkbox(on: bool, label: &str) -> String {
     format!("[{}] {label}", if on { "\u{25cf}" } else { "\u{3000}" })
 }
 
-/// A volume row: `[` ten cells (`full` per 10%, rounded; `empty` the rest) `]`, then the percent or "Muted". Both
-/// marks are full-width Shift-JIS characters so the slider keeps its width.
-fn slider(label: &str, v: u8, muted: bool, full: &str, empty: &str) -> String {
+/// A volume row on two lines (draw_list_at: '\n' a new line, '\t' right-aligns the rest): the label with the
+/// percent (or "Muted") at the right, then `[` ten boxes (filled per 10%, rounded; user: boxes over bars) `]` at the
+/// right.
+fn slider(label: &str, v: u8, muted: bool) -> String {
     let n = ((v.min(100) as usize) + 5) / 10;
-    let cells = full.repeat(n) + &empty.repeat(10 - n);
-    if muted { format!("{label} [{cells}] Muted ({v}%)") } else { format!("{label} [{cells}] {v}%") }
+    let cells = "\u{25a0}".repeat(n) + &"\u{25a1}".repeat(10 - n);
+    let value = if muted { format!("Muted ({v}%)") } else { format!("{v}%") };
+    format!("{label}\t{value}\n\t[{cells}]")
 }
 
 /// The weather effects levels: label, weather density (fx Effects::weather_density; negative = Auto: by weather,

@@ -2253,7 +2253,9 @@ fn draw_list_at(hud: &mut Hud, x: f32, w: f32, title: &str, rows: &[(String, [u8
     let at = cursor.unwrap_or(0);
     let first = at.saturating_sub(shown - 1);
     let visible = &rows[first..rows.len().min(first + shown)];
-    let h = (visible.len() + 1) as f32 * line_h + 20.0;
+    // A row may hold several lines ('\n'); a line's text after a '\t' is right-aligned (the volume sliders).
+    let lines = |s: &str| s.split('\n').count();
+    let h = (visible.iter().map(|r| lines(&r.0)).sum::<usize>() + 1) as f32 * line_h + 20.0;
     // Left-side boxes start under the status icons' first row; the main menu's column at the right edge has none.
     let y0 = if x < render::W as f32 / 2.0 { 72.0 } else { 40.0 };
     let cursor = cursor.unwrap_or(usize::MAX);
@@ -2262,12 +2264,22 @@ fn draw_list_at(hud: &mut Hud, x: f32, w: f32, title: &str, rows: &[(String, [u8
     let mut y = y0 + 8.0 + line_h + 4.0;
     for (i, (label, colour)) in visible.iter().enumerate() {
         let sel = first + i == cursor;
+        let n = lines(label);
         if sel {
-            hud.rect(x + 6.0, y - 1.0, w - 12.0, line_h, [80, 90, 160, 160]);
+            hud.rect(x + 6.0, y - 1.0, w - 12.0, line_h * n as f32, [80, 90, 160, 160]);
             hud.say(">", x + 12.0, y, [255, 240, 160, 255]);
         }
-        hud.text(&dat::font::encode_sjis(label), x + 28.0, y, if sel { [255, 240, 160, 255] } else { *colour });
-        y += line_h;
+        let c = if sel { [255, 240, 160, 255] } else { *colour };
+        for line in label.split('\n') {
+            let (left, right) = line.split_once('\t').unwrap_or((line, ""));
+            hud.text(&dat::font::encode_sjis(left), x + 28.0, y, c);
+            if !right.is_empty() {
+                let s = dat::font::encode_sjis(right);
+                let rw = hud.width(&s) as f32;
+                hud.text(&s, x + w - 14.0 - rw, y, c);
+            }
+            y += line_h;
+        }
     }
     if rows.len() > shown {
         hud.say(&format!("{}/{}", cursor + 1, rows.len()), x + w - 60.0, y0 + 8.0, [160, 160, 200, 255]);
@@ -2886,6 +2898,7 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         tell_sound: true,
         emote_motion: false,
         muted: (false, false),
+        vol_repeat: None,
     };
     // The Config menu's settings from settings.txt (vita/settings.rs; made with these defaults when missing).
     let (kept, notes) = super::settings::at_start(w.settings());
@@ -3444,6 +3457,8 @@ struct World {
     tell_sound: bool,
     /// Music and sound effects muted (volumes kept).
     muted: (bool, bool),
+    /// The menu's held LEFT / RIGHT / L / R: the button and when it next repeats.
+    vol_repeat: Option<(u32, Instant)>,
     /// The Emotes page's Motion box: emotes go out as "/<emote> motion" (motion only).
     emote_motion: bool,
     /// 0x0DF: (hp, mp, tp, hp%, mp%).
@@ -5017,7 +5032,7 @@ impl World {
 
     /// The menu's buttons: D-pad moves, CROSS picks, CIRCLE goes back (and closes it from the first page; a raise
     /// offer closed so is declined).
-    fn menu_buttons(&mut self, tap: &dyn Fn(u32) -> bool) {
+    fn menu_buttons(&mut self, tap: &dyn Fn(u32) -> bool, repeat: u32) {
         let rows = self.menu_rows();
         let Some(m) = &mut self.menu else { return };
         if tap(button::UP) {
@@ -5039,7 +5054,7 @@ impl World {
         if let Some((_, Item::Volume(music))) = rows.get(m.cursor) {
             let step: i32 = [(button::LEFT, -10), (button::RIGHT, 10), (button::L_TRIGGER, -1), (button::R_TRIGGER, 1)]
                 .iter()
-                .filter(|(b, _)| tap(*b))
+                .filter(|(b, _)| tap(*b) || repeat & *b != 0)
                 .map(|b| b.1)
                 .sum();
             if step != 0 {
@@ -7989,7 +8004,26 @@ impl World {
             self.save_settings();
         }
         if self.menu.is_some() {
-            self.menu_buttons(&tap);
+            // Held LEFT / RIGHT / L / R repeat (the volume sliders): VOL_DELAY after the press, then every VOL_EVERY.
+            const VOL_DELAY: Duration = Duration::from_millis(400);
+            const VOL_EVERY: Duration = Duration::from_millis(60);
+            let keys = button::LEFT | button::RIGHT | button::L_TRIGGER | button::R_TRIGGER;
+            let held = pad.buttons & keys;
+            let now = Instant::now();
+            let mut repeat = 0;
+            match self.vol_repeat {
+                Some((b, next)) if held & b != 0 && pressed & keys == 0 => {
+                    if now >= next {
+                        repeat = b;
+                        self.vol_repeat = Some((b, next + VOL_EVERY));
+                    }
+                }
+                _ => {
+                    let b = pressed & keys;
+                    self.vol_repeat = (b != 0).then(|| (b & b.wrapping_neg(), now + VOL_DELAY));
+                }
+            }
+            self.menu_buttons(&tap, repeat);
             return;
         }
         if self.mogdoor.is_some() {
