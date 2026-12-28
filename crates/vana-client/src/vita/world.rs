@@ -2605,6 +2605,7 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         battle_target: None,
         held_lines: Vec::new(),
         fx_unprinted: Vec::new(),
+        held_vitals: HashMap::new(),
         fx_prints: Vec::new(),
         reacts: Vec::new(),
         rounds: HashMap::new(),
@@ -3215,7 +3216,11 @@ struct World {
     /// Skill, magic, item and mob TP actions (category::by_file) whose lines and numbers wait for their effect file:
     /// its ops 0x2b / 0x71 and the action's end print them (fx action_prints, as combat.rs print_record). Keyed by
     /// (actor, seq) with a deadline: if no print came by then (no file, or it never played) the lines print at once.
-    fx_unprinted: Vec<(Instant, crate::net::action::Action, bool)>,
+    fx_unprinted: Vec<(Instant, crate::net::action::Action, bool, Vec<bool>)>,
+    /// Targets' HP percent and status from entity updates held while a hit on them is still to land (a melee round's
+    /// or an fx_unprinted record's): applied with that hit (user: the grey plate and the death motion at the damage
+    /// number's time).
+    held_vitals: HashMap<u32, (Option<u8>, Option<u8>)>,
     /// fx action_prints taken this frame: (action, record, message 0 main / 1 proc / 2 react).
     fx_prints: Vec<(crate::net::action::Action, usize, u8)>,
     /// Hit reactions due at their swing's hit: (when, attacker, target, outcome, scale).
@@ -3778,6 +3783,7 @@ impl World {
                 self.npc_names = HashMap::new();
                 self.colour_alpha.clear();
                 self.colour_fades.clear();
+                self.held_vitals.clear();
                 self.sub_plays.clear();
                 log::info!("zone dropped ({sets} battle sets freed); {}", super::heap_line());
             }
@@ -3801,6 +3807,7 @@ impl World {
                     }
                     self.colour_alpha.remove(&u.id);
                     self.colour_fades.remove(&u.id);
+                    self.held_vitals.remove(&u.id);
                     self.sub_plays.retain(|p| p.0 != u.id);
                     self.ships.remove(&mut self.effects, u.id);
                     if self.target == Some(u.id) {
@@ -3814,6 +3821,7 @@ impl World {
                     _ => None,
                 };
                 let fresh = !self.actors.contains_key(&u.id);
+                let hold = !fresh && self.hit_waiting(u.id);
                 let a = self.actors.entry(u.id).or_insert_with(|| Actor {
                     kind: u.kind,
                     name: String::new(),
@@ -3878,7 +3886,11 @@ impl World {
                     a.mount = r.mount;
                 }
                 if let Some(h) = u.hpp {
-                    a.hpp = h;
+                    if hold {
+                        self.held_vitals.entry(u.id).or_default().0 = Some(h);
+                    } else {
+                        a.hpp = h;
+                    }
                 }
                 if let Some(m) = u.mob {
                     a.mob = m;
@@ -3922,7 +3934,11 @@ impl World {
                         (a.motion.speed, a.motion.speed_base) = (u.motion.speed, u.motion.speed_base);
                     }
                     if u.hpp.is_some() {
-                        a.motion.status = u.motion.status;
+                        if hold {
+                            self.held_vitals.entry(u.id).or_default().1 = Some(u.motion.status);
+                        } else {
+                            a.motion.status = u.motion.status;
+                        }
                     }
                     if u.mask & 0x04 != 0 {
                         a.motion.graph_size = u.motion.graph_size;
@@ -4658,14 +4674,20 @@ impl World {
         for (a, k, which) in std::mem::take(&mut self.fx_prints) {
             if let Some(w) = self.fx_unprinted.iter_mut().find(|w| w.1.actor == a.actor && w.1.seq == a.seq) {
                 w.2 = true;
+                if let Some(p) = w.3.get_mut(k) {
+                    *p = true;
+                }
             }
             self.print_record(&a, k, which);
+            if let Some(&(target, _)) = a.records().get(k) {
+                self.release_vitals(target);
+            }
         }
         let now = Instant::now();
         let (late, rest): (Vec<_>, Vec<_>) =
-            std::mem::take(&mut self.fx_unprinted).into_iter().partition(|w| w.0 <= now);
+            std::mem::take(&mut self.fx_unprinted).into_iter().partition(|w| w.0 <= now || w.3.iter().all(|&p| p));
         self.fx_unprinted = rest;
-        for (_, a, seen) in late {
+        for (_, a, seen, _) in late {
             if !seen {
                 log::info!(
                     "action {:#x} category {}: no effect print in time, its lines print now",
@@ -4677,6 +4699,9 @@ impl World {
                         self.print_record(&a, k, which);
                     }
                 }
+            }
+            for (target, _) in a.records() {
+                self.release_vitals(target);
             }
         }
         let now = Instant::now();
@@ -9319,7 +9344,12 @@ impl World {
         if a.category != crate::net::action::category::BASIC_ATTACK {
             // A file's action prints from its effect (retail: the lines and numbers as its hit plays out).
             if crate::net::action::category::by_file(a.category) {
-                self.fx_unprinted.push((Instant::now() + FX_PRINT_WAIT, a.clone(), false));
+                self.fx_unprinted.push((
+                    Instant::now() + FX_PRINT_WAIT,
+                    a.clone(),
+                    false,
+                    vec![false; a.records().len()],
+                ));
             } else {
                 for (id, actor, target, work, which) in hits.into_iter().flat_map(|h| h.lines) {
                     self.print_battle(id, actor, target, work, which);
@@ -9664,9 +9694,35 @@ impl World {
         for actor in due {
             let Some((_, mut rest)) = self.rounds.remove(&actor) else { continue };
             let Some(hit) = rest.pop_front() else { continue };
+            let target = hit.target;
             let len = self.play_hit(actor, hit);
             if !rest.is_empty() {
                 self.rounds.insert(actor, (now + ticks(len), rest));
+            }
+            self.release_vitals(target);
+        }
+    }
+
+    /// Whether a hit on `id` is still to land: a melee round's, or a file's action record not printed yet.
+    fn hit_waiting(&self, id: u32) -> bool {
+        self.rounds.values().any(|(_, hits)| hits.iter().any(|h| h.target == id))
+            || self.fx_unprinted.iter().any(|w| {
+                w.1.records().iter().enumerate().any(|(k, (t, _))| *t == id && !w.3.get(k).copied().unwrap_or(true))
+            })
+    }
+
+    /// `id`'s held HP percent and status, once no hit on it is still to land.
+    fn release_vitals(&mut self, id: u32) {
+        if self.hit_waiting(id) {
+            return;
+        }
+        let Some((h, s)) = self.held_vitals.remove(&id) else { return };
+        if let Some(a) = self.actors.get_mut(&id) {
+            if let Some(h) = h {
+                a.hpp = h;
+            }
+            if let Some(s) = s {
+                a.motion.status = s;
             }
         }
     }
