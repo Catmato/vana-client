@@ -9987,7 +9987,7 @@ impl World {
         let k = frames.max(1) as f64;
         let [t, g, e] = self.effects.counts();
         log::info!(
-            "effects: update {:.2} ms on {} threads (workers did {:.0}% of it), draw {:.2} ms, {:.0} elements drawn (last frame: {} GL draws, {} of them sprite batches; draw ms: sort {:.2}, {} meshes {:.2}, sprites {:.2}, batch flushes {:.2}, other {:.2}), {:.0} particles, {} invisible left out, {} hidden not updated, {} far not updated, {} left out by the budget (beyond {:.0}), {} behind walls (generators on screen {}, hidden {}; last frame {} us preparing, {} rays in {} us, {} in sight from last time, a pass in {} frames), {} in the quarter-resolution layer ({} glows covering {:.1} screens; auto: {}), not drawn yet (morph, distortion, ring, flare, other) {:?} ({}); ground projections (images, decals) {:?}; distortions (scene copies, drawn, waiting for the depth) {:?} by copy level {:?}; drawn most (last frame): {}; tasks {}/{}, generators {}/{}, elements {}/{}; textures {:.1} MiB; most: {}",
+            "effects: update {:.2} ms on {} threads (workers did {:.0}% of it), draw {:.2} ms, {:.0} elements drawn (last frame: {} GL draws, {} of them sprite batches; draw ms: sort {:.2}, {} meshes {:.2}, sprites {:.2}, batch flushes {:.2}, other {:.2}), {:.0} particles, {} invisible left out, {} hidden not updated, {} far not updated, {} left out by the budget (beyond {:.0}), {} behind walls (generators on screen {}, hidden {}; last frame {} us preparing, {} rays in {} us, {} in sight from last time, a pass in {} frames), {} in the quarter-resolution layer ({} glows covering {:.1} screens; auto: {}), not drawn yet (morph, distortion, ring, flare, other) {:?} ({}); ground projections (images, decals) {:?}; distortions (scene copies, drawn, waiting for the depth) {:?} by copy level {:?} most in a frame since the last line by kind (dist, vudist, distmodel, distring) {:?}; drawn most (last frame): {}; tasks {}/{}, generators {}/{}, elements {}/{}; textures {:.1} MiB; most: {}",
             up as f64 / k / 1000.0,
             self.fx_gl.stats.threads,
             self.fx_gl.stats.helped as f64 * 100.0 / self.fx_gl.stats.updated.max(1) as f64,
@@ -10029,6 +10029,7 @@ impl World {
             self.fx_gl.stats.ground,
             self.fx_gl.stats.dist,
             self.fx_gl.stats.dist_levels,
+            self.fx_gl.dist_peak.take(),
             self.fx_gl
                 .drawn_by(&self.effects, 6)
                 .into_iter()
