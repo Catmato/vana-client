@@ -1765,6 +1765,8 @@ struct Foot {
     pos: Vec3,
     /// The foot point in the world (the contact a step leaves: attach point 0x34).
     at: Vec3,
+    /// The model's first file, whose own footstep folder serves when the zone's lacks the step (fx footstep).
+    model: Option<u32>,
     ratio: f32,
     cib: [i8; 3],
 }
@@ -6832,6 +6834,7 @@ impl World {
                             y: b.at(off).y,
                             pos,
                             at,
+                            model: m.ch.files.first().copied(),
                             ratio: anim.ratio,
                             cib: m.ch.cib,
                         });
@@ -6965,9 +6968,9 @@ impl World {
 
     /// client/footsteps.rs steps: a foot point that came down to the root's level (height < 0 -> >= 0) on a moving
     /// actor plays the step of the floor's surface from the zone's footstep folder (`fses`, `fser` in the rain).
-    /// Then the surface's dust (`w?00` walking, `0?00` running) from the same folder at the foot. Not here yet: the
-    /// model file's own folder when the zone's lacks the sound, footprints (no decals drawn), the wading ripple,
-    /// event op 0x61 and Sneak silencing.
+    /// Missing there, the model file's own folder becomes the actor's (mounts' and flyers' steps). Then the
+    /// surface's step effect (`w?00` walking, `0?00` running) from that folder at the foot. Not here yet: footprints
+    /// (no decals drawn), the wading ripple, event op 0x61 and Sneak silencing.
     fn footsteps(&mut self, at: Vec<Foot>) {
         let my_id = self.my_id();
         let actors = &self.actors;
@@ -7002,7 +7005,7 @@ impl World {
             self.contacts.insert(id, (f.at, z.ground.floor_normal(f.pos).unwrap_or(Vec3::Y)));
             // client/footsteps.rs: the dust unless leg mode 3.
             let dust = (f.cib[0] != 3).then_some([if level == 101 { b'w' } else { b'0' }, b'0' + surface, b'0', b'0']);
-            self.effects.footstep(id, None, f.pos, Some(name), dust, false, rain && !covered, level);
+            self.effects.footstep(id, f.model, f.pos, Some(name), dust, false, rain && !covered, level);
             self.step_count += 1;
         }
     }
