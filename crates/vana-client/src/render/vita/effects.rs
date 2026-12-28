@@ -121,6 +121,10 @@ float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, float vFog : TEXCOOR
 #elif V == 3
     rgb = saturate(2.0f * dd.rgb * f.rgb);
     a = saturate(4.0f * dd.a * f.a);
+#elif V == 13
+    float4 t = tex2D(tex, vTex);
+    rgb = saturate(2.0f * saturate(2.0f * dd.rgb * t.rgb) * f.rgb);
+    a = saturate(4.0f * saturate(2.0f * dd.a * t.a) * f.a);
 #else
     float4 t = tex2D(tex, vTex);
     float3 s0 = saturate(2.0f * dd.rgb * t.rgb);
@@ -128,7 +132,7 @@ float4 main(float4 vColor : COLOR, float2 vTex : TEXCOORD0, float vFog : TEXCOOR
     rgb = saturate(2.0f * s0 * f.rgb);
     a = lerp(saturate(4.0f * s0a * f.a), f.a, sw.z);
 #endif
-#if V < 4
+#if V < 4 || V == 13
     rgb = lerp(rgb, fogColor * fogk.y, vFog * fogk.x);
 #endif
     return float4(rgb, a);
@@ -210,6 +214,63 @@ impl Drop for Layer {
     }
 }
 
+/// GROUND PROJECTIONS (D3m + 0x200000, FUN_10040e70 / FUN_10182700): each one's mesh is drawn top-down into an
+/// image of its own (the desktop's 256 x 256; ours GP_SIZE), then painted onto the collision's decal faces around
+/// it. GP_MAX images a frame (the nearest projections first); beyond that a projection is not drawn.
+const GP_SIZE: i32 = 128;
+const GP_MAX: usize = 8;
+
+struct GpTarget {
+    fbo: GLuint,
+    tex: GLuint,
+}
+
+impl GpTarget {
+    fn new() -> Option<Self> {
+        let (mut fbo, mut tex) = (0, 0);
+        let status = unsafe {
+            glGenTextures(1, &mut tex);
+            glBindTexture(GL_TEXTURE_2D, tex);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glTexImage2D(
+                GL_TEXTURE_2D,
+                0,
+                GL_RGBA as GLint,
+                GP_SIZE,
+                GP_SIZE,
+                0,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                std::ptr::null(),
+            );
+            glGenFramebuffers(1, &mut fbo);
+            glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+            let status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            status
+        };
+        let g = GpTarget { fbo, tex };
+        if status != GL_FRAMEBUFFER_COMPLETE {
+            log::warn!("ground projection image: framebuffer status {status:#x}");
+            return None;
+        }
+        Some(g)
+    }
+}
+
+impl Drop for GpTarget {
+    fn drop(&mut self) {
+        unsafe {
+            glDeleteFramebuffers(1, &self.fbo);
+            glDeleteTextures(1, &self.tex);
+        }
+    }
+}
+
 /// The late layer (MODEL GLOWS) at 1/16 of the screen's pixels (240 x 136) instead of a quarter (script
 /// `latelayer quarter|sixteenth`; a test switch: console run 121, the conflux haze in the quarter layer still cost
 /// ~21 ms of GPU with six confluxes in view and ~40 with the camera inside one).
@@ -217,7 +278,9 @@ impl Drop for Layer {
 pub static LATE_SIXTEENTH: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 /// Programs: one a variant (0..=BATCHED), then ORDER1 (variant 2's other order).
 const ORDER1: usize = BATCHED + 1;
-const PROGS: usize = BATCHED + 2;
+/// The ground decal's program (effects.wgsl variant 13).
+const GROUND: usize = BATCHED + 2;
+const PROGS: usize = BATCHED + 3;
 /// MODEL GLOWS (a model's own generators, Owner::Actor: Walk of Echoes' conflux haze `lit0`) go to a second
 /// quarter-resolution layer laid on AFTER the characters: in the first one (laid on before them) the conflux's own
 /// crystal model covered its haze and showed dark (console run 117 shot 3). A character in front of such a glow gets
@@ -465,7 +528,13 @@ impl Prog {
     /// 161): half precision in the fragment shader; a vertex shader with tf / sw uniforms and six outputs.
     fn new(index: u32) -> Result<Self> {
         let order1 = index == ORDER1 as u32;
-        let variant = if order1 { 2 } else { index };
+        let variant = if order1 {
+            2
+        } else if index == GROUND as u32 {
+            13
+        } else {
+            index
+        };
         let defs = if order1 { "#define ORDER1 1\n" } else { "" };
         let batch = variant == BATCHED as u32;
         let vs_src = format!("{}{VS}", if batch { "#define B 1\n" } else { "" });
@@ -580,6 +649,8 @@ struct Uniforms {
 /// What the last frame did.
 #[derive(Default, Clone, Copy)]
 pub struct FxStats {
+    /// Ground projections this frame: images made, decals drawn.
+    pub ground: [usize; 2],
     pub elems: usize,
     /// Threads the last element update ran on; elements updated and how many of them the workers did (summed).
     pub threads: usize,
@@ -652,6 +723,12 @@ pub struct EffectsGl {
     /// the light direction in mesh space, colour and ambient, in 1/1024 steps). Relit only when that changes (build
     /// 247 relit every frame: Nashmau's effect meshes 2 -> 5.5 ms, console run 215).
     lit_vbos: HashMap<usize, (u32, [i32; 9], GLuint)>,
+    /// Ground projection images (made as needed, GP_MAX at most), this frame's image slot per element, the frame's
+    /// view (decal faces are world points), and the decal vertices being drawn.
+    gp_targets: Vec<GpTarget>,
+    gp_slot: HashMap<u32, usize>,
+    gp_view: Mat4,
+    gp_verts: Vec<V>,
     /// Frames updated, for HIDDEN_EVERY's stagger.
     frame: usize,
     /// By variant (0..4).
@@ -777,6 +854,10 @@ impl EffectsGl {
             scratch: Vec::new(),
             light: None,
             lit_vbos: HashMap::new(),
+            gp_targets: Vec::new(),
+            gp_slot: HashMap::new(),
+            gp_view: Mat4::IDENTITY,
+            gp_verts: Vec::new(),
             batch: Vec::new(),
             el: Vec::new(),
             outs: Vec::new(),
@@ -920,6 +1001,7 @@ impl EffectsGl {
     /// The frame's uploads and element writes, the CPU update of every element, and its readback to `fx`.
     pub fn update(&mut self, fx: &mut Effects, f: &Frame) {
         let t0 = Instant::now();
+        self.gp_view = f.view;
         // A new frame's elements: the draw order is made again on its first pass.
         self.order_gen = self.order_gen.wrapping_add(1);
         let reg = &mut fx.reg;
@@ -2077,6 +2159,116 @@ impl EffectsGl {
         self.layer_ready
     }
 
+    /// FUN_10040e70 steps 2-4 for this frame's ground projections, BEFORE render::begin_frame (as draw_layer: no
+    /// target switch inside the scene): each one's mesh with its local matrix only (out words 32..40, no
+    /// translation), scaled 0.25, seen from 2 above looking down through the scene's projection (effects.wgsl
+    /// vs_mesh_rt), into an image of its own, cleared to 0, in the element's own blend and stages. No depth in the
+    /// image (the desktop clears one and writes it under flag 0x1000; a projection's mesh is a flat pattern).
+    pub fn draw_ground(&mut self, fx: &Effects, proj: &Mat4) {
+        self.gp_slot.clear();
+        self.stats.ground = [0, 0];
+        let n = fx.elems.len().min(self.outs.len() / OUT_WORDS);
+        let mut cands: Vec<(f32, usize)> = Vec::new();
+        for (e, c) in fx.elems.iter().enumerate().take(n) {
+            let Some(c) = c.as_ref() else { continue };
+            if !matches!(c.draw, Draw::GroundProj(_)) || c.gp.as_ref().is_none_or(|g| g.verts.is_empty()) {
+                continue;
+            }
+            let o = e * OUT_WORDS;
+            if self.outs[o + 23] < 0.5 || self.culled.get(e).copied().unwrap_or(false) {
+                continue;
+            }
+            let at = Vec3::new(self.outs[o + 25], self.outs[o + 26], self.outs[o + 27]);
+            cands.push((self.gp_view.transform_point3(at).length(), e));
+        }
+        if cands.is_empty() {
+            return;
+        }
+        cands.sort_by(|a, b| a.0.total_cmp(&b.0));
+        cands.truncate(GP_MAX);
+        while self.gp_targets.len() < cands.len() {
+            match GpTarget::new() {
+                Some(t) => self.gp_targets.push(t),
+                None => break,
+            }
+        }
+        let pc = proj.to_cols_array();
+        unsafe {
+            for p in &self.progs {
+                glUseProgram(p.prog);
+                glUniformMatrix4fv(p.u_proj, 1, GL_FALSE, pc.as_ptr());
+            }
+            glDisable(GL_DEPTH_TEST);
+            glDepthMask(GL_FALSE);
+            glDisable(GL_CULL_FACE);
+            glDisable(GL_POLYGON_OFFSET_FILL);
+            glEnableVertexAttribArray(0);
+            glEnableVertexAttribArray(1);
+            glEnableVertexAttribArray(2);
+            glDisableVertexAttribArray(3);
+            glDisableVertexAttribArray(4);
+        }
+        let mut cur = usize::MAX;
+        let mut last_u: [Option<Uniforms>; PROGS] = [None; PROGS];
+        for (k, &(_, e)) in cands.iter().enumerate().take(self.gp_targets.len()) {
+            let Some(Draw::GroundProj(id)) = fx.elems[e].as_ref().map(|c| c.draw) else { continue };
+            let Some(Some(m)) = self.meshes.get(id as usize) else { continue };
+            let o = e * OUT_WORDS;
+            let out = &self.outs[o..o + OUT_WORDS];
+            // vp = (-q.x, -q.z, -2 - q.y), q = 0.25 x l3 x pos (l3's columns in out 32..40).
+            let col = |j: usize| Vec3::new(out[32 + 3 * j], out[33 + 3 * j], out[34 + 3 * j]) * 0.25;
+            let c3 = |v: Vec3| glam::Vec4::new(-v.x, -v.z, -v.y, 0.0);
+            let mv = Mat4::from_cols(c3(col(0)), c3(col(1)), c3(col(2)), glam::Vec4::new(0.0, 0.0, -2.0, 1.0));
+            let eb = e * w::WORDS;
+            let flags = self.el[eb + w::FLAGS];
+            let mode = self.el[eb + w::BLEND] & 0xff;
+            let mut tf = [out[16], out[17], out[18], out[19]];
+            let vonly = if flags & 0x1000_0000 != 0 { 1.0 } else { 0.0 };
+            let mut u = Uniforms {
+                mv: mv.to_cols_array(),
+                uv: [out[20], out[21]],
+                zfix: [0.0; 4],
+                tf,
+                sw: [vonly, mode as f32, 0.0],
+            };
+            let class = blend_class(mode, !m.mmb).unwrap_or(2);
+            let t = &self.gp_targets[k];
+            unsafe {
+                glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+                glViewport(0, 0, GP_SIZE, GP_SIZE);
+                glClearColor(0.0, 0.0, 0.0, 0.0);
+                glClear(GL_COLOR_BUFFER_BIT);
+                glBindBuffer(GL_ARRAY_BUFFER, m.vbo);
+                let st = std::mem::size_of::<V>() as GLsizei;
+                glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, st, std::ptr::null());
+                glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, st, 24 as *const _);
+                glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, st, 28 as *const _);
+            }
+            set_blend(class, false);
+            for &(tex, first, count) in &m.groups {
+                let variant = if m.mmb { 2 } else { 0 } + tex.is_none() as u32;
+                if variant <= 1 && mode == 0x44 && tf[3] > 126.0 / 255.0 {
+                    tf[3] = 1.0;
+                }
+                u.tf = tf;
+                self.prep(variant as usize, &mut cur, &u, &mut last_u);
+                unsafe {
+                    glBindTexture(GL_TEXTURE_2D, tex.unwrap_or(self.white));
+                    glDrawArrays(GL_TRIANGLES, first, count);
+                }
+            }
+            self.gp_slot.insert(e as u32, k);
+            self.stats.ground[0] += 1;
+        }
+        unsafe {
+            glBindFramebuffer(GL_FRAMEBUFFER, 0);
+            glViewport(0, 0, W, H);
+            glEnable(GL_DEPTH_TEST);
+            glDepthMask(GL_TRUE);
+            glDisable(GL_BLEND);
+        }
+    }
+
     /// The drawn elements back to front, after the scenery and characters (depth tested, no culling). `lowres`: the
     /// weather's precipitation was drawn by `draw_layer` this frame: left out here, the layer laid over the rest.
     pub fn draw(&mut self, fx: &Effects, proj: &Mat4, fog_color: [f32; 3], fog: [f32; 2], lowres: bool) {
@@ -2617,6 +2809,60 @@ impl EffectsGl {
                         draws += 1;
                         drawn += 1;
                         layered += in_layer as usize;
+                    }
+                    // FUN_10182700: the collision's decal faces around the element (world points, drawn in view
+                    // space from client-side arrays), colour 0x80808080, uv (world xz - its xz) x 0.1 + 0.5 over its
+                    // image (CLAMP; v turned for GL's bottom-up images), op 0x43's blend, the image draw's TFACTOR.
+                    Draw::GroundProj(_) => {
+                        let (Some(&k), Some(gp)) =
+                            (self.gp_slot.get(&e), c.gp.as_ref().filter(|g| !g.verts.is_empty()))
+                        else {
+                            continue;
+                        };
+                        let Some(img) = self.gp_targets.get(k).map(|t| t.tex) else { continue };
+                        let cl = blend_class(gp.blend as u32, false).unwrap_or(class);
+                        if mode == 0x44 && tf[3] > 126.0 / 255.0 {
+                            tf[3] = 1.0;
+                        }
+                        if invisible(cl, &tf) {
+                            clear += 1;
+                            continue;
+                        }
+                        if cl != set_class {
+                            set_blend(cl, in_layer);
+                            set_class = cl;
+                        }
+                        if zwrite != Some(z) {
+                            unsafe { glDepthMask(if z { GL_TRUE } else { GL_FALSE }) };
+                            zwrite = Some(z);
+                        }
+                        let (cx, cz) = (out[25], out[27]);
+                        let view = self.gp_view;
+                        self.gp_verts.clear();
+                        self.gp_verts.extend(gp.verts.iter().map(|p| V {
+                            pos: view.transform_point3(*p).to_array(),
+                            normal: [0.0; 3],
+                            rgba: [128, 128, 128, 128],
+                            uv: [(p.x - cx) * 0.1 + 0.5, 0.5 - (p.z - cz) * 0.1],
+                        }));
+                        u.mv = Mat4::IDENTITY.to_cols_array();
+                        u.uv = [0.0; 2];
+                        u.tf = tf;
+                        u.sw[2] = fog_on(0);
+                        self.prep(GROUND, &mut cur, &u, &mut last_u);
+                        let base = self.gp_verts.as_ptr().cast::<u8>();
+                        let st = std::mem::size_of::<V>() as GLsizei;
+                        unsafe {
+                            glBindTexture(GL_TEXTURE_2D, img);
+                            glBindBuffer(GL_ARRAY_BUFFER, 0);
+                            glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, st, base.cast());
+                            glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, st, base.add(24).cast());
+                            glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, st, base.add(28).cast());
+                            glDrawArrays(GL_TRIANGLES, 0, self.gp_verts.len() as i32);
+                        }
+                        draws += 1;
+                        drawn += 1;
+                        self.stats.ground[1] += 1;
                     }
                     Draw::Morph(_) => skipped[0] += 1,
                     Draw::Dist | Draw::DistModel(_) | Draw::DistMorph(_) | Draw::VuDist(..) => skipped[1] += 1,

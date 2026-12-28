@@ -1648,6 +1648,8 @@ struct FxWorld<'a> {
     skill: &'a HashMap<u32, Vec<u32>>,
     /// World.contacts: the last foot contacts (in the actor's frame) and floor normals.
     contacts: &'a HashMap<u32, (Vec3, Vec3)>,
+    /// The zone's collision: the ground projections' decal faces.
+    ground: Option<&'a Ground>,
 }
 
 impl FxWorld<'_> {
@@ -1657,6 +1659,12 @@ impl FxWorld<'_> {
 }
 
 impl crate::fx::Actors for FxWorld<'_> {
+    fn decal_cell(&self, c: Vec3) -> Option<(usize, usize)> {
+        self.ground?.decal_cell(c)
+    }
+    fn decal_tris(&self, c: Vec3) -> Vec<Vec3> {
+        self.ground.map(|g| g.decal_tris(c)).unwrap_or_default()
+    }
     /// Actor+0x63c is kept relative to its actor: the step dust (attach mode 1 at point 0x34, re-read every frame)
     /// stays under the feet as the actor moves on (retail; a world point left it a stride behind).
     fn foot(&self, id: u32) -> Option<Vec3> {
@@ -2690,6 +2698,7 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
                 let p = to_world.transform_point3(at);
                 ground.is_none_or(|g| !g.sight_blocked(eye, p, (p - eye).length() - near, hint))
             };
+            w.fx_gl.draw_ground(&w.effects, &proj(far, fov));
             w.fx_gl.draw_layer(
                 &w.effects,
                 &proj(far, fov),
@@ -5034,6 +5043,7 @@ impl World {
             me: my_id,
             skill: &self.fx_skill_files,
             contacts: &self.contacts,
+            ground: self.zone.as_ref().map(|z| &z.ground),
         };
         let t1 = Instant::now();
         self.effects.tick(&f, &actors);
@@ -9925,7 +9935,7 @@ impl World {
         let k = frames.max(1) as f64;
         let [t, g, e] = self.effects.counts();
         log::info!(
-            "effects: update {:.2} ms on {} threads (workers did {:.0}% of it), draw {:.2} ms, {:.0} elements drawn (last frame: {} GL draws, {} of them sprite batches; draw ms: sort {:.2}, {} meshes {:.2}, sprites {:.2}, batch flushes {:.2}, other {:.2}), {:.0} particles, {} invisible left out, {} hidden not updated, {} far not updated, {} left out by the budget (beyond {:.0}), {} behind walls (generators on screen {}, hidden {}; last frame {} us preparing, {} rays in {} us, {} in sight from last time, a pass in {} frames), {} in the quarter-resolution layer ({} glows covering {:.1} screens; auto: {}), not drawn yet (morph, distortion, ring, flare, other) {:?}; drawn most (last frame): {}; tasks {}/{}, generators {}/{}, elements {}/{}; textures {:.1} MiB; most: {}",
+            "effects: update {:.2} ms on {} threads (workers did {:.0}% of it), draw {:.2} ms, {:.0} elements drawn (last frame: {} GL draws, {} of them sprite batches; draw ms: sort {:.2}, {} meshes {:.2}, sprites {:.2}, batch flushes {:.2}, other {:.2}), {:.0} particles, {} invisible left out, {} hidden not updated, {} far not updated, {} left out by the budget (beyond {:.0}), {} behind walls (generators on screen {}, hidden {}; last frame {} us preparing, {} rays in {} us, {} in sight from last time, a pass in {} frames), {} in the quarter-resolution layer ({} glows covering {:.1} screens; auto: {}), not drawn yet (morph, distortion, ring, flare, other) {:?}; ground projections (images, decals) {:?}; drawn most (last frame): {}; tasks {}/{}, generators {}/{}, elements {}/{}; textures {:.1} MiB; most: {}",
             up as f64 / k / 1000.0,
             self.fx_gl.stats.threads,
             self.fx_gl.stats.helped as f64 * 100.0 / self.fx_gl.stats.updated.max(1) as f64,
@@ -9958,6 +9968,7 @@ impl World {
             self.fx_gl.stats.glow_area,
             self.fx_gl.glow_auto_text(),
             self.fx_gl.stats.skipped,
+            self.fx_gl.stats.ground,
             self.fx_gl
                 .drawn_by(&self.effects, 6)
                 .into_iter()
