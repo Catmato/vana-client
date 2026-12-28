@@ -22,6 +22,7 @@ pub struct Settings {
     pub party_icons: u8,
     pub music: u8,
     pub effects: u8,
+    pub tell_sound: bool,
 }
 
 fn path(name: &str) -> PathBuf {
@@ -51,19 +52,26 @@ impl Settings {
              # its default. Keep \"end\" as the last line: without it the file counts as cut off, and the game\n\
              # uses its backup (settings.bak1.txt / settings.bak2.txt: the two last good launches' settings).\n\
              \n\
+             # -- Graphics --\n\
              # Weather effects: off, 25, 50, 60, 75, full, auto\n\
              weather_effects = {}\n\
              # Near effects at quarter resolution: on, off\n\
              near_effects_quarter_resolution = {}\n\
              # Scene resolution (percent): 100, 85, 75, 67, 50, auto67 (Auto, min 67%), auto50 (Auto, min 50%)\n\
              scene_resolution = {scene}\n\
+             \n\
+             # -- UI --\n\
              # Damage numbers: on, off\n\
              damage_numbers = {}\n\
              # Party member icons: retail, debuffs-first, debuffs-only, off\n\
              party_member_icons = {}\n\
+             \n\
+             # -- Sound --\n\
              # Music volume and sound effects volume: 0 (off) to 100\n\
              music_volume = {}\n\
              sound_effects_volume = {}\n\
+             # /tell notification sound: on, off\n\
+             tell_notification_sound = {}\n\
              \n\
              end\n",
             WEATHER[self.weather_fx as usize % WEATHER.len()],
@@ -72,6 +80,7 @@ impl Settings {
             ICONS[self.party_icons as usize % ICONS.len()],
             self.music.min(100),
             self.effects.min(100),
+            on_off(self.tell_sound),
         )
     }
 
@@ -110,6 +119,7 @@ impl Settings {
                     s.scene = SCENE.iter().find(|m| m.0 == value).ok_or_else(bad)?.1;
                 }
                 "damage_numbers" => s.damage_numbers = flag(&value).ok_or_else(bad)?,
+                "tell_notification_sound" => s.tell_sound = flag(&value).ok_or_else(bad)?,
                 "party_member_icons" => {
                     s.party_icons = ICONS.iter().position(|w| *w == value).ok_or_else(bad)? as u8;
                 }
@@ -205,6 +215,7 @@ mod tests {
             party_icons: 0,
             music: 100,
             effects: 100,
+            tell_sound: true,
         }
     }
 
@@ -218,6 +229,7 @@ mod tests {
             party_icons: 3,
             music: 25,
             effects: 0,
+            tell_sound: false,
         };
         assert_eq!(Settings::parse(&s.text(), d()), Ok(s));
     }

@@ -2883,6 +2883,8 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         event_prefetch: None,
         event_mem: Default::default(),
         settings_dirty: false,
+        tell_sound: true,
+        emote_motion: false,
     };
     // The Config menu's settings from settings.txt (vita/settings.rs; made with these defaults when missing).
     let (kept, notes) = super::settings::at_start(w.settings());
@@ -3437,6 +3439,10 @@ struct World {
     dead_plate: [u8; 4],
     /// A Config row was changed: settings.txt is written when its menu page closes.
     settings_dirty: bool,
+    /// Config > Sound: a received tell plays its tone (retail's config 0x47).
+    tell_sound: bool,
+    /// The Emotes page's Motion box: emotes go out as "/<emote> motion" (motion only).
+    emote_motion: bool,
     /// 0x0DF: (hp, mp, tp, hp%, mp%).
     vitals: Option<(u32, u32, u32, u8, u8)>,
     /// The party / alliance roster (client/party.rs: s2c 0x0C8 / 0x0DD / 0x0E2 / 0x0DF), and whether a member with
@@ -4996,6 +5002,8 @@ impl World {
             scene_pct: crate::render::SCENE_SCALE.load(std::sync::atomic::Ordering::Relaxed),
             volumes: self.audio.as_ref().map(|_| self.volumes),
             emotes: &self.emote_list,
+            emote_motion: self.emote_motion,
+            tell_sound: self.tell_sound,
             status: &if m.page == Page::Status { self.status_lines() } else { Vec::new() },
             scripts: &self.script_list,
             script_running: self.script.as_ref().map(|h| h.name.as_str()),
@@ -5217,6 +5225,14 @@ impl World {
             Item::Time(h) => {
                 self.set_time(h);
             }
+            Item::TellSound(on) => {
+                self.settings_dirty = true;
+                self.tell_sound = on;
+                log::info!("tell notification sound {}", if on { "on" } else { "off" });
+            }
+            Item::EmoteMotion(on) => {
+                self.emote_motion = on;
+            }
             Item::WeatherFx(l) => {
                 self.settings_dirty = true;
                 self.set_weather_fx(l);
@@ -5318,6 +5334,7 @@ impl World {
             party_icons: super::menu::PARTY_ICONS.load(Relaxed),
             music: self.volumes.0,
             effects: self.volumes.1,
+            tell_sound: self.tell_sound,
         }
     }
 
@@ -5329,6 +5346,7 @@ impl World {
         crate::render::effects::DAMAGE_NUMBERS.store(s.damage_numbers, Relaxed);
         super::menu::PARTY_ICONS.store(s.party_icons % 4, Relaxed);
         self.volumes = (s.music.min(100), s.effects.min(100));
+        self.tell_sound = s.tell_sound;
         if let Some(a) = self.audio.as_mut() {
             a.set_volumes(self.volumes.0 as f32 / 100.0, self.volumes.1 as f32 / 100.0);
         }
@@ -7920,7 +7938,11 @@ impl World {
         if tap(button::START) && self.menu.take().is_none() {
             self.menu = Some(Menu::new(Page::Commands));
         }
-        if self.settings_dirty && !self.menu.as_ref().is_some_and(|m| matches!(m.page, Page::Config | Page::Debug)) {
+        if self.settings_dirty
+            && !self.menu.as_ref().is_some_and(|m| {
+                matches!(m.page, Page::ConfigGraphics | Page::ConfigUi | Page::ConfigSound | Page::Debug)
+            })
+        {
             self.save_settings();
         }
         if self.menu.is_some() {
@@ -9483,6 +9505,14 @@ impl World {
     /// FUN_10127990 (client/mod.rs call_sound): a party line (log modes 5 / 0x0d) with a call tag outside quotes
     /// plays that tag's sound (the first that matches), one call at a time (FUN_100380f0's task: 120 ticks).
     fn chat_call(&mut self, line: &str, mode: u8) {
+        // A received tell's tone (client/mod.rs call_sound: SeSep "0040", config 0x47; no rumble).
+        if mode == 0x0c {
+            if self.tell_sound {
+                log::info!("tell: notification sound");
+                self.play_call(40);
+            }
+            return;
+        }
         if !matches!(mode, 5 | 0x0d) || self.call_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
             return;
         }

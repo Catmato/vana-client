@@ -50,8 +50,12 @@ pub enum Page {
     Social,
     /// Status (persona / statcom2): drawn as a panel, its rows are lines (World::status_lines, World::draw_menu).
     Status,
-    /// Config: the Vita's own settings (setting_rows: weather effects, near effects, scene resolution, volumes).
+    /// Config: the Vita's own settings, in Graphics (weather effects, near effects, scene resolution), UI (damage
+    /// numbers, party member icons) and Sound (volumes, the tell's sound).
     Config,
+    ConfigGraphics,
+    ConfigUi,
+    ConfigSound,
     /// Items (the inventory), Equipment (the 16 slots), what can go in one slot, Key Items: rows built by the world.
     Items,
     Equipment,
@@ -62,8 +66,11 @@ pub enum Page {
     KeyCat(u8),
     KeyAsk(u16),
     KeyDesc(u16),
-    /// Communication: the keyboard, lines sent before, and the emotes.
+    /// Communication: the keyboard, lines sent before, Emotes (a Motion checkbox first: "motion" = motion only),
+    /// Job Emotes.
     Communication,
+    Emotes,
+    JobEmotes,
     /// The debug menu (the main menu's first row): the keyboard, GM commands, warps, forced weather and time, settings.
     Debug,
     Recent,
@@ -103,6 +110,10 @@ pub enum Page {
 pub enum Item {
     /// Opens the keyboard.
     Type,
+    /// Config > Sound: the /tell notification sound on / off.
+    TellSound(bool),
+    /// Emotes: the Motion box (motion only).
+    EmoteMotion(bool),
     Page(Page),
     /// A line to send as if typed.
     Send(String),
@@ -240,7 +251,15 @@ pub fn usable(item: &Item) -> bool {
 
 /// The rows Config and the debug menu share: weather effects, near effects at quarter resolution, scene resolution,
 /// volumes.
+/// Every Config row (the debug menu's list).
 fn setting_rows(c: &Ctx, v: &mut Vec<(String, Item)>) {
+    graphics_rows(c, v);
+    ui_rows(v);
+    sound_rows(c, v);
+}
+
+/// Config > Graphics: weather effects, near effects, scene resolution.
+fn graphics_rows(c: &Ctx, v: &mut Vec<(String, Item)>) {
     let lvl = (c.weather_fx as usize).min(WEATHER_LEVELS.len() - 1);
     v.push((
         format!("Weather effects: {}", level_name(lvl as u8, c.weather_auto)),
@@ -261,6 +280,10 @@ fn setting_rows(c: &Ctx, v: &mut Vec<(String, Item)>) {
         ),
         Item::SceneRes(next_mode),
     ));
+}
+
+/// Config > UI: damage numbers, party member icons.
+fn ui_rows(v: &mut Vec<(String, Item)>) {
     let dmg = crate::render::effects::DAMAGE_NUMBERS.load(std::sync::atomic::Ordering::Relaxed);
     v.push((format!("Damage numbers: {}", if dmg { "On" } else { "Off" }), Item::DamageNumbers(!dmg)));
     let icons = PARTY_ICONS.load(std::sync::atomic::Ordering::Relaxed);
@@ -268,10 +291,24 @@ fn setting_rows(c: &Ctx, v: &mut Vec<(String, Item)>) {
         format!("Party member icons: {}", PARTY_ICON_NAMES[icons as usize % 4]),
         Item::PartyIcons((icons + 1) % 4),
     ));
+}
+
+/// Config > Sound: the volumes (when there is sound output) and the tell's notification sound.
+fn sound_rows(c: &Ctx, v: &mut Vec<(String, Item)>) {
     if let Some((m, e)) = c.volumes {
         v.push((format!("Music volume: {}", volume_name(m)), Item::Volume(true, next_volume(m))));
         v.push((format!("Sound effects volume: {}", volume_name(e)), Item::Volume(false, next_volume(e))));
     }
+    v.push((
+        format!("/tell notification sound: {}", if c.tell_sound { "On" } else { "Off" }),
+        Item::TellSound(!c.tell_sound),
+    ));
+}
+
+/// The checkbox rows' mark (user: "[•] Motion"). The HUD's text is Shift-JIS, which has no U+2022: its full-width
+/// black circle, and a full-width space when clear so both are as wide.
+fn checkbox(on: bool, label: &str) -> String {
+    format!("[{}] {label}", if on { "\u{25cf}" } else { "\u{3000}" })
 }
 
 /// The volume rows' steps, cycled downward from 100.
@@ -632,8 +669,11 @@ pub struct Ctx<'a> {
     pub scene_pct: u32,
     /// Music and sound effects volumes, percent (None: no sound output, the rows are left out).
     pub volumes: Option<(u8, u8)>,
-    /// The emote names (text command table), sorted.
+    /// The emote names (text command table), sorted, and the Emotes page's Motion box (motion only).
     pub emotes: &'a [String],
+    pub emote_motion: bool,
+    /// Config > Sound's /tell notification sound.
+    pub tell_sound: bool,
     /// The Status panel's lines.
     pub status: &'a [String],
     /// The scripts folder's scripts, and the one running.
@@ -654,6 +694,11 @@ impl Menu {
             Page::Social => "Main Menu  < 2/2 >",
             Page::Status => "Status",
             Page::Config => "Config",
+            Page::ConfigGraphics => "Graphics",
+            Page::ConfigUi => "UI",
+            Page::ConfigSound => "Sound",
+            Page::Emotes => "Emotes",
+            Page::JobEmotes => "Job Emotes",
             Page::Items => "Items",
             Page::Equipment => "Equipment",
             Page::EquipFor(_) => "Equip",
@@ -738,9 +783,24 @@ impl Menu {
             | Page::KeyCat(_)
             | Page::KeyAsk(_)
             | Page::KeyDesc(_) => Vec::new(),
-            Page::Config => {
+            Page::Config => vec![
+                ("Graphics".into(), Item::Page(Page::ConfigGraphics)),
+                ("UI".into(), Item::Page(Page::ConfigUi)),
+                ("Sound".into(), Item::Page(Page::ConfigSound)),
+            ],
+            Page::ConfigGraphics => {
                 let mut v = Vec::new();
-                setting_rows(c, &mut v);
+                graphics_rows(c, &mut v);
+                v
+            }
+            Page::ConfigUi => {
+                let mut v = Vec::new();
+                ui_rows(&mut v);
+                v
+            }
+            Page::ConfigSound => {
+                let mut v = Vec::new();
+                sound_rows(c, &mut v);
                 v
             }
             Page::Communication => {
@@ -748,9 +808,31 @@ impl Menu {
                 if !c.history.is_empty() {
                     v.push(("Lines sent before".into(), Item::Page(Page::Recent)));
                 }
-                v.extend(c.emotes.iter().map(|e| (format!("/{e}"), Item::Send(format!("/{e}")))));
+                v.push(("Emotes".into(), Item::Page(Page::Emotes)));
+                v.push(("Job Emotes".into(), Item::Page(Page::JobEmotes)));
                 v
             }
+            Page::Emotes => {
+                let mut v = vec![(checkbox(c.emote_motion, "Motion"), Item::EmoteMotion(!c.emote_motion))];
+                let tail = if c.emote_motion { " motion" } else { "" };
+                v.extend(
+                    c.emotes
+                        .iter()
+                        .filter(|e| e.as_str() != "jobemote")
+                        .map(|e| (format!("/{e}"), Item::Send(format!("/{e}{tail}")))),
+                );
+                v
+            }
+            // Every job (LSB drops a job emote unless the job is unlocked: jobs.unlocked, c2s 0x05D).
+            Page::JobEmotes => crate::client::items::JOBS
+                .iter()
+                .skip(1)
+                .filter(|j| !j.is_empty())
+                .map(|j| {
+                    let j = j.to_ascii_lowercase();
+                    (format!("/jobemote {j}"), Item::Send(format!("/jobemote {j}")))
+                })
+                .collect(),
             Page::Debug => {
                 let mut v = vec![("Type a line...".to_string(), Item::Type)];
                 if c.engaged {
