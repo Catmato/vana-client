@@ -183,8 +183,9 @@ pub enum Item {
     FxBudget(usize),
     /// Scene resolution (SCENE_MODE): a fixed percent, or 1000 + Auto's lowest percent.
     SceneRes(u32),
-    /// Music (true) or sound effects volume set to this percent (VOLUMES; the game's config 10 / 9).
-    Volume(bool, u8),
+    /// The music (true) or sound effects volume's slider: CROSS mutes / unmutes; while highlighted LEFT / RIGHT move it
+    /// 10%, L / R 1% (World::menu_buttons).
+    Volume(bool),
     /// Main menu rows that open what the action menu has: Magic (true) or Abilities (false) categories.
     Cats(bool),
     /// Current Time: the /clock line.
@@ -296,8 +297,9 @@ fn ui_rows(v: &mut Vec<(String, Item)>) {
 /// Config > Sound: the volumes (when there is sound output) and the tell's notification sound.
 fn sound_rows(c: &Ctx, v: &mut Vec<(String, Item)>) {
     if let Some((m, e)) = c.volumes {
-        v.push((format!("Music volume: {}", volume_name(m)), Item::Volume(true, next_volume(m))));
-        v.push((format!("Sound effects volume: {}", volume_name(e)), Item::Volume(false, next_volume(e))));
+        // Two looks for the user to choose from: bars for music, boxes for sound effects.
+        v.push((slider("Music volume", m, c.muted.0, "\u{ff5c}", "\u{3000}"), Item::Volume(true)));
+        v.push((slider("Sound effects volume", e, c.muted.1, "\u{25a0}", "\u{25a1}"), Item::Volume(false)));
     }
     v.push((
         format!("/tell notification sound: {}", if c.tell_sound { "On" } else { "Off" }),
@@ -311,17 +313,12 @@ fn checkbox(on: bool, label: &str) -> String {
     format!("[{}] {label}", if on { "\u{25cf}" } else { "\u{3000}" })
 }
 
-/// The volume rows' steps, cycled downward from 100.
-pub const VOLUMES: [u8; 5] = [100, 75, 50, 25, 0];
-
-/// The step after `now` (down, Off wrapping to 100).
-fn next_volume(now: u8) -> u8 {
-    let k = VOLUMES.iter().position(|&v| v <= now).unwrap_or(0);
-    VOLUMES[(k + 1) % VOLUMES.len()]
-}
-
-fn volume_name(v: u8) -> String {
-    if v == 0 { "Off".into() } else { format!("{v}%") }
+/// A volume row: `[` ten cells (`full` per 10%, rounded; `empty` the rest) `]`, then the percent or "Muted". Both
+/// marks are full-width Shift-JIS characters so the slider keeps its width.
+fn slider(label: &str, v: u8, muted: bool, full: &str, empty: &str) -> String {
+    let n = ((v.min(100) as usize) + 5) / 10;
+    let cells = full.repeat(n) + &empty.repeat(10 - n);
+    if muted { format!("{label} [{cells}] Muted ({v}%)") } else { format!("{label} [{cells}] {v}%") }
 }
 
 /// The weather effects levels: label, weather density (fx Effects::weather_density; negative = Auto: by weather,
@@ -669,6 +666,8 @@ pub struct Ctx<'a> {
     pub scene_pct: u32,
     /// Music and sound effects volumes, percent (None: no sound output, the rows are left out).
     pub volumes: Option<(u8, u8)>,
+    /// Music and sound effects muted (their levels kept).
+    pub muted: (bool, bool),
     /// The emote names (text command table), sorted, and the Emotes page's Motion box (motion only).
     pub emotes: &'a [String],
     pub emote_motion: bool,

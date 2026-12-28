@@ -2885,6 +2885,7 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         settings_dirty: false,
         tell_sound: true,
         emote_motion: false,
+        muted: (false, false),
     };
     // The Config menu's settings from settings.txt (vita/settings.rs; made with these defaults when missing).
     let (kept, notes) = super::settings::at_start(w.settings());
@@ -3441,6 +3442,8 @@ struct World {
     settings_dirty: bool,
     /// Config > Sound: a received tell plays its tone (retail's config 0x47).
     tell_sound: bool,
+    /// Music and sound effects muted (volumes kept).
+    muted: (bool, bool),
     /// The Emotes page's Motion box: emotes go out as "/<emote> motion" (motion only).
     emote_motion: bool,
     /// 0x0DF: (hp, mp, tp, hp%, mp%).
@@ -5001,6 +5004,7 @@ impl World {
             first_person: self.first_person,
             scene_pct: crate::render::SCENE_SCALE.load(std::sync::atomic::Ordering::Relaxed),
             volumes: self.audio.as_ref().map(|_| self.volumes),
+            muted: self.muted,
             emotes: &self.emote_list,
             emote_motion: self.emote_motion,
             tell_sound: self.tell_sound,
@@ -5031,6 +5035,26 @@ impl World {
             }
             return;
         }
+        // A highlighted volume slider: LEFT / RIGHT 10%, L / R 1% (unmuting it).
+        if let Some((_, Item::Volume(music))) = rows.get(m.cursor) {
+            let step: i32 = [(button::LEFT, -10), (button::RIGHT, 10), (button::L_TRIGGER, -1), (button::R_TRIGGER, 1)]
+                .iter()
+                .filter(|(b, _)| tap(*b))
+                .map(|b| b.1)
+                .sum();
+            if step != 0 {
+                let (v, mute) = if *music {
+                    (&mut self.volumes.0, &mut self.muted.0)
+                } else {
+                    (&mut self.volumes.1, &mut self.muted.1)
+                };
+                *v = (*v as i32 + step).clamp(0, 100) as u8;
+                *mute = false;
+                self.volumes_changed();
+                return;
+            }
+        }
+        let Some(m) = &mut self.menu else { return };
         if tap(button::LEFT) {
             m.move_cursor(-5, rows.len());
         }
@@ -5308,17 +5332,13 @@ impl World {
                 log::info!("scenery buffers {}", if on { "shared" } else { "per draw" });
             }
             // The menu stays open: the change is heard at once.
-            Item::Volume(music, v) => {
-                self.settings_dirty = true;
+            Item::Volume(music) => {
                 if music {
-                    self.volumes.0 = v;
+                    self.muted.0 = !self.muted.0;
                 } else {
-                    self.volumes.1 = v;
+                    self.muted.1 = !self.muted.1;
                 }
-                log::info!("volumes: music {}%, effects {}%", self.volumes.0, self.volumes.1);
-                if let Some(a) = self.audio.as_mut() {
-                    a.set_volumes(self.volumes.0 as f32 / 100.0, self.volumes.1 as f32 / 100.0);
-                }
+                self.volumes_changed();
             }
         }
     }
@@ -5334,6 +5354,8 @@ impl World {
             party_icons: super::menu::PARTY_ICONS.load(Relaxed),
             music: self.volumes.0,
             effects: self.volumes.1,
+            music_muted: self.muted.0,
+            effects_muted: self.muted.1,
             tell_sound: self.tell_sound,
         }
     }
@@ -5346,9 +5368,30 @@ impl World {
         crate::render::effects::DAMAGE_NUMBERS.store(s.damage_numbers, Relaxed);
         super::menu::PARTY_ICONS.store(s.party_icons % 4, Relaxed);
         self.volumes = (s.music.min(100), s.effects.min(100));
+        self.muted = (s.music_muted, s.effects_muted);
         self.tell_sound = s.tell_sound;
+        self.volumes_out();
+    }
+
+    /// A volume or mute changed in the menu: heard at once, saved when the page closes.
+    fn volumes_changed(&mut self) {
+        self.settings_dirty = true;
+        log::info!(
+            "volumes: music {}%{}, effects {}%{}",
+            self.volumes.0,
+            if self.muted.0 { " (muted)" } else { "" },
+            self.volumes.1,
+            if self.muted.1 { " (muted)" } else { "" }
+        );
+        self.volumes_out();
+    }
+
+    /// The volumes to the mixer (a muted one at 0).
+    fn volumes_out(&mut self) {
+        let out = |v: u8, m: bool| if m { 0.0 } else { v as f32 / 100.0 };
+        let (m, e) = (out(self.volumes.0, self.muted.0), out(self.volumes.1, self.muted.1));
         if let Some(a) = self.audio.as_mut() {
-            a.set_volumes(self.volumes.0 as f32 / 100.0, self.volumes.1 as f32 / 100.0);
+            a.set_volumes(m, e);
         }
     }
 

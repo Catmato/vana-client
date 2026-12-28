@@ -23,6 +23,8 @@ pub struct Settings {
     pub music: u8,
     pub effects: u8,
     pub tell_sound: bool,
+    pub music_muted: bool,
+    pub effects_muted: bool,
 }
 
 fn path(name: &str) -> PathBuf {
@@ -70,6 +72,9 @@ impl Settings {
              # Music volume and sound effects volume: 0 (off) to 100\n\
              music_volume = {}\n\
              sound_effects_volume = {}\n\
+             # Muted (the volume above kept): on, off\n\
+             music_muted = {}\n\
+             sound_effects_muted = {}\n\
              # /tell notification sound: on, off\n\
              tell_notification_sound = {}\n\
              \n\
@@ -80,6 +85,8 @@ impl Settings {
             ICONS[self.party_icons as usize % ICONS.len()],
             self.music.min(100),
             self.effects.min(100),
+            on_off(self.music_muted),
+            on_off(self.effects_muted),
             on_off(self.tell_sound),
         )
     }
@@ -120,6 +127,8 @@ impl Settings {
                 }
                 "damage_numbers" => s.damage_numbers = flag(&value).ok_or_else(bad)?,
                 "tell_notification_sound" => s.tell_sound = flag(&value).ok_or_else(bad)?,
+                "music_muted" => s.music_muted = flag(&value).ok_or_else(bad)?,
+                "sound_effects_muted" => s.effects_muted = flag(&value).ok_or_else(bad)?,
                 "party_member_icons" => {
                     s.party_icons = ICONS.iter().position(|w| *w == value).ok_or_else(bad)? as u8;
                 }
@@ -216,6 +225,8 @@ mod tests {
             music: 100,
             effects: 100,
             tell_sound: true,
+            music_muted: false,
+            effects_muted: false,
         }
     }
 
@@ -230,6 +241,8 @@ mod tests {
             music: 25,
             effects: 0,
             tell_sound: false,
+            music_muted: true,
+            effects_muted: false,
         };
         assert_eq!(Settings::parse(&s.text(), d()), Ok(s));
     }
