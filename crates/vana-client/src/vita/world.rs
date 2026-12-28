@@ -273,6 +273,9 @@ const RIDE_SKIRT: [u32; 18] = [
     39211, 39243,
 ];
 
+/// The longest a rider waits hidden for its mount and riding look (ticks; retail: 150 updates).
+const MOUNT_WAIT: f32 = 900.0;
+
 /// client/ride.rs names (FUN_100c8bb0 / FUN_100c83c0): stand chi, walk wlk, run run while riding; a mount's
 /// variant digit replaces the first letter ("6hi", "6un").
 fn ride_names(k: u8) -> crate::motion::MotionNames {
@@ -2518,6 +2521,7 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         fp_look: (0.0, 0.0),
         fp_height: 1.5,
         ride_look: None,
+        mounting: HashMap::new(),
         stats_now: false,
         spot_face: None,
         spot_label: String::new(),
@@ -3181,6 +3185,9 @@ struct World {
     /// Riding (client/ride.rs look_height, FUN_1001ee60): the rider's riding box height plus the mount's camera add;
     /// the third-person camera looks at 0.6 of it (else 1.5 above our feet). Set as we are drawn.
     ride_look: Option<f32>,
+    /// client/ride.rs Phase::Mounting (FUN_1008b460 state 0xe) per rider on a mount: ticks waited hidden, then the
+    /// load fade's progress (None while hidden).
+    mounting: HashMap<u32, (f32, Option<f32>)>,
     /// A script's `stats`: the status lines this frame, their window restarted.
     stats_now: bool,
     /// A test spot picked (vita/spots.rs): its facing, put on us when the server places us there; then its
@@ -6800,11 +6807,32 @@ impl World {
                     .map(|m| (m.id, m.look.clone(), m.motion.status, m.mount)),
             )
             .collect();
+        let ticks = dt * 60.0;
+        let mut mounted = Vec::new();
         for (id, look, status, mount) in riders {
-            if let Some((r, b)) = self.ride_keys(&look, status, mount) {
-                rides.insert(id, (self.model(&Some(r)), self.model(&Some(b))));
+            if let Some((rk, bk)) = self.ride_keys(&look, status, mount) {
+                let failed = [&rk, &bk].iter().any(|k| matches!(self.models.get(*k), Some(Slot::Failed)));
+                let (r, b) = (self.model(&Some(rk)), self.model(&Some(bk)));
+                // State 0xe on a mount: the rider waits hidden for its mount, then its load fade restarts (+0x59c =
+                // 0) and runs 32 ticks (FUN_100c63d0). Retail's wait ends after 150 updates at most; here it also
+                // waits for the riding look, which our one loader reads after the mount (5-11 s on the console), so
+                // it ends when both are in, a load fails, or after MOUNT_WAIT.
+                if status == 0x55 {
+                    let m = self.mounting.entry(id).or_insert((0.0, None));
+                    m.0 += ticks;
+                    m.1 = match m.1 {
+                        Some(a) => Some((a + ticks / 32.0).min(1.0)),
+                        None if (r.is_some() && b.is_some()) || failed || m.0 >= MOUNT_WAIT => Some(0.0),
+                        None => None,
+                    };
+                    mounted.push(id);
+                }
+                rides.insert(id, (r, b));
             }
         }
+        self.mounting.retain(|id, _| mounted.contains(id));
+        let mount_alpha: HashMap<u32, f32> =
+            self.mounting.iter().map(|(id, m)| (*id, m.1.unwrap_or(0.0))).filter(|m| m.1 < 1.0).collect();
         // Engaged PCs (status 1) play from their weapon's battle set, kept through the sheathe.
         let engaged: Vec<(u32, Option<String>)> = self
             .actors
@@ -6901,7 +6929,9 @@ impl World {
             // A riding animal (client/ride.rs, FUN_100cf210): its size info[10 + the rider's info[13]] / 100 x the
             // rider's scale.
             let scale = rider.map_or_else(|| m.ch.scale(motion.graph_size), |r| animal_scale(m, r, motion.graph_size));
-            let fade = alphas.get(&salt).copied().unwrap_or(1.0);
+            // A rider on a mount waits hidden and fades in (ride.rs hidden); ours keeps its mount with it, as our
+            // loads are slower than retail's (an empty mount stood there for seconds).
+            let fade = alphas.get(&salt).copied().unwrap_or(1.0) * mount_alpha.get(&salt).copied().unwrap_or(1.0);
             // A stub model (a home point crystal's 51, helpers' 50 / 52: a few millimetres tall) isn't drawn, but it is
             // posed (as the desktop's): its effects ride its points.
             let stub = !m.shown;
