@@ -230,8 +230,10 @@ const GP_MAX: usize = 8;
 const DIST_W: i32 = W / 2;
 const DIST_H: i32 = H / 2;
 const DIST_LEVELS: usize = 3;
-/// A CMoVuDist's scene copies at most (each a scene break); its offset is scaled by n / copies.
-const VU_COPIES: u32 = 4;
+/// A CMoVuDist's scene copies at most; its offset is scaled by n / copies. 1: each copy is a scene break costing
+/// ~2.5 ms on the console (run 315, Firaga's 17-18 VuDists: 8 extra copies a frame 26-30 fps, none 54-60, the same
+/// look under the fire), so a VuDist draws once on the frame's copy with the whole offset.
+const VU_COPIES: u32 = 1;
 
 /// FUN_10063c80 (render/effects.rs vu_dist_count): a CMoVuDist's draws each frame. N under 20 as is; from 20 up on
 /// a weather generator N x the weather density x 0.5, truncated.
@@ -757,6 +759,10 @@ pub struct EffectsGl {
     dist_copy: Option<Option<Vec<GpTarget>>>,
     /// Distortions drawn by kind (FxStats.dist_kinds), the most in a frame since the status line last took it.
     pub dist_peak: std::cell::Cell<[usize; 4]>,
+    /// The most scene copies in a frame since the status line took it, and the current copy's levels made (a copy
+    /// goes only as deep as the elements sampling it need).
+    pub dist_copy_peak: std::cell::Cell<usize>,
+    dist_have: usize,
     /// Frames updated, for HIDDEN_EVERY's stagger.
     frame: usize,
     /// By variant (0..4).
@@ -888,6 +894,8 @@ impl EffectsGl {
             gp_verts: Vec::new(),
             dist_copy: None,
             dist_peak: Default::default(),
+            dist_copy_peak: Default::default(),
+            dist_have: 0,
             batch: Vec::new(),
             el: Vec::new(),
             outs: Vec::new(),
@@ -2019,21 +2027,27 @@ impl EffectsGl {
     /// The distortions' scene copy: the scene so far into the half-size level, then halved twice more (each blit a
     /// GPU draw, in order), and the scene target bound again with the effects pass's state. False when the copy
     /// targets could not be made.
-    fn copy_scene(&mut self, fb: GLuint, sw: i32, sh: i32) -> bool {
+    /// The scene so far into the copy's levels through `upto` (each from the one above it); `fresh` starts a new
+    /// copy, else only the levels the current one lacks are made.
+    fn copy_scene(&mut self, fb: GLuint, sw: i32, sh: i32, upto: usize, fresh: bool) -> bool {
         if self.dist_copy.is_none() {
             let levels: Option<Vec<GpTarget>> =
                 (0..DIST_LEVELS).map(|l| GpTarget::sized(DIST_W >> l, DIST_H >> l, GL_MIRRORED_REPEAT)).collect();
             self.dist_copy = Some(levels);
         }
         let Some(Some(cp)) = self.dist_copy.as_ref() else { return false };
+        let from = if fresh { 0 } else { self.dist_have };
+        if from > upto {
+            return true;
+        }
         unsafe {
-            let (mut src, mut w0, mut h0) = (fb, sw, sh);
-            for (l, c) in cp.iter().enumerate() {
+            for l in from..=upto.min(cp.len() - 1) {
+                let (src, w0, h0) =
+                    if l == 0 { (fb, sw, sh) } else { (cp[l - 1].fbo, DIST_W >> (l - 1), DIST_H >> (l - 1)) };
                 let (w1, h1) = (DIST_W >> l, DIST_H >> l);
                 glBindFramebuffer(GL_READ_FRAMEBUFFER, src);
-                glBindFramebuffer(GL_DRAW_FRAMEBUFFER, c.fbo);
+                glBindFramebuffer(GL_DRAW_FRAMEBUFFER, cp[l].fbo);
                 glBlitFramebuffer(0, 0, w0, h0, 0, 0, w1, h1, GL_COLOR_BUFFER_BIT, GL_LINEAR as GLenum);
-                (src, w0, h0) = (c.fbo, w1, h1);
             }
             glBindFramebuffer(GL_FRAMEBUFFER, fb);
             glViewport(0, 0, sw, sh);
@@ -2043,6 +2057,7 @@ impl EffectsGl {
             glEnable(GL_POLYGON_OFFSET_FILL);
             glPolygonOffset(-15.0, -15.0);
         }
+        self.dist_have = upto.min(DIST_LEVELS - 1) + 1;
         true
     }
 
@@ -2967,7 +2982,7 @@ impl EffectsGl {
                     //   shifted by (off, off) in view space, sampling the scene at the unshifted points; the centre
                     //   has the element colour, the tips 0x00808080; alpha blend.
                     // - FUN_10063c80 (CMoVuDist): the same fan n times, each over a new copy holding the last (the
-                    //   shift compounds): at most VU_COPIES copies here, the offset scaled by n / copies.
+                    //   shift compounds): VU_COPIES copies here, the offset scaled by n / copies.
                     // - FUN_10043320 (DistModel): the mesh's dist ranges unshifted, each vertex sampling the copy at
                     //   the screen point of pos + (off, off, 0) (model space), plus the UV scroll; the copy's colour,
                     //   alpha k x 0x80 x sat(2 x vertex a x tf a), k 2 for mode 0x44 else 4; the element's blend.
@@ -3104,12 +3119,15 @@ impl EffectsGl {
                         }
                         for i in 0..copies {
                             // The frame's copy for the first; a VuDist's repeats copy again (holding the last).
-                            if !dist_copied || i > 0 {
-                                if !self.copy_scene(fb, sw, sh) {
+                            let fresh = !dist_copied || i > 0;
+                            if fresh || self.dist_have <= level {
+                                if !self.copy_scene(fb, sw, sh, level, fresh) {
                                     break;
                                 }
                                 dist_copied = true;
-                                self.stats.dist[0] += 1;
+                                if fresh {
+                                    self.stats.dist[0] += 1;
+                                }
                                 (set_class, zwrite, cur) = (usize::MAX, None, usize::MAX);
                             }
                             let Some(Some(cp)) = self.dist_copy.as_ref() else { break };
@@ -3163,6 +3181,7 @@ impl EffectsGl {
                 *p = (*p).max(k);
             }
             self.dist_peak.set(peak);
+            self.dist_copy_peak.set(self.dist_copy_peak.get().max(self.stats.dist[0]));
         }
         // Kept for the frame's other passes.
         self.order = items;
