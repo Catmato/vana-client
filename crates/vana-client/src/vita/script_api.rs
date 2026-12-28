@@ -242,6 +242,10 @@ fn set_setting(w: &mut World, name: &str, v: &Value) {
             "auto" => 6,
             _ => 5,
         }),
+        "damagenumbers" => {
+            crate::render::effects::DAMAGE_NUMBERS.store(on, Relaxed);
+            log::info!("damage numbers {}", if on { "on" } else { "off" });
+        }
         "nearlayer" => {
             crate::render::effects::NEAR_LAYER.store(on, Relaxed);
             log::info!("near effects at quarter resolution {}", if on { "on" } else { "off" });
@@ -351,7 +355,7 @@ fn set_setting(w: &mut World, name: &str, v: &Value) {
         "weather" => w.force_weather(text.parse().ok()),
         "time" => w.set_time(text.parse().ok()),
         _ => log::warn!(
-            "script: no setting {name:?} (weatherfx, nearlayer, glowlayer, latelayer, wallcheck, fxthreads, fxbudget, chars, arealight, overlays, scenemerge, scenery, scenescale, lamps, fxhide, firstperson, lockon, weather, time)"
+            "script: no setting {name:?} (weatherfx, nearlayer, damagenumbers, glowlayer, latelayer, wallcheck, fxthreads, fxbudget, chars, arealight, overlays, scenemerge, scenery, scenescale, lamps, fxhide, firstperson, lockon, weather, time)"
         ),
     }
 }

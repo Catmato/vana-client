@@ -144,6 +144,8 @@ pub enum Item {
     WeatherFx(u8),
     /// Effect shells round the camera drawn at quarter resolution (render::effects::NEAR_LAYER).
     NearLayer(bool),
+    /// Damage numbers over their targets (render::effects::DAMAGE_NUMBERS): the setting to change to.
+    DamageNumbers(bool),
     /// Party members' status icons (PARTY_ICONS): the setting to change to.
     PartyIcons(u8),
     /// Effects behind walls left out (render::effects::WALL_CHECK) or drawn.
@@ -259,6 +261,8 @@ fn setting_rows(c: &Ctx, v: &mut Vec<(String, Item)>) {
         ),
         Item::SceneRes(next_mode),
     ));
+    let dmg = crate::render::effects::DAMAGE_NUMBERS.load(std::sync::atomic::Ordering::Relaxed);
+    v.push((format!("Damage numbers: {}", if dmg { "On" } else { "Off" }), Item::DamageNumbers(!dmg)));
     let icons = PARTY_ICONS.load(std::sync::atomic::Ordering::Relaxed);
     v.push((
         format!("Party member icons: {}", PARTY_ICON_NAMES[icons as usize % 4]),

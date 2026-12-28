@@ -584,10 +584,17 @@ fn draw_plate(
     }
 }
 
+/// How long a file's action waits for its effect to print its lines (fx_unprinted) before they print anyway.
+const FX_PRINT_WAIT: Duration = Duration::from_secs(10);
+
+/// What spawn_plate_glyphs sends: the plate glyphs, and the damage number sheet (w, h, RGBA, glyph table).
+type PlateGlyphs = (Vec<(u8, i16, Vec<u8>)>, Option<(u32, u32, Vec<u8>, [[f32; 4]; 22])>);
+
 /// The name plate glyphs (client/plate.rs bytes 0x8e..0xb1: "font    fontshp" sprite byte - 0x20, 16 x 16 cells of
 /// "menu    ustatshd", as screens::push_name_plate draws them) read from the lobby UI file and its companions on a
 /// short-lived thread: (byte, the cell's top corner y, PLATE_GLYPH square RGBA). The files' images are dropped there.
-fn spawn_plate_glyphs(index: Arc<DatIndex>) -> Receiver<Vec<(u8, i16, Vec<u8>)>> {
+/// The damage numbers' sheet ("menu    dmgnum": its texture and glyph table) comes with them.
+fn spawn_plate_glyphs(index: Arc<DatIndex>) -> Receiver<PlateGlyphs> {
     let (tx, rx) = channel();
     let _ = std::thread::Builder::new().name("plate-glyphs".into()).stack_size(256 << 10).spawn(move || {
         super::sys::pin("plate-glyphs", 0b110);
@@ -619,8 +626,32 @@ fn spawn_plate_glyphs(index: Arc<DatIndex>) -> Receiver<Vec<(u8, i16, Vec<u8>)>>
             }
             out.push((b, top, cell));
         }
-        log::info!("name plate glyphs: {} read in {:.0?}", out.len(), t.elapsed());
-        let _ = tx.send(out);
+        // render/effects.rs dmgnum_glyphs (FUN_10120730): sprites 0..10's UV rects and sizes.
+        let dmg = ui.lib("menu    dmgnum").and_then(|lib| {
+            let tex = lib.sprites.first()?.cells.first()?.texture.as_str();
+            let img = ui.images.get(tex)?;
+            let (tw, th) = (img.width as f32, img.height as f32);
+            let mut g = [[0.0f32; 4]; 22];
+            for k in 0..11 {
+                let Some(c) = lib.sprites.get(k).and_then(|s| s.cells.first()) else { continue };
+                let (u, v) = (c.uv[0] as f32, c.uv[1] as f32);
+                g[2 * k] = [u / tw, v / th, (u + c.size[0] as f32) / tw, (v + c.size[1] as f32) / th];
+                g[2 * k + 1] = [
+                    (c.corners[1][0] - c.corners[0][0] - 1) as f32,
+                    (c.corners[2][1] - c.corners[0][1] - 1) as f32,
+                    0.0,
+                    0.0,
+                ];
+            }
+            Some((img.width, img.height, img.rgba.clone(), g))
+        });
+        log::info!(
+            "name plate glyphs: {} read in {:.0?}; damage number sheet {}",
+            out.len(),
+            t.elapsed(),
+            dmg.as_ref().map_or("missing".to_string(), |d| format!("{} x {}", d.0, d.1))
+        );
+        let _ = tx.send((out, dmg));
     });
     rx
 }
@@ -767,7 +798,7 @@ struct Anim {
 /// record's outcome (0 hit, 1 miss, 2 guard, 3 parry, 4 block) for the target's reaction.
 struct Hit {
     record: (u8, u16),
-    lines: Vec<(u16, u32, u32, [i32; 5])>,
+    lines: Vec<(u16, u32, u32, [i32; 5], Option<u8>)>,
     target: u32,
     miss: u8,
     /// The record's scale: hit distortion (bits 0..1, the reaction's strength) and knockback level (bits 2..4).
@@ -2493,6 +2524,8 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         sets: HashMap::new(),
         battle_target: None,
         held_lines: Vec::new(),
+        fx_unprinted: Vec::new(),
+        fx_prints: Vec::new(),
         reacts: Vec::new(),
         rounds: HashMap::new(),
         acts,
@@ -3096,7 +3129,13 @@ struct World {
     /// What we attack: our engage or switch, our swings' target, the server's 0x058 while engaged.
     battle_target: Option<u32>,
     /// Battle lines held for their swing's hit (combat.rs Pending: the hit tick + 4).
-    held_lines: Vec<(Instant, Vec<(u16, u32, u32, [i32; 5])>)>,
+    held_lines: Vec<(Instant, Vec<(u16, u32, u32, [i32; 5], Option<u8>)>)>,
+    /// Skill, magic, item and mob TP actions (category::by_file) whose lines and numbers wait for their effect file:
+    /// its ops 0x2b / 0x71 and the action's end print them (fx action_prints, as combat.rs print_record). Keyed by
+    /// (actor, seq) with a deadline: if no print came by then (no file, or it never played) the lines print at once.
+    fx_unprinted: Vec<(Instant, crate::net::action::Action, bool)>,
+    /// fx action_prints taken this frame: (action, record, message 0 main / 1 proc / 2 react).
+    fx_prints: Vec<(crate::net::action::Action, usize, u8)>,
     /// Hit reactions due at their swing's hit: (when, attacker, target, outcome, scale).
     reacts: Vec<(Instant, u32, u32, u8, u8)>,
     /// A melee round's hits still to swing, by attacker: when the next starts (the last swing's end) and the hits
@@ -3161,7 +3200,7 @@ struct World {
     my_sync: u8,
     /// The name plate glyphs (font fontshp, client/plate.rs bytes 0x8e..0xb1) read on a thread at start: until they
     /// are in the HUD's atlas, plates show the name only.
-    plate_glyphs: Option<std::sync::mpsc::Receiver<Vec<(u8, i16, Vec<u8>)>>>,
+    plate_glyphs: Option<std::sync::mpsc::Receiver<PlateGlyphs>>,
     /// Per glyph byte - 0x8e: its slot's top offset from the name's top (corner y), None not loaded.
     glyph_at: [Option<i16>; 36],
     /// 0x0DF: (hp, mp, tp, hp%, mp%).
@@ -4528,6 +4567,31 @@ impl World {
     /// The held battle lines whose hit has come.
     fn print_held(&mut self) {
         self.next_hits();
+        // The effects' record prints (combat.rs print_record), then waiting actions past their deadline.
+        for (a, k, which) in std::mem::take(&mut self.fx_prints) {
+            if let Some(w) = self.fx_unprinted.iter_mut().find(|w| w.1.actor == a.actor && w.1.seq == a.seq) {
+                w.2 = true;
+            }
+            self.print_record(&a, k, which);
+        }
+        let now = Instant::now();
+        let (late, rest): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.fx_unprinted).into_iter().partition(|w| w.0 <= now);
+        self.fx_unprinted = rest;
+        for (_, a, seen) in late {
+            if !seen {
+                log::info!(
+                    "action {:#x} category {}: no effect print in time, its lines print now",
+                    a.actor,
+                    a.category
+                );
+                for k in 0..a.records().len() {
+                    for which in 0..3 {
+                        self.print_record(&a, k, which);
+                    }
+                }
+            }
+        }
         let now = Instant::now();
         let (due, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.reacts).into_iter().partition(|r| r.0 <= now);
         self.reacts = rest;
@@ -4538,8 +4602,8 @@ impl World {
             std::mem::take(&mut self.held_lines).into_iter().partition(|(t, _)| *t <= now);
         self.held_lines = rest;
         for (_, lines) in due {
-            for (id, actor, target, work) in lines {
-                self.print_battle(id, actor, target, work);
+            for (id, actor, target, work, which) in lines {
+                self.print_battle(id, actor, target, work, which);
             }
         }
     }
@@ -4938,6 +5002,10 @@ impl World {
             Item::PartyIcons(n) => {
                 super::menu::PARTY_ICONS.store(n, std::sync::atomic::Ordering::Relaxed);
                 log::info!("party member icons: {}", super::menu::PARTY_ICON_NAMES[n as usize % 4]);
+            }
+            Item::DamageNumbers(on) => {
+                crate::render::effects::DAMAGE_NUMBERS.store(on, std::sync::atomic::Ordering::Relaxed);
+                log::info!("damage numbers {}", if on { "on" } else { "off" });
             }
             Item::NearLayer(on) => {
                 crate::render::effects::NEAR_LAYER.store(on, std::sync::atomic::Ordering::Relaxed);
@@ -5435,6 +5503,7 @@ impl World {
     /// reactions and knockbacks are the Vita's own (Anim, print_battle, react, knock); the rest (event cameras, door
     /// and lift moves, model spawns...) are not ported. Cleared so they do not pile up.
     fn drop_fx_outputs(&mut self) {
+        self.fx_prints.append(&mut self.effects.action_prints);
         let e = &mut self.effects;
         e.motions.clear();
         e.self_moves.clear();
@@ -9098,7 +9167,7 @@ impl World {
 
     /// 0x029 / 0x02D, printed at once (combat.rs print / render, without the queue, filters and effects).
     fn on_battle(&mut self, m: &BattleMessage) {
-        self.print_battle(m.message, m.actor, m.target, [m.data[0], m.data[1], 0, 0, 0]);
+        self.print_battle(m.message, m.actor, m.target, [m.data[0], m.data[1], 0, 0, 0], None);
     }
 
     /// 0x028, an action's results (combat.rs one_action / record_messages): each record's message, then its added
@@ -9150,14 +9219,20 @@ impl World {
                 r.bit as i32,
             ];
             let ids = [Some(r.message), r.proc.as_ref().map(|p| p.message), r.react.as_ref().map(|p| p.message)];
-            for id in ids.into_iter().flatten().filter(|&id| id != 0) {
-                lines.push((id, a.actor, target, work));
+            for (which, id) in ids.into_iter().enumerate() {
+                let Some(id) = id.filter(|&id| id != 0) else { continue };
+                lines.push((id, a.actor, target, work, Some(which as u8)));
             }
             hits.push_back(Hit { record: (r.kind, r.animation), lines, target, miss: r.miss, scale: r.scale });
         }
         if a.category != crate::net::action::category::BASIC_ATTACK {
-            for (id, actor, target, work) in hits.into_iter().flat_map(|h| h.lines) {
-                self.print_battle(id, actor, target, work);
+            // A file's action prints from its effect (retail: the lines and numbers as its hit plays out).
+            if crate::net::action::category::by_file(a.category) {
+                self.fx_unprinted.push((Instant::now() + FX_PRINT_WAIT, a.clone(), false));
+            } else {
+                for (id, actor, target, work, which) in hits.into_iter().flat_map(|h| h.lines) {
+                    self.print_battle(id, actor, target, work, which);
+                }
             }
             self.act_step("lines", t0);
             // The action's schedulers in the effects (fx/tasks.rs on_action): its sounds and particles.
@@ -9170,8 +9245,8 @@ impl World {
         }
         // A new round prints what is left of the last one at once (combat.rs on_action).
         if let Some((_, rest)) = self.rounds.remove(&a.actor) {
-            for (id, actor, target, work) in rest.into_iter().flat_map(|h| h.lines) {
-                self.print_battle(id, actor, target, work);
+            for (id, actor, target, work, which) in rest.into_iter().flat_map(|h| h.lines) {
+                self.print_battle(id, actor, target, work, which);
             }
         }
         // A melee round: a swing per hit, each after the last ends, its lines at its hit (combat.rs one_action).
@@ -9234,8 +9309,8 @@ impl World {
                 len
             }
             None => {
-                for (id, actor, target, work) in hit.lines {
-                    self.print_battle(id, actor, target, work);
+                for (id, actor, target, work, which) in hit.lines {
+                    self.print_battle(id, actor, target, work, which);
                 }
                 self.react(actor, hit.target, hit.miss, hit.scale);
                 0
@@ -9505,9 +9580,31 @@ impl World {
         }
     }
 
+    /// combat.rs print_record: message `which` (0 main, 1 proc, 2 react) of record `k`.
+    fn print_record(&mut self, a: &crate::net::action::Action, k: usize, which: u8) {
+        let Some((target, r)) = a.records().get(k).map(|(id, r)| (*id, (*r).clone())) else { return };
+        let work = [
+            a.arg as i32,
+            r.value as i32,
+            r.proc.as_ref().map_or(0, |p| p.value as i32),
+            r.react.as_ref().map_or(0, |p| p.value as i32),
+            r.bit as i32,
+        ];
+        let id = match which {
+            0 => Some(r.message),
+            1 => r.proc.as_ref().map(|p| p.message),
+            _ => r.react.as_ref().map(|p| p.message),
+        };
+        if let Some(id) = id.filter(|&id| id != 0) {
+            self.print_battle(id, a.actor, target, work, Some(which));
+        }
+    }
+
     /// A battle message (combat.rs print / render): hidden for its relation or by the default Chat Filters, else its
-    /// lines in its mode's colour.
-    fn print_battle(&mut self, id: u16, actor: u32, target: u32, work: [i32; 5]) {
+    /// lines in its mode's colour. A record's message (`which`: main 0, proc 1, react 2) also puts up its damage
+    /// number (combat.rs damage_number) while Config "Damage numbers" is on (retail's screen mode 0x13 = 1: the
+    /// number and the line; off = 0, the line alone).
+    fn print_battle(&mut self, id: u16, actor: u32, target: u32, work: [i32; 5], which: Option<u8>) {
         let Some(bt) = &self.battle else { return };
         let rel = self.relation(actor, target);
         let mode = bt.mode(id, rel);
@@ -9515,6 +9612,22 @@ impl World {
             log::info!("battle message {id} ({actor:#x} -> {target:#x}) not shown: mode {mode:#x}");
             return;
         }
+        // FUN_1009e090: the number needs its caster and target to exist still.
+        let here = |id: u32| id == self.my_id() || self.actors.contains_key(&id);
+        if let Some(which) = which
+            && crate::render::effects::DAMAGE_NUMBERS.load(std::sync::atomic::Ordering::Relaxed)
+            && here(actor)
+            && here(target)
+        {
+            let kind = bt.screen_kind(id);
+            if kind != 0 {
+                let [b, g, r, _] = bt.colour_in(mode, &self.cfg);
+                let rgb = u32::from_le_bytes([b, g, r, 0]);
+                let (a1, a2) = if which == 2 { (target, actor) } else { (actor, target) };
+                self.effects.on_damage_number(kind, a1, a2, work[1 + which.min(2) as usize], rgb);
+            }
+        }
+        let Some(bt) = &self.battle else { return };
         let ctx = Ctx { actor: self.who(actor), target: self.who(target), work, ..self.ctx() };
         let Some(line) = bt.expand(id, &ctx) else {
             log::info!("battle message {id} has no text");
@@ -9583,7 +9696,10 @@ impl World {
         let Some(mut hud) = self.hud.take() else { return };
         if let Some(rx) = &self.plate_glyphs {
             match rx.try_recv() {
-                Ok(glyphs) => {
+                Ok((glyphs, dmg)) => {
+                    if let Some((w, h, px, g)) = dmg {
+                        self.fx_gl.set_dmgnum(w, h, &px, g);
+                    }
                     for (b, top, px) in glyphs {
                         let slot = (b - 0x8e) as usize;
                         hud.set_glyph(slot, &px);
@@ -10178,7 +10294,7 @@ impl World {
         let k = frames.max(1) as f64;
         let [t, g, e] = self.effects.counts();
         log::info!(
-            "effects: update {:.2} ms on {} threads (workers did {:.0}% of it), draw {:.2} ms, {:.0} elements drawn (last frame: {} GL draws, {} of them sprite batches; draw ms: sort {:.2}, {} meshes {:.2}, sprites {:.2}, batch flushes {:.2}, other {:.2}), {:.0} particles, {} invisible left out, {} hidden not updated, {} far not updated, {} left out by the budget (beyond {:.0}), {} behind walls (generators on screen {}, hidden {}; last frame {} us preparing, {} rays in {} us, {} in sight from last time, a pass in {} frames), {} in the quarter-resolution layer ({} glows covering {:.1} screens; auto: {}), not drawn yet (morph, distortion, ring, flare, other) {:?} ({}); ground projections (images, decals) {:?}; morphs {} (most in a frame since the last line {}); rings {} (most {}); flares {} ({} sight lines in {} us); distortions (scene copies, drawn, waiting for the depth) {:?} by copy level {:?} most in a frame since the last line by kind (dist, vudist, distmodel, distring, distmorph) {:?}, scene copies {}; drawn most (last frame): {}; tasks {}/{}, generators {}/{}, elements {}/{}; textures {:.1} MiB; most: {}",
+            "effects: update {:.2} ms on {} threads (workers did {:.0}% of it), draw {:.2} ms, {:.0} elements drawn (last frame: {} GL draws, {} of them sprite batches; draw ms: sort {:.2}, {} meshes {:.2}, sprites {:.2}, batch flushes {:.2}, other {:.2}), {:.0} particles, {} invisible left out, {} hidden not updated, {} far not updated, {} left out by the budget (beyond {:.0}), {} behind walls (generators on screen {}, hidden {}; last frame {} us preparing, {} rays in {} us, {} in sight from last time, a pass in {} frames), {} in the quarter-resolution layer ({} glows covering {:.1} screens; auto: {}), not drawn yet (morph, distortion, ring, flare, other) {:?} ({}); ground projections (images, decals) {:?}; morphs {} (most in a frame since the last line {}); rings {} (most {}); flares {} ({} sight lines in {} us); damage numbers {}; distortions (scene copies, drawn, waiting for the depth) {:?} by copy level {:?} most in a frame since the last line by kind (dist, vudist, distmodel, distring, distmorph) {:?}, scene copies {}; drawn most (last frame): {}; tasks {}/{}, generators {}/{}, elements {}/{}; textures {:.1} MiB; most: {}",
             up as f64 / k / 1000.0,
             self.fx_gl.stats.threads,
             self.fx_gl.stats.helped as f64 * 100.0 / self.fx_gl.stats.updated.max(1) as f64,
@@ -10225,6 +10341,7 @@ impl World {
             self.fx_gl.stats.flares,
             self.fx_gl.flare_rays.0,
             self.fx_gl.flare_rays.1,
+            self.fx_gl.stats.damage_numbers,
             self.fx_gl.stats.dist,
             self.fx_gl.stats.dist_levels,
             self.fx_gl.dist_peak.take(),

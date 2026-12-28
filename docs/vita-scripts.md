@@ -93,7 +93,7 @@ coroutine, so it may sleep.
 | Name | Values |
 |---|---|
 | `weatherfx` | `"off"`, 25, 50, 60, 75, `"on"`, `"auto"` |
-| `nearlayer`, `glowlayer`, `wallcheck`, `firstperson`, `lockon`, `lamps` | true / false (`lockon`: the camera locked on the target, as R3); `glowlayer` also takes `auto` (the default: frame times decide). The weather is always drawn at quarter resolution in fog, rain, dust, wind, snow and thunder weathers (no setting) |
+| `nearlayer`, `damagenumbers`, `glowlayer`, `wallcheck`, `firstperson`, `lockon`, `lamps` | true / false (`lockon`: the camera locked on the target, as R3); `glowlayer` also takes `auto` (the default: frame times decide). The weather is always drawn at quarter resolution in fog, rain, dust, wind, snow and thunder weathers (no setting) |
 | `fxthreads` | 1 / 3 |
 | `fxbudget` | an element count, 0 for none |
 | `chars` | a character count, 0 for all |

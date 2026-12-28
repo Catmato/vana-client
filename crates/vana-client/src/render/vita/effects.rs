@@ -304,7 +304,9 @@ const DIST: usize = BATCHED + 3;
 /// Lens flares and their glare (effects.wgsl variant 5: colour 2 x diffuse x texture, alpha diffuse x texture x
 /// TFACTOR x 2), drawn in clip space (its projection uniform set to the identity for the draw).
 const FLARE: usize = BATCHED + 4;
-const PROGS: usize = BATCHED + 5;
+/// Damage numbers (effects.wgsl variant 10: fs's last branch, no fog), drawn in clip space as the flares.
+const DAMV: usize = BATCHED + 5;
+const PROGS: usize = BATCHED + 6;
 /// A flare's visibility: 3 x 3 sight lines toward points around its light (+- 2/3 of retail's W/32 x H/32 box),
 /// one a frame each FLARE_EVERY frames in turn, against the zone's collision (retail counts 8 x 8 sky pixels of
 /// the scene's depth there: the Vita can't read its depth back cheaply), at most FLARE_REACH long.
@@ -360,6 +362,8 @@ unsafe impl Sync for Bufs {}
 /// swap 36-45 ms) is `flt0` .. `flt6`: meshes that follow the camera, 12-40 units round it, three over the whole
 /// screen and two over 60-70% (emulator run 204): five full-screen blends a frame. See EffectsGl::near_shell.
 pub static NEAR_LAYER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+/// Damage numbers over their targets (retail's own Config option; Config "Damage numbers", script `damagenumbers`).
+pub static DAMAGE_NUMBERS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Big glows at quarter resolution (script `test.set("glowlayer", "off")` to compare): a zone effect mesh that adds
 /// or blends by alpha, writes no depth and covers much of the screen goes to the layer when nothing solid lies between
@@ -565,6 +569,8 @@ impl Prog {
             9
         } else if index == FLARE as u32 {
             15
+        } else if index == DAMV as u32 {
+            10
         } else {
             index
         };
@@ -719,6 +725,7 @@ pub struct FxStats {
     pub morphs: usize,
     pub rings: usize,
     pub flares: usize,
+    pub damage_numbers: usize,
     /// Distortions this frame: scene copies made, CMoDist fans drawn, left out (the scene's depth not kept yet).
     pub dist: [usize; 3],
     /// Fans drawn from each copy level (half, quarter, eighth size) this frame.
@@ -788,6 +795,7 @@ impl FxStats {
         self.morphs = 0;
         self.rings = 0;
         self.flares = 0;
+        self.damage_numbers = 0;
     }
 }
 
@@ -810,6 +818,9 @@ pub struct EffectsGl {
     flare_seen: HashMap<u32, FlareSeen>,
     flare_out: HashMap<usize, [f32; 3]>,
     flare_tick: u32,
+    /// "menu    dmgnum" (its glyphs '0'..'9', ':'): the GL texture and each glyph's UV rect + (width, height) in
+    /// units (render/effects.rs dmgnum_glyphs), once the lobby UI file is read.
+    dmgnum: Option<(GLuint, [[f32; 4]; 22])>,
     /// The flares' sight lines this frame: rays, us.
     pub flare_rays: (u32, u32),
     gp_verts: Vec<V>,
@@ -956,6 +967,7 @@ impl EffectsGl {
             flare_seen: HashMap::new(),
             flare_out: HashMap::new(),
             flare_tick: 0,
+            dmgnum: None,
             flare_rays: (0, 0),
             gp_verts: Vec::new(),
             dist_copy: None,
@@ -1044,7 +1056,7 @@ impl EffectsGl {
                 continue;
             }
             let kind = match c.draw {
-                Draw::DamValue => "damage number",
+                Draw::DamValue if !DAMAGE_NUMBERS.load(std::sync::atomic::Ordering::Relaxed) => "damage number (off)",
                 _ => continue,
             };
             let name = fx.insts.get(c.inst).and_then(|x| x.as_ref()).map_or([b'?'; 4], |x| x.name);
@@ -2096,6 +2108,31 @@ impl EffectsGl {
     /// The distortions' scene copy: the scene so far into the half-size level, then halved twice more (each blit a
     /// GPU draw, in order), and the scene target bound again with the effects pass's state. False when the copy
     /// targets could not be made.
+    /// The damage number glyph sheet (RGBA, w x h) and its glyph table.
+    pub fn set_dmgnum(&mut self, w: u32, h: u32, rgba: &[u8], glyphs: [[f32; 4]; 22]) {
+        let mut t = 0;
+        unsafe {
+            glGenTextures(1, &mut t);
+            glBindTexture(GL_TEXTURE_2D, t);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glTexImage2D(
+                GL_TEXTURE_2D,
+                0,
+                GL_RGBA as GLint,
+                w as GLsizei,
+                h as GLsizei,
+                0,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                rgba.as_ptr().cast(),
+            );
+        }
+        self.dmgnum = Some((t, glyphs));
+    }
+
     /// FUN_1006b350's visibility count, here by sight lines (FLARE_EVERY / FLARE_REACH): each shown flare's light
     /// (its parent's translation as a direction from the eye x 65535, else its own position) projected to the screen
     /// (W x H, 1 / |w|), and vis = 4 x 64 x (lines reaching the sky) / 9. Run after `update`.
@@ -3564,6 +3601,104 @@ impl EffectsGl {
                         self.stats.flares += 1;
                     }
                     Draw::Sprite(_) => skipped[3] += 1,
+                    // DamValueProg (FUN_10041af0 / FUN_10041c20, effects.wgsl vs_damv): the number's glyphs as
+                    // screen quads centred on the element's view origin pulled 1 unit toward the camera, each
+                    // [x, x + w] x [-h / 2, h / 2] units of (W, H) x scale x 0.00234375 px, shrinking with distance
+                    // (the name plate's rule, FUN_100830c0); diffuse = the element colour, the message colour where
+                    // that is grey 0x808080. Depth tested, no depth write.
+                    Draw::DamValue if !in_layer && DAMAGE_NUMBERS.load(std::sync::atomic::Ordering::Relaxed) => {
+                        let Some((dtex, glyphs)) = self.dmgnum else { continue };
+                        let info = self.el[eb + w::GLARE];
+                        let n = (info >> 24).min(16) as usize;
+                        let vo = Vec3::new(out[12], out[13], out[14]);
+                        let dist = -vo.z;
+                        if n == 0 || dist < 1.0 {
+                            continue;
+                        }
+                        let zi = (4096.0 * 65535.0 / (65535.0 - 0.1) * (1.0 - 0.1 / dist)) as i32;
+                        if zi > 4100 {
+                            continue;
+                        }
+                        let scale = if zi >= 4020 { (4100 - zi) as f32 / 80.0 } else { 1.0 };
+                        let (sw_, sh_) = (W as f32, H as f32);
+                        let (hw, hh) = ((sw_ / 2.0).floor(), (sh_ / 2.0).floor());
+                        let (kx, ky) = (sw_ * scale * 0.00234375, sh_ * scale * 0.00234375);
+                        let c = *proj * (vo + Vec3::Z).extend(1.0);
+                        if c.w <= 0.0 {
+                            continue;
+                        }
+                        let zn = (c.z / c.w).min(0.999999);
+                        if !(-1.0..1.0).contains(&zn) {
+                            continue;
+                        }
+                        let px = (c.x / c.w + 1.0) * hw - 0.5;
+                        let py = (1.0 - c.y / c.w) * hh - 0.5;
+                        let glyph = |q: usize| {
+                            let word = self.el[eb + w::MORPH_W + q / 8];
+                            (((word >> (4 * (q % 8))) & 0xf) as usize).min(10)
+                        };
+                        let total: i32 = (0..n).map(|q| glyphs[2 * glyph(q) + 1][0] as i32).sum();
+                        let tf = [out[16], out[17], out[18], out[19]];
+                        let grey = tf[..3].iter().all(|&v| (v * 255.0).round() == 128.0);
+                        let rgb = if grey {
+                            [(info >> 16) as u8, (info >> 8) as u8, info as u8]
+                        } else {
+                            [(tf[0] * 255.0) as u8, (tf[1] * 255.0) as u8, (tf[2] * 255.0) as u8]
+                        };
+                        let rgba = [rgb[0], rgb[1], rgb[2], (tf[3] * 255.0).round().clamp(0.0, 255.0) as u8];
+                        self.gp_verts.clear();
+                        let mut x0 = 0i32;
+                        for q in 0..n {
+                            let id = glyph(q);
+                            let (gw, gh) = (glyphs[2 * id + 1][0] as i32, glyphs[2 * id + 1][1] as i32);
+                            let r = glyphs[2 * id];
+                            let x = -(total / 2) + x0;
+                            x0 += gw;
+                            for corner in [0u32, 1, 2, 2, 1, 3] {
+                                let (right, bottom) = (corner & 1 != 0, corner >= 2);
+                                let ux = if right { x + gw } else { x } as f32;
+                                let uy = if bottom { gh / 2 } else { -(gh / 2) } as f32;
+                                let (sx, sy) = (px + ux * kx, py + uy * ky);
+                                self.gp_verts.push(V {
+                                    pos: [(sx + 0.5) / hw - 1.0, 1.0 - (sy + 0.5) / hh, zn],
+                                    normal: [0.0; 3],
+                                    rgba,
+                                    uv: [if right { r[2] } else { r[0] }, if bottom { r[3] } else { r[1] }],
+                                });
+                            }
+                        }
+                        class = blend_class(mode, false).unwrap_or(class);
+                        if set_class != class {
+                            set_blend(class, in_layer);
+                            set_class = class;
+                        }
+                        if zwrite != Some(false) {
+                            unsafe { glDepthMask(GL_FALSE) };
+                            zwrite = Some(false);
+                        }
+                        u.mv = Mat4::IDENTITY.to_cols_array();
+                        u.uv = [0.0; 2];
+                        u.tf = tf;
+                        u.zfix = [0.0; 4];
+                        u.sw = [0.0, (flags & 0x1000_0000 != 0) as u32 as f32, (mode == 0x40) as u32 as f32];
+                        self.prep(DAMV, &mut cur, &u, &mut last_u);
+                        let base = self.gp_verts.as_ptr().cast::<u8>();
+                        let st = std::mem::size_of::<V>() as GLsizei;
+                        let id = Mat4::IDENTITY.to_cols_array();
+                        unsafe {
+                            glUniformMatrix4fv(self.progs[DAMV].u_proj, 1, GL_FALSE, id.as_ptr());
+                            glBindBuffer(GL_ARRAY_BUFFER, 0);
+                            glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, st, base.cast());
+                            glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, st, base.add(24).cast());
+                            glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, st, base.add(28).cast());
+                            glBindTexture(GL_TEXTURE_2D, dtex);
+                            glDrawArrays(GL_TRIANGLES, 0, self.gp_verts.len() as i32);
+                        }
+                        last_u[DAMV] = None;
+                        draws += 1;
+                        drawn += 1;
+                        self.stats.damage_numbers += 1;
+                    }
                     _ => skipped[4] += 1,
                 }
             }
