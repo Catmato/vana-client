@@ -1390,14 +1390,26 @@ impl Anim {
         let mut motions: Vec<dat::sched::Motion> = dat::sched::plan(&data, &[]).motions;
         // An emote's scheduler reaches its motions through op 0x03 calls into the file's own (a job emote's `em01` ->
         // `blm0` -> `motb`'s `jb4?`), each at its op's time.
+        // A name can come twice in one file (the SMN / BLU emote file: a `cst0`, `kil0` and `tgt0` in each job's
+        // folder, SMN's `cst0` holding the summoning motions); retail looks from the caller's folder out (FUN_10071310,
+        // fx Library::find), and a folder's schedulers lie together, so the same name nearest the caller is taken.
         if kind == OnceKind::Emote {
-            let mut calls = vec![(data.clone(), 0u32, 0u8)];
-            while let Some((d, at, depth)) = calls.pop() {
+            let list: Vec<(&str, &Vec<u8>)> = m.schedulers(Some(set)).map(|(n, d)| (n.as_str(), d)).collect();
+            let near = |n: &str, from: usize| {
+                list.iter()
+                    .enumerate()
+                    .filter(|(_, (s, _))| *s == n)
+                    .min_by_key(|(i, _)| i.abs_diff(from))
+                    .map(|(i, (_, d))| (i, (*d).clone()))
+            };
+            let Some(top) = list.iter().position(|(s, _)| *s == name) else { return 0 };
+            let mut calls = vec![(data.clone(), top, 0u32, 0u8)];
+            while let Some((d, from, at, depth)) = calls.pop() {
                 let mut t = at;
                 for op in dat::sched::ops(&d) {
                     if op.code == 0x03
                         && depth < 4
-                        && let Some(sub) = op.name().and_then(|n| find(n))
+                        && let Some((i, sub)) = op.name().and_then(|n| near(n, from))
                     {
                         let base = t;
                         motions.extend(
@@ -1406,7 +1418,7 @@ impl Anim {
                                 .into_iter()
                                 .map(|x| dat::sched::Motion { at: x.at + base, ..x }),
                         );
-                        calls.push((sub, base, depth + 1));
+                        calls.push((sub, i, base, depth + 1));
                     }
                     t += op.wait as u32;
                 }
