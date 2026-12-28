@@ -147,6 +147,8 @@ const SEND_GAP: Duration = Duration::from_millis(1000);
 mod script_api;
 #[path = "shop.rs"]
 mod shop;
+#[path = "synth.rs"]
+mod synth;
 #[path = "trade.rs"]
 mod trade;
 
@@ -2953,6 +2955,7 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         vol_repeat: None,
         trade: Default::default(),
         shop: None,
+        synth: Default::default(),
     };
     // The Config menu's settings from settings.txt (vita/settings.rs; made with these defaults when missing).
     let (kept, notes) = super::settings::at_start(w.settings());
@@ -3517,6 +3520,8 @@ struct World {
     trade: trade::Trade,
     /// The open NPC shop (vita/shop.rs).
     shop: Option<shop::Shop>,
+    /// Synthesis: the window's crystal and slots, the request, the animations (vita/synth.rs).
+    synth: synth::Synth,
     /// The Emotes page's Motion box: emotes go out as "/<emote> motion" (motion only).
     emote_motion: bool,
     /// 0x0DF: (hp, mp, tp, hp%, mp%).
@@ -4423,6 +4428,9 @@ impl World {
             NetEvent::Emote { caster, target, emote, param, mode } => self.on_emote(caster, target, emote, param, mode),
             NetEvent::TradeRequest { id, index } => self.on_trade_request(id, index),
             NetEvent::ShopOpen { count } => self.on_shop_open(count),
+            NetEvent::SynthResult(a) => self.on_synth_result(a),
+            NetEvent::SynthOthers(a) => self.on_synth_others(a),
+            NetEvent::SynthEffect { id, effect, kind, timer, .. } => self.on_synth_effect(id, effect, kind, timer),
             NetEvent::ShopList { last, entries } => self.on_shop_list(last, &entries),
             NetEvent::ShopBuy { index, count } => self.on_shop_buy(index, count),
             NetEvent::ShopSell { price, slot, kind, count } => self.on_shop_sell(price, slot, kind, count),
@@ -5101,6 +5109,7 @@ impl World {
             | Page::Invite { .. } => return self.party_rows(m.page),
             Page::Trade | Page::TradePick(_) | Page::TradeCount(..) => return self.trade_rows(m.page),
             Page::Shop | Page::ShopBuy | Page::ShopSell | Page::ShopCount(..) => return self.shop_rows(m.page),
+            p if p.is_synth() => return self.synth_rows(p),
             _ => {}
         }
         m.items(&menu::Ctx {
@@ -5157,6 +5166,17 @@ impl World {
             return;
         }
         // The shop / trade count pages: LEFT / RIGHT 1, L / R 10 (held, they repeat; user).
+        if let Page::SynthCount(..) = m.page {
+            let step: i32 = [(button::LEFT, -1), (button::RIGHT, 1), (button::L_TRIGGER, -10), (button::R_TRIGGER, 10)]
+                .iter()
+                .filter(|(b, _)| tap(*b) || repeat & *b != 0)
+                .map(|b| b.1)
+                .sum();
+            if step != 0 {
+                self.synth_count_step(step);
+                return;
+            }
+        }
         if let Page::ShopCount(sell, idx) = m.page {
             let step: i32 = [(button::LEFT, -1), (button::RIGHT, 1), (button::L_TRIGGER, -10), (button::R_TRIGGER, 10)]
                 .iter()
@@ -5244,6 +5264,12 @@ impl World {
             | Item::TradeNo
             | Item::TradeCountOk => self.trade_pick(item),
             Item::ShopRow(..) | Item::ShopNo | Item::ShopCountOk => self.shop_pick(item),
+            Item::SynthCrystalPick(_)
+            | Item::SynthSlot(_)
+            | Item::SynthPut(..)
+            | Item::SynthCountOk
+            | Item::SynthGo
+            | Item::SynthNo => self.synth_pick(item),
             Item::Page(p) => {
                 m.open(p);
                 if p == Page::Scripts {
@@ -6629,7 +6655,8 @@ impl World {
                 Page::ShopCount(true, i) => Some((0, i)),
                 _ => None,
             },
-            Item::ShopRow(true, i) => Some((0, i)),
+            Item::ShopRow(true, i) | Item::SynthCrystalPick(i) | Item::SynthPut(_, i) => Some((0, i)),
+            Item::SynthSlot(k) => Some(self.synth_slot_inv(k)?),
             Item::UseItem(c, i) | Item::Describe(c, i) | Item::Page(Page::ItemSub(c, i)) => Some((c, i)),
             Item::Equip(_, c, i) if i != 0 => Some((c, i)),
             Item::Page(Page::EquipFor(k)) => self.equip[k as usize],
@@ -7052,10 +7079,15 @@ impl World {
         let worn = self.equip.contains(&Some((c, i)));
         let usable = self.item_usable(c, i);
         let free = !self.inv_locks.contains_key(&(c, i)) && !worn;
-        let mut v = vec![
-            ("Use".into(), if usable { Item::UseItem(c, i) } else { Item::Off }),
-            ("Drop".into(), if free { Item::DropItem(c, i) } else { Item::Off }),
-        ];
+        // A crystal's Use opens the synthesis window with it (retail).
+        let crystal = c == 0 && self.item_rec(id).is_some_and(|r| r.item_type == 8);
+        let use_item = match () {
+            _ if crystal => Item::SynthCrystalPick(i),
+            _ if usable => Item::UseItem(c, i),
+            _ => Item::Off,
+        };
+        let mut v =
+            vec![("Use".into(), use_item), ("Drop".into(), if free { Item::DropItem(c, i) } else { Item::Off })];
         // Equipment can be put on or taken off from here too (ours, not retail's; user: last row). Worn: Unequip
         // (its slot emptied). Else Equip, greyed when not for our main job / level / race, or in a container we
         // don't wear from.
@@ -8408,6 +8440,7 @@ impl World {
         }
         self.trade_update();
         self.shop_update();
+        self.synth_update();
         if self.settings_dirty
             && !self.menu.as_ref().is_some_and(|m| {
                 matches!(m.page, Page::ConfigGraphics | Page::ConfigUi | Page::ConfigSound | Page::Debug)

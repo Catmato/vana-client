@@ -55,6 +55,12 @@ pub enum Page {
     ShopBuy,
     ShopSell,
     ShopCount(bool, u8),
+    /// Synthesis (vita/synth.rs): our crystals, the window (crystal + 8 slots), slot k's inventory, how many of a
+    /// stack (slot, inventory slot).
+    SynthCrystal,
+    Synth,
+    SynthPick(u8),
+    SynthCount(u8, u8),
     /// Retail's main menu (START): page 1 the commands, page 2 the rest (FUN_10140400 / FUN_1014e7b0's children).
     Commands,
     Social,
@@ -140,6 +146,14 @@ pub enum Item {
     ShopRow(bool, u8),
     ShopNo,
     ShopCountOk,
+    /// Synthesis rows: a crystal (inventory slot), a material slot, an inventory slot for slot k, the count page's
+    /// row, Synthesize, a greyed one.
+    SynthCrystalPick(u8),
+    SynthSlot(u8),
+    SynthPut(u8, u8),
+    SynthCountOk,
+    SynthGo,
+    SynthNo,
     /// Opens the keyboard.
     Type,
     /// Config > Sound: the /tell notification sound on / off.
@@ -290,7 +304,7 @@ pub const SOCIAL: [&str; 12] = [
 
 /// Whether a row can be picked (the greyed rows are not).
 pub fn usable(item: &Item) -> bool {
-    !matches!(item, Item::NotYet(_) | Item::Line | Item::TradeNo | Item::Off | Item::ShopNo)
+    !matches!(item, Item::NotYet(_) | Item::Line | Item::TradeNo | Item::Off | Item::ShopNo | Item::SynthNo)
 }
 
 /// The rows Config and the debug menu share: weather effects, near effects at quarter resolution, scene resolution,
@@ -731,6 +745,10 @@ impl Page {
         matches!(self, Page::Trade | Page::TradePick(_) | Page::TradeCount(..))
     }
 
+    pub fn is_synth(&self) -> bool {
+        matches!(self, Page::SynthCrystal | Page::Synth | Page::SynthPick(_) | Page::SynthCount(..))
+    }
+
     pub fn is_shop(&self) -> bool {
         matches!(self, Page::Shop | Page::ShopBuy | Page::ShopSell | Page::ShopCount(..))
     }
@@ -739,6 +757,11 @@ impl Page {
 impl Menu {
     pub fn new(page: Page) -> Menu {
         Menu { page, cursor: 0, back: Vec::new() }
+    }
+
+    /// Page `p` is one we came through.
+    pub fn came_from(&self, p: Page) -> bool {
+        self.back.iter().any(|b| b.0 == p)
     }
 
     pub fn title(&self) -> &'static str {
@@ -754,6 +777,10 @@ impl Menu {
             Page::ShopBuy => "Buy",
             Page::ShopSell => "Sell",
             Page::ShopCount(..) => "How many?",
+            Page::SynthCrystal => "Synthesis: choose a crystal",
+            Page::Synth => "Synthesis",
+            Page::SynthPick(_) => "Synthesis: choose a material",
+            Page::SynthCount(..) => "Synthesis: how many?",
             Page::ConfigGraphics => "Graphics",
             Page::ConfigUi => "UI",
             Page::ConfigSound => "Sound",
@@ -810,6 +837,7 @@ impl Menu {
                         4 => Item::Cats(false),
                         5 => Item::Page(Page::Party),
                         6 => Item::Trade,
+                        9 => Item::Page(Page::SynthCrystal),
                         _ => Item::NotYet(name),
                     };
                     v.push((name.into(), item));
@@ -841,6 +869,10 @@ impl Menu {
             | Page::ShopBuy
             | Page::ShopSell
             | Page::ShopCount(..)
+            | Page::SynthCrystal
+            | Page::Synth
+            | Page::SynthPick(_)
+            | Page::SynthCount(..)
             | Page::Party
             | Page::PartyKick
             | Page::PartyLeader
