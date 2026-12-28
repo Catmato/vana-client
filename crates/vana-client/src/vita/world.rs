@@ -521,7 +521,7 @@ fn draw_plate(
     if glyphs.iter().any(|g| matches!(g, G::Icon(c) if slot(*c).is_none_or(|s| glyph_at[s].is_none()))) {
         glyphs.clear();
     }
-    const GW: f32 = 15.0;
+    const GW: f32 = 15.0 * PLATE_SCALE;
     let space = hud.say_width(" ");
     let mut total = 0.0f32;
     let mut sizes = Vec::with_capacity(glyphs.len());
@@ -553,7 +553,11 @@ fn draw_plate(
     }
     // The name in fontshp's letters (each advancing its full width), else the chat font until they are read.
     let letters = if font.len() == LETTERS { plate_letters(&dat::font::encode_sjis(name)) } else { Vec::new() };
-    let name_w = if font.len() == LETTERS { letters.iter().map(|&k| font[k][0]).sum() } else { hud.say_width(name) };
+    let name_w = if font.len() == LETTERS {
+        letters.iter().map(|&k| font[k][0] * PLATE_SCALE).sum()
+    } else {
+        hud.say_width(name)
+    };
     total += name_w;
     let x0 = (cx - total / 2.0).round();
     let ps2 = |v: u32| ((v & 0xff) * 2).min(255) as u8;
@@ -564,7 +568,7 @@ fn draw_plate(
             G::Space => pen += w,
             G::Icon(c) => {
                 let Some(s) = slot(c) else { continue };
-                let off = glyph_at[s].unwrap_or(0) as f32;
+                let off = glyph_at[s].unwrap_or(0) as f32 * PLATE_SCALE;
                 let (k, dx, dy, adv) = match c {
                     0xad => (0.5, -2.0 - w, -2.0, 0.0),
                     _ if i == 0 => (1.0, 0.0, 0.0, w),
@@ -580,8 +584,9 @@ fn draw_plate(
     if font.len() == LETTERS {
         for &k in &letters {
             let [adv, w, h, ox, oy] = font[k];
-            hud.glyph_part(LETTER_SLOT + k, x0 + pen + ox, top + oy, w, h, w, h, color);
-            pen += adv;
+            let s = PLATE_SCALE;
+            hud.glyph_part(LETTER_SLOT + k, x0 + pen + ox * s, top + oy * s, w * s, h * s, w, h, color);
+            pen += adv * s;
         }
     } else {
         hud.say(name, x0 + pen, top, color);
@@ -589,9 +594,10 @@ fn draw_plate(
     if crate::client::plate::stars(p)
         && let Some(s) = slot(0xad).filter(|&s| glyph_at[s].is_some())
     {
-        let (x, y) = (cx.round(), top - 16.0);
+        let k = PLATE_SCALE;
+        let (x, y) = (cx.round(), top - 16.0 * k);
         for (l, t, r, b) in [(-14.5, 5.0, -7.5, 12.0), (-7.5, -2.0, 7.5, 13.0), (7.5, 5.0, 14.5, 12.0)] {
-            hud.glyph(s, x + l, y + t, r - l, b - t, [255; 4]);
+            hud.glyph(s, x + l * k, y + t * k, (r - l) * k, (b - t) * k, [255; 4]);
         }
     }
 }
@@ -606,6 +612,9 @@ type PlateGlyphs = (Vec<(u8, i16, Vec<u8>)>, Option<(u32, u32, Vec<u8>, [[f32; 4
 /// cell's corner extent - 1), its image's size and offset (the sprite's top-left corner), the image in a PLATE_GLYPH
 /// square (RGBA).
 type PlateLetter = (usize, [f32; 5], Vec<u8>);
+
+/// Name plates drawn 1.2 x the game's glyph size (user, after build 362: a bit bigger on the Vita's screen).
+const PLATE_SCALE: f32 = 1.2;
 
 /// The plate letters' glyph slots start after the icons' 36.
 const LETTER_SLOT: usize = 36;
@@ -9864,7 +9873,16 @@ impl World {
         }
         for (_, name, head, color, p) in plates {
             if let Some((x, y)) = to_screen(head) {
-                draw_plate(&mut hud, &self.glyph_at, &self.plate_font, &p, name, x, (y - 16.0).round(), color);
+                draw_plate(
+                    &mut hud,
+                    &self.glyph_at,
+                    &self.plate_font,
+                    &p,
+                    name,
+                    x,
+                    (y - 16.0 * PLATE_SCALE).round(),
+                    color,
+                );
             }
         }
         self.plate_sight = sight;
@@ -9880,7 +9898,7 @@ impl World {
         {
             let color = self.name_colour(a);
             let name = self.shown_name(a);
-            let (x, y) = (x.round(), (y - 16.0).round());
+            let (x, y) = (x.round(), (y - 16.0 * PLATE_SCALE).round());
             let id = self.target.unwrap_or(0);
             draw_plate(&mut hud, &self.glyph_at, &self.plate_font, &actor_plate(id, a), name, x, y, color);
             let t = self.banner_at.map_or(0.0, |t| t.elapsed().as_secs_f32());
