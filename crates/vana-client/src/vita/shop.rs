@@ -2,7 +2,7 @@
 //! by ShopIndex; c2s 0x083 buys (s2c 0x03F answers), 0x084 appraises a slot (s2c 0x03D Type 0 its price) and 0x084 +
 //! 0x085 sell it (0x03D Type 1). The Vita's pages: Shop (Buy / Sell), ShopBuy (the stock, priced), ShopSell (the
 //! inventory, appraised prices shown), ShopCount (how many: LEFT / RIGHT 1, L / R 10; CROSS buys or sells). Closing
-//! sends nothing. Guild shops (0x086) are not done.
+//! sends nothing. Guild shops (0x086): vita/guild.rs.
 
 use super::*;
 
@@ -115,7 +115,7 @@ impl World {
     }
 
     /// Not sellable (client/shop.rs unsellable): linkshell items, worn, locked (bazaar, trade) or flagged No Sale.
-    fn shop_unsellable(&self, slot: u8, id: u16) -> bool {
+    pub(super) fn shop_unsellable(&self, slot: u8, id: u16) -> bool {
         let no_sale = self.item_rec(id).is_some_and(|r| r.flags & 0x1000 != 0);
         let locked = self.inv_locks.get(&(0, slot)).is_some_and(|&l| l != 0);
         (0x201..=0x203).contains(&id) || self.equip.contains(&Some((0, slot))) || locked || no_sale

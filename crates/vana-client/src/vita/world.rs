@@ -51,7 +51,7 @@ use crate::render::zone::{Atmos, PointLight, Programs, ZoneGpu};
 use crate::render::{self, SkinMesh};
 use anyhow::{Context, Result, bail};
 use glam::{Mat4, Vec2, Vec3};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::rc::Rc;
@@ -142,6 +142,8 @@ enum ScriptSend {
 /// The least time between a script's typed lines (World.script_sends).
 const SEND_GAP: Duration = Duration::from_millis(1000);
 
+#[path = "guild.rs"]
+mod guild;
 #[path = "itemsort.rs"]
 mod itemsort;
 /// The game side of the Lua API (vita/script.rs runs the scripts).
@@ -2988,6 +2990,9 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         vol_repeat: None,
         trade: Default::default(),
         shop: None,
+        rows_cache: RefCell::new(None),
+        rows_caching: Cell::new(false),
+        guild: Default::default(),
         synth: Default::default(),
         inv_max: [0; 18],
         item_view: Default::default(),
@@ -3555,6 +3560,11 @@ struct World {
     trade: trade::Trade,
     /// The open NPC shop (vita/shop.rs).
     shop: Option<shop::Shop>,
+    /// draw_menu's rows, built once a frame (World::menu_rows).
+    rows_cache: RefCell<Option<Vec<(String, Item)>>>,
+    rows_caching: Cell<bool>,
+    /// The guild shop's window and lists (vita/guild.rs).
+    guild: guild::Guild,
     /// Synthesis: the window's crystal and slots, the request, the animations (vita/synth.rs).
     synth: synth::Synth,
     /// s2c 0x01C: each container's ItemNum (1 + its size; 0 before the packet).
@@ -4480,6 +4490,9 @@ impl World {
             NetEvent::ShopList { last, entries } => self.on_shop_list(last, &entries),
             NetEvent::ShopBuy { index, count } => self.on_shop_buy(index, count),
             NetEvent::ShopSell { price, slot, kind, count } => self.on_shop_sell(price, slot, kind, count),
+            NetEvent::GuildOpen { stat, time } => self.on_guild_open(stat, time),
+            NetEvent::GuildList { sell, stat, entries } => self.on_guild_list(sell, stat, &entries),
+            NetEvent::GuildResult { sell, item, count, trade } => self.on_guild_result(sell, item, count, trade),
             NetEvent::TradeResponse { id, kind, index } => self.on_trade_response(id, kind, index),
             NetEvent::TradeTheirs { n, counter, item, slot, attr } => {
                 self.on_trade_theirs(n, counter, item, slot, attr)
@@ -5110,7 +5123,30 @@ impl World {
     }
 
     /// The menu's context: our state, the history, the zone names.
+    /// The open page's rows; within menu_buttons and draw_menu built once and reused (a long list's rows cost ~1 ms
+    /// to build on the Vita and were built up to five times a frame).
     fn menu_rows(&self) -> Vec<(String, Item)> {
+        if let Some(r) = self.rows_cache.borrow().as_ref() {
+            return r.clone();
+        }
+        let r = self.menu_rows_built();
+        if self.rows_caching.get() {
+            *self.rows_cache.borrow_mut() = Some(r.clone());
+        }
+        r
+    }
+
+    /// Runs `f` with the rows cached for its length (cleared before and after).
+    fn with_rows_cached<R>(&self, f: impl FnOnce() -> R) -> R {
+        *self.rows_cache.borrow_mut() = None;
+        self.rows_caching.set(true);
+        let r = f();
+        self.rows_caching.set(false);
+        *self.rows_cache.borrow_mut() = None;
+        r
+    }
+
+    fn menu_rows_built(&self) -> Vec<(String, Item)> {
         let Some(m) = &self.menu else { return Vec::new() };
         let area = |z: u16| self.area(z);
         // The weathers the zone has environments for (its `weat` folders): forcing another one gives odd results
@@ -5155,6 +5191,7 @@ impl World {
             | Page::Invite { .. } => return self.party_rows(m.page),
             Page::Trade | Page::TradePick(_) | Page::TradeCount(..) => return self.trade_rows(m.page),
             Page::Shop | Page::ShopBuy | Page::ShopSell | Page::ShopCount(..) => return self.shop_rows(m.page),
+            p if p.is_guild() => return self.guild_rows(p),
             p if p.is_synth() => return self.synth_rows(p),
             Page::ItemSort | Page::ItemSortAsk | Page::ItemSortManual | Page::RecycleBin => {
                 return self.sort_rows(m.page);
@@ -5189,7 +5226,13 @@ impl World {
     /// The menu's buttons: D-pad moves, CROSS picks, CIRCLE goes back (and closes it from the first page; a raise
     /// offer closed so is declined).
     fn menu_buttons(&mut self, tap: &dyn Fn(u32) -> bool, repeat: u32) {
+        // Not with_rows_cached (it borrows self): a pick changes the rows, so the cache lives only to the first
+        // change: rows are read here and the rest use their own calls uncached.
         let rows = self.menu_rows();
+        self.menu_buttons_with(rows, tap, repeat);
+    }
+
+    fn menu_buttons_with(&mut self, rows: Vec<(String, Item)>, tap: &dyn Fn(u32) -> bool, repeat: u32) {
         // The trade page: LEFT / RIGHT go between our window and the partner's (user); there UP / DOWN move over
         // their slots and gil, and CIRCLE comes back to ours (on Cancel).
         if self.trade.is_open()
@@ -5244,6 +5287,17 @@ impl World {
                 .sum();
             if step != 0 {
                 self.shop_count_step(sell, idx, step);
+                return;
+            }
+        }
+        if let Page::GuildCount(sell, key) = m.page {
+            let step: i32 = [(button::LEFT, -1), (button::RIGHT, 1), (button::L_TRIGGER, -10), (button::R_TRIGGER, 10)]
+                .iter()
+                .filter(|(b, _)| tap(*b) || repeat & *b != 0)
+                .map(|b| b.1)
+                .sum();
+            if step != 0 {
+                self.guild_count_step(sell, key, step);
                 return;
             }
         }
@@ -5323,6 +5377,9 @@ impl World {
             | Item::TradeNo
             | Item::TradeCountOk => self.trade_pick(item),
             Item::ShopRow(..) | Item::ShopNo | Item::ShopCountOk => self.shop_pick(item),
+            Item::GuildList(_) | Item::GuildRow(..) | Item::GuildSlot(_) | Item::GuildNo | Item::GuildCountOk => {
+                self.guild_pick(item)
+            }
             Item::SynthCrystalPick(_)
             | Item::SynthSlot(_)
             | Item::SynthPut(..)
@@ -6639,6 +6696,10 @@ impl World {
 
     /// The menu, or the Mog House door's: a list box on the left.
     fn draw_menu(&self, hud: &mut Hud) {
+        self.with_rows_cached(|| self.draw_menu_cached(hud));
+    }
+
+    fn draw_menu_cached(&self, hud: &mut Hud) {
         if let Some(m) = &self.mogdoor {
             let (title, rows) = self.mogdoor_rows();
             draw_list(hud, &title, &rows, m.sel);
@@ -6682,6 +6743,7 @@ impl World {
                 Page::ItemSub(c, i) => self.inv.get(&(c, i)).map(|s| self.item_name(s.0)),
                 // A hand-over is titled with the NPC's name.
                 Page::Trade => self.trade.npc.map(|(n, _)| format!("Trade: {}", self.trade_name(n))),
+                p if p.is_guild() => self.guild_title(p),
                 p if p.is_shop() => self.shop_title(p),
                 Page::Items => Some("Items   (TRIANGLE: Sort)".into()),
                 Page::ItemSortManual => Some(self.manual_title()),
@@ -6713,6 +6775,10 @@ impl World {
             if let Some((idx, id)) = self.shop_hovered_ware(m) {
                 self.draw_item_panel(hud, (0xfe, idx), id, None, None, false, 24.0 + 340.0 + 8.0, 72.0, None);
             }
+            if let Some(id) = self.guild_hovered_ware(m) {
+                let at = (0xfd, m.cursor.min(255) as u8);
+                self.draw_item_panel(hud, at, id, None, None, false, 24.0 + 340.0 + 8.0, 72.0, None);
+            }
             if let Some(key) = self.hovered_item(m) {
                 let x = 24.0 + 340.0 + 8.0;
                 let mut y = self.draw_item_info(hud, key, x, 72.0, None);
@@ -6737,14 +6803,15 @@ impl World {
                 Page::ItemSub(c, i) | Page::DropAsk(c, i, _) | Page::EquipPick(c, i, _) => Some((c, i)),
                 _ => None,
             },
-            _ if matches!(m.page, Page::ShopCount(true, _)) => match m.page {
-                Page::ShopCount(true, i) => Some((0, i)),
+            _ if matches!(m.page, Page::ShopCount(true, _) | Page::GuildCount(true, _)) => match m.page {
+                Page::ShopCount(true, i) | Page::GuildCount(true, i) => Some((0, i)),
                 _ => None,
             },
             Item::ShopRow(true, i) | Item::SynthCrystalPick(i) | Item::SynthPut(_, i) | Item::SortMove(i) => {
                 Some((0, i))
             }
             Item::BinTake(i) | Item::BinNo(i, _) => Some((17, i)),
+            Item::GuildSlot(i) => Some((0, i)),
             Item::SynthSlot(k) => Some(self.synth_slot_inv(k)?),
             Item::UseItem(c, i) | Item::Describe(c, i) | Item::Page(Page::ItemSub(c, i)) => Some((c, i)),
             Item::Equip(_, c, i) if i != 0 => Some((c, i)),
@@ -8533,6 +8600,7 @@ impl World {
         }
         self.trade_update();
         self.shop_update();
+        self.guild_update();
         self.synth_update();
         self.sort_tick();
         if self.settings_dirty

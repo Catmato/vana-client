@@ -92,8 +92,12 @@ impl World {
     pub(super) fn inv_listed(&self) -> Vec<(u8, u16, u32)> {
         let held = |i: u8| self.inv.get(&(0, i)).filter(|s| s.0 != 0).map(|s| (i, s.0, s.1));
         let mut v: Vec<_> = self.item_view.order.iter().filter_map(|&i| held(i)).collect();
+        let mut listed = [false; 256];
+        for &i in &self.item_view.order {
+            listed[i as usize] = true;
+        }
         for (&(_, i), s) in self.inv.range((0u8, 1u8)..=(0, 255)) {
-            if s.0 != 0 && !self.item_view.order.contains(&i) {
+            if s.0 != 0 && !listed[i as usize] {
                 v.push((i, s.0, s.1));
             }
         }

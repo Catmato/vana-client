@@ -55,6 +55,12 @@ pub enum Page {
     ShopBuy,
     ShopSell,
     ShopCount(bool, u8),
+    /// A guild shop (vita/guild.rs): Buy / Sell, its stock, what it buys, our stacks of one item, how many.
+    Guild,
+    GuildBuy,
+    GuildSell,
+    GuildSellPick(u16),
+    GuildCount(bool, u8),
     /// Synthesis (vita/synth.rs): our crystals, the window (crystal + 8 slots), slot k's inventory, how many of a
     /// stack (slot, inventory slot).
     /// The Items list's Sort menu (TRIANGLE; vita/itemsort.rs) and Auto sort's Yes / No.
@@ -151,6 +157,12 @@ pub enum Item {
     ShopRow(bool, u8),
     ShopNo,
     ShopCountOk,
+    /// Guild shop: ask for a list (true: what it buys), a list row, one of our slots to sell, buy / sell now.
+    GuildList(bool),
+    GuildRow(bool, u8),
+    GuildSlot(u8),
+    GuildNo,
+    GuildCountOk,
     /// Synthesis rows: a crystal (inventory slot), a material slot, an inventory slot for slot k, the count page's
     /// row, Synthesize, a greyed one.
     SynthCrystalPick(u8),
@@ -321,7 +333,14 @@ pub const SOCIAL: [&str; 12] = [
 pub fn usable(item: &Item) -> bool {
     !matches!(
         item,
-        Item::NotYet(_) | Item::Line | Item::TradeNo | Item::Off | Item::ShopNo | Item::SynthNo | Item::BinNo(..)
+        Item::NotYet(_)
+            | Item::Line
+            | Item::TradeNo
+            | Item::Off
+            | Item::ShopNo
+            | Item::SynthNo
+            | Item::BinNo(..)
+            | Item::GuildNo
     )
 }
 
@@ -778,8 +797,13 @@ impl Page {
         matches!(self, Page::SynthCrystal | Page::Synth | Page::SynthPick(_) | Page::SynthCount(..))
     }
 
+    /// NPC and guild shops (the gil window, 16 rows).
     pub fn is_shop(&self) -> bool {
-        matches!(self, Page::Shop | Page::ShopBuy | Page::ShopSell | Page::ShopCount(..))
+        matches!(self, Page::Shop | Page::ShopBuy | Page::ShopSell | Page::ShopCount(..)) || self.is_guild()
+    }
+
+    pub fn is_guild(&self) -> bool {
+        matches!(self, Page::Guild | Page::GuildBuy | Page::GuildSell | Page::GuildSellPick(_) | Page::GuildCount(..))
     }
 }
 
@@ -811,6 +835,11 @@ impl Menu {
             Page::SynthPick(_) => "Synthesis: choose a material",
             Page::SynthCount(..) => "Synthesis: how many?",
             Page::ItemSort => "Sort",
+            Page::Guild => "Guild",
+            Page::GuildBuy => "Guild: buy",
+            Page::GuildSell => "Guild: sell",
+            Page::GuildSellPick(_) => "Guild: sell which?",
+            Page::GuildCount(..) => "How many?",
             Page::ItemSortAsk => "Sort the inventory?",
             Page::ItemSortManual => "Manual sort",
             Page::RecycleBin => "Recycle Bin",
@@ -902,6 +931,11 @@ impl Menu {
             | Page::ShopBuy
             | Page::ShopSell
             | Page::ShopCount(..)
+            | Page::Guild
+            | Page::GuildBuy
+            | Page::GuildSell
+            | Page::GuildSellPick(_)
+            | Page::GuildCount(..)
             | Page::SynthCrystal
             | Page::Synth
             | Page::SynthPick(_)
