@@ -6815,8 +6815,9 @@ impl World {
                 let (r, b) = (self.model(&Some(rk)), self.model(&Some(bk)));
                 // State 0xe on a mount: the rider waits hidden for its mount, then its load fade restarts (+0x59c =
                 // 0) and runs 32 ticks (FUN_100c63d0). Retail's wait ends after 150 updates at most; here it also
-                // waits for the riding look, which our one loader reads after the mount (5-11 s on the console), so
-                // it ends when both are in, a load fails, or after MOUNT_WAIT.
+                // waits for the riding look, which our one loader reads after the mount (~0.5 s on the console; far
+                // longer while screenshots are being written on the same cores), so it ends when both are in, a load
+                // fails, or after MOUNT_WAIT.
                 if status == 0x55 {
                     let m = self.mounting.entry(id).or_insert((0.0, None));
                     m.0 += ticks;
@@ -6929,8 +6930,8 @@ impl World {
             // A riding animal (client/ride.rs, FUN_100cf210): its size info[10 + the rider's info[13]] / 100 x the
             // rider's scale.
             let scale = rider.map_or_else(|| m.ch.scale(motion.graph_size), |r| animal_scale(m, r, motion.graph_size));
-            // A rider on a mount waits hidden and fades in (ride.rs hidden); ours keeps its mount with it, as our
-            // loads are slower than retail's (an empty mount stood there for seconds).
+            // A rider on a mount waits hidden and fades in (ride.rs hidden); ours keeps its mount with it, so a mount
+            // never stands empty while the riding look is still loading.
             let fade = alphas.get(&salt).copied().unwrap_or(1.0) * mount_alpha.get(&salt).copied().unwrap_or(1.0);
             // A stub model (a home point crystal's 51, helpers' 50 / 52: a few millimetres tall) isn't drawn, but it is
             // posed (as the desktop's): its effects ride its points.
