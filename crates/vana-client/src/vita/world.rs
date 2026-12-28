@@ -7147,7 +7147,10 @@ impl World {
         let mut hits: HashMap<u32, Foot> = HashMap::new();
         for f in at {
             let prev = self.feet.entry(f.id).or_insert([0.0; 4]);
-            let down = prev[f.slot.min(3)] < 0.0 && f.y >= 0.0;
+            // The step is the foot LEAVING the floor (y down: >= 0 -> < 0), as it pushes off a little behind the
+            // body: retail's puff comes then (user). Client/footsteps.rs's touch-down crossing put it under the body
+            // mid-stride (run 288: 0.42 ahead of the body; run 291: 0.4-0.5 behind).
+            let down = prev[f.slot.min(3)] >= 0.0 && f.y < 0.0;
             prev[f.slot.min(3)] = f.y;
             if down {
                 hits.insert(f.id, f);
