@@ -587,6 +587,29 @@ struct V {
     uv: [f32; 2],
 }
 
+/// effects.wgsl morph_vertex (FUN_1003f8a0): corner `k` of a D3b blended over its first five keys by out words
+/// 32..36: (position, normal (the packed 10-bit key normals / 512, blended the same way, not renormalised),
+/// corner colour, uv).
+fn morph_corner(m: &crate::fx::lib::Morph, out: &[f32], k: usize) -> (Vec3, Vec3, [u8; 4], [f32; 2]) {
+    let c = m.corners[k];
+    let (nv, nn) = (m.v as usize, m.n as usize);
+    let (pi, ni) = (c[0] as usize, c[1] as usize);
+    let (mut pos, mut normal) = (Vec3::ZERO, Vec3::ZERO);
+    for q in 0..(m.k as usize).min(5) {
+        let wq = out.get(32 + q).copied().unwrap_or(0.0);
+        if let Some(p) = m.positions.get(q * nv + pi) {
+            pos += wq * Vec3::from(*p);
+        }
+        if ni < nn
+            && let Some(&w) = m.normals.get(q * nn + ni)
+        {
+            let f = |s: u32| (((w << s) as i32) >> 22) as f32 / 512.0;
+            normal += wq * Vec3::new(f(22), f(12), f(2));
+        }
+    }
+    (pos, normal, c[2].to_le_bytes(), [f32::from_bits(c[3]), f32::from_bits(c[4])])
+}
+
 /// A batched sprite vertex (program BATCHED): already in view space, the uv offset added, the element's tf and
 /// depth fix (VS zfix: the projection depth bias differs element to element).
 #[repr(C)]
@@ -670,12 +693,15 @@ struct Uniforms {
 pub struct FxStats {
     /// Ground projections this frame: images made, decals drawn.
     pub ground: [usize; 2],
+    /// Morphs (D3b) and rings drawn this frame.
+    pub morphs: usize,
+    pub rings: usize,
     /// Distortions this frame: scene copies made, CMoDist fans drawn, left out (the scene's depth not kept yet).
     pub dist: [usize; 3],
     /// Fans drawn from each copy level (half, quarter, eighth size) this frame.
     pub dist_levels: [usize; DIST_LEVELS],
-    /// Distortions drawn by kind this frame: CMoDist, VuDist, DistModel, DistRing.
-    pub dist_kinds: [usize; 4],
+    /// Distortions drawn by kind this frame: CMoDist, VuDist, DistModel, DistRing, DistMorph.
+    pub dist_kinds: [usize; 5],
     pub elems: usize,
     /// Threads the last element update ran on; elements updated and how many of them the workers did (summed).
     pub threads: usize,
@@ -736,6 +762,8 @@ impl FxStats {
         self.split = [0; 5];
         self.meshes = 0;
         self.late = 0;
+        self.morphs = 0;
+        self.rings = 0;
     }
 }
 
@@ -758,10 +786,13 @@ pub struct EffectsGl {
     /// last frame (render::KEEP_DEPTH).
     dist_copy: Option<Option<Vec<GpTarget>>>,
     /// Distortions drawn by kind (FxStats.dist_kinds), the most in a frame since the status line last took it.
-    pub dist_peak: std::cell::Cell<[usize; 4]>,
+    pub dist_peak: std::cell::Cell<[usize; 5]>,
     /// The most scene copies in a frame since the status line took it, and the current copy's levels made (a copy
     /// goes only as deep as the elements sampling it need).
     pub dist_copy_peak: std::cell::Cell<usize>,
+    /// The most morphs and rings drawn in a frame since the status line took it.
+    pub morph_peak: std::cell::Cell<usize>,
+    pub ring_peak: std::cell::Cell<usize>,
     dist_have: usize,
     /// Frames updated, for HIDDEN_EVERY's stagger.
     frame: usize,
@@ -895,6 +926,8 @@ impl EffectsGl {
             dist_copy: None,
             dist_peak: Default::default(),
             dist_copy_peak: Default::default(),
+            morph_peak: Default::default(),
+            ring_peak: Default::default(),
             dist_have: 0,
             batch: Vec::new(),
             el: Vec::new(),
@@ -976,9 +1009,6 @@ impl EffectsGl {
                 continue;
             }
             let kind = match c.draw {
-                Draw::Morph(_) => "morph",
-                Draw::DistMorph(_) => "distmorph",
-                Draw::Ring => "ring",
                 Draw::Sprite(id) if fx.reg.sprite_is_flare(id) => "flare",
                 _ => continue,
             };
@@ -1098,7 +1128,11 @@ impl EffectsGl {
             }
             self.sprite_gl[id as usize] = Some((gl, s.is_some_and(|s| s.flare)));
         }
-        fx.reg.new_morphs.clear();
+        for id in std::mem::take(&mut fx.reg.new_morphs) {
+            if let Some(t) = fx.reg.morph_data_of(id).and_then(|m| m.texture) {
+                self.texture(fx, t);
+            }
+        }
         let n = fx.elems.len();
         self.el.resize(n * w::WORDS, 0);
         self.outs.resize(n * OUT_WORDS, 0.0);
@@ -2510,7 +2544,7 @@ impl EffectsGl {
         if !in_layer {
             self.stats.dist = [0; 3];
             self.stats.dist_levels = [0; DIST_LEVELS];
-            self.stats.dist_kinds = [0; 4];
+            self.stats.dist_kinds = [0; 5];
         }
         macro_rules! flush {
             () => {
@@ -2971,7 +3005,74 @@ impl EffectsGl {
                         drawn += 1;
                         self.stats.ground[1] += 1;
                     }
-                    Draw::Morph(_) => skipped[0] += 1,
+                    // CMoD3bElem (effects.wgsl vs_morph): the D3b's corners blended on the CPU (morph_corner), the
+                    // colour doubled (clamped) and, on a lit element (flag 0x10000), lit as a lit mesh's; drawn with
+                    // the D3m program (its stages are the D3b's: texture x diffuse x 2, x TFACTOR x 2, alpha x 4,
+                    // fog), mode 0x49's white switch off. Not done: the alpha test (res byte 2 bit 7, GREATER 0x60).
+                    Draw::Morph(id) => {
+                        let Some(m) = fx.reg.morph_data_of(id) else { continue };
+                        class = blend_class(mode, false).unwrap_or(class);
+                        if invisible(class, &tf) {
+                            clear += 1;
+                            continue;
+                        }
+                        if class != set_class {
+                            set_blend(class, in_layer);
+                            set_class = class;
+                        }
+                        if zwrite != Some(z) {
+                            unsafe { glDepthMask(if z { GL_TRUE } else { GL_FALSE }) };
+                            zwrite = Some(z);
+                        }
+                        let light = match self.light {
+                            Some((_, col, amb)) if flags & 0x1_0000 != 0 => {
+                                let m3 = Mat3::from_mat4(Mat4::from_cols_slice(&out[..16]));
+                                let it = if m3.determinant() != 0.0 { m3.inverse().transpose() } else { Mat3::ZERO };
+                                let q = it.transpose() * -Vec3::new(out[37], out[38], out[39]);
+                                Some((q, col, crate::fx::elem::ambient_ref(amb)))
+                            }
+                            _ => None,
+                        };
+                        self.gp_verts.clear();
+                        for k in 0..(m.t as usize * 3).min(m.corners.len()) {
+                            let (pos, normal, rgba, uv) = morph_corner(m, out, k);
+                            let c = |i: usize| (2.0 * rgba[i] as f32 / 255.0).min(1.0);
+                            let s = light.map_or(Vec3::ONE, |(q, col, a)| a + col * normal.dot(q).max(0.0));
+                            let lit = |i: usize| ((c(i) * s[i]).clamp(0.0, 1.0) * 255.0).round() as u8;
+                            self.gp_verts.push(V {
+                                pos: pos.to_array(),
+                                normal: normal.to_array(),
+                                rgba: [lit(0), lit(1), lit(2), (c(3) * 255.0).round() as u8],
+                                uv,
+                            });
+                        }
+                        if self.gp_verts.is_empty() {
+                            continue;
+                        }
+                        let img = m.texture.and_then(|t| self.textures.get(&t).copied()).unwrap_or(self.white);
+                        u.mv = out[..16].try_into().unwrap();
+                        u.tf = tf;
+                        u.sw[0] = 0.0;
+                        if mode == 0x49 {
+                            u.sw[1] = 0.0;
+                        }
+                        u.sw[2] = fog_on(0);
+                        self.prep(0, &mut cur, &u, &mut last_u);
+                        let base = self.gp_verts.as_ptr().cast::<u8>();
+                        let st = std::mem::size_of::<V>() as GLsizei;
+                        unsafe {
+                            glBindTexture(GL_TEXTURE_2D, img);
+                            glBindBuffer(GL_ARRAY_BUFFER, 0);
+                            glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, st, base.cast());
+                            glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, st, base.add(24).cast());
+                            glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, st, base.add(28).cast());
+                            glDrawArrays(GL_TRIANGLES, 0, self.gp_verts.len() as i32);
+                        }
+                        draws += 1;
+                        drawn += 1;
+                        layered += in_layer as usize;
+                        self.stats.morphs += 1;
+                    }
                     // THE DISTORTIONS sample a copy of the scene so far (render::KEEP_DEPTH keeps the scene's depth
                     // across the copy's scene break; asked for the next frame when one is shown). The copy is made
                     // ONCE a frame at the first one (half size, halved twice more): a distortion does not see the ones
@@ -2989,7 +3090,9 @@ impl EffectsGl {
                     // - FUN_10043720 (DistRing): a closed S-gon strip per ring pair, each vertex sampling the copy at
                     //   its screen point; ring colour per byte x the faded element colour >> 7 (wrapping).
                     // DistModel / DistRing sample retail's whole-scene 256 x 256 squeeze: the quarter-size level.
-                    Draw::Dist | Draw::VuDist(..) | Draw::DistModel(_) | Draw::DistRing if !in_layer => {
+                    Draw::Dist | Draw::VuDist(..) | Draw::DistModel(_) | Draw::DistRing | Draw::DistMorph(_)
+                        if !in_layer =>
+                    {
                         dist_seen = true;
                         let (fb, sw, sh, kept) = super::scene_target_now();
                         if !kept {
@@ -3000,7 +3103,8 @@ impl EffectsGl {
                             Draw::Dist => 0,
                             Draw::VuDist(..) => 1,
                             Draw::DistModel(_) => 2,
-                            _ => 3,
+                            Draw::DistRing => 3,
+                            _ => 4,
                         };
                         // DistModel / DistRing take the element's blend; the fans alpha.
                         let cl = if kind >= 2 { blend_class(mode, false).unwrap_or(class) } else { 1 };
@@ -3049,6 +3153,29 @@ impl EffectsGl {
                                             uv: [s[0] + scroll[0], s[1] + scroll[1]],
                                         });
                                     }
+                                }
+                            }
+                            // FUN_10043590 (vs_distmorph): the morph drawn shifted by (off, off, 0) in model space, each
+                            // corner sampling the copy at the screen point of its unshifted position plus the UV
+                            // scroll; the stages (copy x raw diffuse x 2, x TFACTOR x 2; alpha 0x80 x diffuse x 2,
+                            // x TFACTOR x 4) folded into the vertex colour for the CMoDist program. Not done: the
+                            // alpha test.
+                            Draw::DistMorph(id) => {
+                                let Some(m) = fx.reg.morph_data_of(id) else { continue };
+                                let scroll = [out[20], out[21]];
+                                for k in 0..(m.t as usize * 3).min(m.corners.len()) {
+                                    let (p, _, rgba, _) = morph_corner(m, out, k);
+                                    let s = screen(mv.transform_point3(p));
+                                    let ch = |i: usize| (rgba[i] as f32 / 255.0 * 2.0 * tf[i]).clamp(0.0, 1.0);
+                                    let da = (2.0 * 128.0 / 255.0 * rgba[3] as f32 / 255.0).clamp(0.0, 1.0);
+                                    let a = (4.0 * da * tf[3]).clamp(0.0, 1.0) / (4.0 * 128.0 / 255.0);
+                                    let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+                                    self.gp_verts.push(V {
+                                        pos: mv.transform_point3(p + Vec3::new(off, off, 0.0)).to_array(),
+                                        normal: [0.0; 3],
+                                        rgba: [byte(ch(0)), byte(ch(1)), byte(ch(2)), byte(a)],
+                                        uv: [s[0] + scroll[0], s[1] + scroll[1]],
+                                    });
                                 }
                             }
                             Draw::DistRing => {
@@ -3147,8 +3274,8 @@ impl EffectsGl {
                             let st = std::mem::size_of::<V>() as GLsizei;
                             unsafe {
                                 glBindTexture(GL_TEXTURE_2D, img);
-                                // DistModel samples with WRAP (its UV scroll), the others MIRROR.
-                                let wrap = if kind == 2 { GL_REPEAT } else { GL_MIRRORED_REPEAT };
+                                // DistModel / DistMorph sample with WRAP (their UV scroll), the others MIRROR.
+                                let wrap = if kind == 2 || kind == 4 { GL_REPEAT } else { GL_MIRRORED_REPEAT };
                                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, wrap);
                                 glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, wrap);
                                 glBindBuffer(GL_ARRAY_BUFFER, 0);
@@ -3167,7 +3294,77 @@ impl EffectsGl {
                     Draw::Dist | Draw::DistModel(_) | Draw::DistMorph(_) | Draw::VuDist(..) | Draw::DistRing => {
                         skipped[1] += 1
                     }
-                    Draw::Ring => skipped[2] += 1,
+                    // RingProg (FUN_100555f0, effects.wgsl vs_ring): per ring pair p a strip of 2S + 2 vertices as
+                    // triangles; strip pair q at angle 0 for q 0 and S, else (q - 1) 2 pi / S; even vertices on ring
+                    // p, odd on p + 1, at (sin a r, cos a r, 0) with that ring's colour. Untextured, variant 3
+                    // (colour diffuse x TFACTOR x 2, alpha x 4) with TFACTOR the RAW element colour (no fade).
+                    Draw::Ring => {
+                        let sr = self.el[eb + w::RING_SR];
+                        let (segs, rings) = ((sr & 0xff) as usize, ((sr >> 8) & 0xff) as usize);
+                        if segs == 0 || rings < 2 {
+                            continue;
+                        }
+                        class = blend_class(mode, true).unwrap_or(class);
+                        let c0 = self.el[eb + w::COLOR];
+                        let tfr = [(c0 >> 16) & 0xff, (c0 >> 8) & 0xff, c0 & 0xff, c0 >> 24].map(|b| b as f32 / 255.0);
+                        if invisible(class, &tfr) {
+                            clear += 1;
+                            continue;
+                        }
+                        if class != set_class {
+                            set_blend(class, in_layer);
+                            set_class = class;
+                        }
+                        if zwrite != Some(z) {
+                            unsafe { glDepthMask(if z { GL_TRUE } else { GL_FALSE }) };
+                            zwrite = Some(z);
+                        }
+                        let mv = Mat4::from_cols_slice(&out[..16]);
+                        let vert = |p: usize, j: usize| {
+                            let q = j / 2;
+                            let ang = if q == 0 || q == segs {
+                                0.0
+                            } else {
+                                (q - 1) as f32 * std::f32::consts::TAU / segs as f32
+                            };
+                            let ring = (p + j % 2).min(3);
+                            let rr = f32::from_bits(self.el[eb + w::RING_R + ring]);
+                            let c = self.el[eb + w::RING_C + ring];
+                            V {
+                                pos: mv.transform_point3(Vec3::new(ang.sin() * rr, ang.cos() * rr, 0.0)).to_array(),
+                                normal: [0.0; 3],
+                                rgba: [(c >> 16) as u8, (c >> 8) as u8, c as u8, (c >> 24) as u8],
+                                uv: [0.0; 2],
+                            }
+                        };
+                        self.gp_verts.clear();
+                        for p in 0..rings.min(4) - 1 {
+                            for tri in 0..2 * segs {
+                                for k in 0..3 {
+                                    let v = vert(p, tri + k);
+                                    self.gp_verts.push(v);
+                                }
+                            }
+                        }
+                        u.mv = Mat4::IDENTITY.to_cols_array();
+                        u.tf = tfr;
+                        u.sw[2] = fog_on(3);
+                        self.prep(3, &mut cur, &u, &mut last_u);
+                        let base = self.gp_verts.as_ptr().cast::<u8>();
+                        let st = std::mem::size_of::<V>() as GLsizei;
+                        unsafe {
+                            glBindTexture(GL_TEXTURE_2D, self.white);
+                            glBindBuffer(GL_ARRAY_BUFFER, 0);
+                            glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, st, base.cast());
+                            glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, GL_TRUE, st, base.add(24).cast());
+                            glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, st, base.add(28).cast());
+                            glDrawArrays(GL_TRIANGLES, 0, self.gp_verts.len() as i32);
+                        }
+                        draws += 1;
+                        drawn += 1;
+                        layered += in_layer as usize;
+                        self.stats.rings += 1;
+                    }
                     Draw::Sprite(_) => skipped[3] += 1,
                     _ => skipped[4] += 1,
                 }
@@ -3182,6 +3379,8 @@ impl EffectsGl {
             }
             self.dist_peak.set(peak);
             self.dist_copy_peak.set(self.dist_copy_peak.get().max(self.stats.dist[0]));
+            self.morph_peak.set(self.morph_peak.get().max(self.stats.morphs));
+            self.ring_peak.set(self.ring_peak.get().max(self.stats.rings));
         }
         // Kept for the frame's other passes.
         self.order = items;
