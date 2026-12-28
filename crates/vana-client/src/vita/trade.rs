@@ -245,10 +245,14 @@ impl World {
         }
     }
 
-    /// s2c 0x025: our slot as the server took it.
+    /// s2c 0x025: our slot as the server took it. Any change voids both OKs (LSB player_trade.cpp setSlot clears
+    /// both sides' Make; the partner hears it by 0x023, we only by this), so the partner's OK goes too.
     pub(super) fn on_trade_mine(&mut self, n: u32, item: u16, slot: u8, inv: u8) {
         if let Some(e) = self.trade.mine.get_mut(slot as usize) {
             *e = (n, item, inv);
+        }
+        if self.trade.open {
+            (self.trade.state, self.trade.partner_ok) = (3, false);
         }
     }
 
@@ -361,7 +365,7 @@ impl World {
             }
             Item::TradeGil if !locked => {
                 let current = if self.trade.mine[0].1 == GIL { self.trade.mine[0].0 } else { 0 };
-                self.ime = Ime::open("Gil to offer", &current.to_string());
+                self.ime = Ime::open_number("Gil to offer", &current.to_string());
                 self.trade.asking_gil = self.ime.is_some();
             }
             Item::TradeOk if !locked => {

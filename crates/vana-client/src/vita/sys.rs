@@ -385,6 +385,16 @@ impl Ime {
 
     /// Opens the dialog; None when the system refused it (its error logged).
     pub fn open(title: &str, initial: &str) -> Option<Ime> {
+        Self::open_kind(title, initial, 1)
+    }
+
+    /// The number keyboard (SCE_IME_TYPE_NUMBER: digits only; user, for the trade's gil).
+    pub fn open_number(title: &str, initial: &str) -> Option<Ime> {
+        Self::open_kind(title, initial, 2)
+    }
+
+    /// `kind`: SceImeType (1 basic Latin, 2 number).
+    fn open_kind(title: &str, initial: &str, kind: u32) -> Option<Ime> {
         let utf16 = |s: &str, n: usize| {
             let mut v: Vec<u16> = s.encode_utf16().take(n).collect();
             v.resize(n + 1, 0);
@@ -398,8 +408,8 @@ impl Ime {
         let mut p: ImeDialogParam = unsafe { std::mem::zeroed() };
         p.sdk_version = 0x0357_0011;
         p.supported_languages = 0x4; // SCE_IME_LANGUAGE_ENGLISH
-        p.kind = 1; // SCE_IME_TYPE_BASIC_LATIN
-        p.option = 0x2; // SCE_IME_OPTION_NO_AUTO_CAPITALIZATION
+        p.kind = kind as _; // SCE_IME_TYPE_BASIC_LATIN 1, SCE_IME_TYPE_NUMBER 2
+        p.option = if kind == 1 { 0x2 } else { 0 }; // SCE_IME_OPTION_NO_AUTO_CAPITALIZATION
         p.dialog_mode = 1; // SCE_IME_DIALOG_DIALOG_MODE_WITH_CANCEL
         p.text_box_mode = 2; // SCE_IME_DIALOG_TEXTBOX_MODE_WITH_CLEAR
         p.title = ime.title.as_ptr();
