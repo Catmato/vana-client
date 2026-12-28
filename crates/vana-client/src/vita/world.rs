@@ -602,6 +602,61 @@ fn draw_plate(
     }
 }
 
+/// /bell's notes (client/textcmd.rs BELL, table 0x1032ca18): the param.
+const BELL: [(&str, u16); 51] = [
+    ("c3", 19),
+    ("c3+", 26),
+    ("d3-", 26),
+    ("d3", 20),
+    ("d3+", 27),
+    ("e3-", 27),
+    ("e3", 21),
+    ("f3-", 21),
+    ("f3", 22),
+    ("e3+", 22),
+    ("f3+", 28),
+    ("g3-", 28),
+    ("g3", 23),
+    ("g3+", 29),
+    ("a3-", 29),
+    ("a3", 24),
+    ("a3+", 30),
+    ("b3-", 30),
+    ("b3", 25),
+    ("c4-", 25),
+    ("b3+", 6),
+    ("c4", 6),
+    ("c4+", 14),
+    ("d4-", 14),
+    ("d4", 7),
+    ("d4+", 15),
+    ("e4-", 15),
+    ("e4", 8),
+    ("f4-", 8),
+    ("e4+", 9),
+    ("f4", 9),
+    ("f4+", 16),
+    ("g4-", 16),
+    ("g4", 10),
+    ("g4+", 17),
+    ("a4-", 17),
+    ("a4", 11),
+    ("a4+", 18),
+    ("b4-", 18),
+    ("b4", 12),
+    ("c5-", 12),
+    ("b4+", 13),
+    ("c5", 13),
+    ("1", 6),
+    ("2", 7),
+    ("3", 8),
+    ("4", 9),
+    ("5", 10),
+    ("6", 11),
+    ("7", 12),
+    ("8", 13),
+];
+
 /// How long a file's action waits for its effect to print its lines (fx_unprinted) before they print anyway.
 const FX_PRINT_WAIT: Duration = Duration::from_secs(10);
 
@@ -956,6 +1011,8 @@ enum OnceKind {
     Cast,
     /// An event's motion (ops 0x2c / 0x5b / 0x66, or an event scheduler's op 0x05): dropped at the event's end.
     Event,
+    /// An emote's (s2c 0x05A, World::pump_emotes): its files stay the actor's motion set while one plays.
+    Emote,
 }
 
 /// An event motion's loop (op 0x05 count 0): held until another motion, op 0x28 or the event's end replaces it.
@@ -1331,6 +1388,30 @@ impl Anim {
         let find = |n: &str| m.schedulers(Some(set)).find(|(s, _)| s == n).map(|(_, d)| d.clone());
         let Some(data) = find(name) else { return 0 };
         let mut motions: Vec<dat::sched::Motion> = dat::sched::plan(&data, &[]).motions;
+        // An emote's scheduler reaches its motions through op 0x03 calls into the file's own (a job emote's `em01` ->
+        // `blm0` -> `motb`'s `jb4?`), each at its op's time.
+        if kind == OnceKind::Emote {
+            let mut calls = vec![(data.clone(), 0u32, 0u8)];
+            while let Some((d, at, depth)) = calls.pop() {
+                let mut t = at;
+                for op in dat::sched::ops(&d) {
+                    if op.code == 0x03
+                        && depth < 4
+                        && let Some(sub) = op.name().and_then(|n| find(n))
+                    {
+                        let base = t;
+                        motions.extend(
+                            dat::sched::plan(&sub, &[])
+                                .motions
+                                .into_iter()
+                                .map(|x| dat::sched::Motion { at: x.at + base, ..x }),
+                        );
+                        calls.push((sub, base, depth + 1));
+                    }
+                    t += op.wait as u32;
+                }
+            }
+        }
         for (t, out, sub) in dat::sched::hand_calls(&data) {
             if let Some(hd) = find(&dat::motionfile::hand_scheduler(pc, out, sub)) {
                 motions.extend(
@@ -1493,6 +1574,11 @@ impl Anim {
     }
 
     /// The battle set is still wanted: drawn, waiting to draw, or sheathing.
+    /// An emote's motion plays or waits its turn.
+    fn emoting(&self) -> bool {
+        self.once.iter().chain(self.queue.iter()).any(|o| o.kind == OnceKind::Emote)
+    }
+
     fn wants_set(&self) -> bool {
         self.drawn || self.draw_wait || self.once.iter().chain(self.queue.iter()).any(|o| o.kind == OnceKind::Sheathe)
     }
@@ -1509,7 +1595,7 @@ impl Anim {
             .flatten()
             .copied()
             .filter(|&(c, _)| {
-                if let Some(o) = self.once.as_ref().filter(|o| o.kind != OnceKind::Other)
+                if let Some(o) = self.once.as_ref().filter(|o| !matches!(o.kind, OnceKind::Other | OnceKind::Emote))
                     && keys(o, c)
                 {
                     return false;
@@ -1815,6 +1901,8 @@ struct FxWorld<'a> {
     me: u32,
     /// The weapon skill files the effects asked to put on each character (World.fx_skill_files).
     skill: &'a HashMap<u32, Vec<u32>>,
+    /// The emote files on each character (World.fx_emote_files).
+    emote: &'a HashMap<u32, Vec<u32>>,
     /// World.contacts: the last foot contacts (in the actor's frame) and floor normals.
     contacts: &'a HashMap<u32, (Vec3, Vec3)>,
     /// The zone's collision: the ground projections' decal faces.
@@ -1911,7 +1999,8 @@ impl crate::fx::Actors for FxWorld<'_> {
         let ch = &c.model.ch;
         let battle = if c.set.is_some() { battle_files(&c.model) } else { Vec::new() };
         let skill = self.skill.get(&id).into_iter().flatten().copied();
-        (ch.part_files.clone(), battle.into_iter().chain(ch.files.iter().copied()).chain(skill).collect())
+        let emote = self.emote.get(&id).into_iter().flatten().copied();
+        (ch.part_files.clone(), battle.into_iter().chain(ch.files.iter().copied()).chain(skill).chain(emote).collect())
     }
 
     fn model_files(&self, id: u32) -> Vec<u32> {
@@ -2661,6 +2750,9 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         my_name: String::new(),
         my_plate: Default::default(),
         fx_skill_files: HashMap::new(),
+        emote_asks: Vec::new(),
+        emoting: HashMap::new(),
+        fx_emote_files: HashMap::new(),
         my_sync: 0,
         plate_glyphs: Some(spawn_plate_glyphs(index.clone())),
         glyph_at: [None; 36],
@@ -2855,6 +2947,7 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         w.hitch.sub = t.elapsed();
         w.send_res_rdy();
         w.print_held();
+        w.pump_emotes();
         let t = Instant::now();
         w.move_others(dt);
         w.hitch.others = t.elapsed();
@@ -3304,6 +3397,13 @@ struct World {
     my_plate: crate::client::net::SelfPlate,
     /// Weapon skill files counted as on each character for the effects (FxWorld.skill); cleared at a zone drop.
     fx_skill_files: HashMap<u32, Vec<u32>>,
+    /// Emotes from s2c 0x05A waiting for their actor's model and files (pump_emotes): (actor, motion index, when).
+    emote_asks: Vec<(u32, u32, Instant)>,
+    /// Actors playing an emote: the motion set key their event_sets entry holds while it plays.
+    emoting: HashMap<u32, String>,
+    /// The emote files each actor last played from, for the effects' look-up of its scheduler (FxWorld.files: the
+    /// job emotes' effects).
+    fx_emote_files: HashMap<u32, Vec<u32>>,
     my_sync: u8,
     /// The name plate glyphs (font fontshp, client/plate.rs bytes 0x8e..0xb1) read on a thread at start: until they
     /// are in the HUD's atlas, plates show the name only.
@@ -3786,6 +3886,9 @@ impl World {
                 self.effects = crate::fx::Effects::new();
                 self.fx_gl.clear();
                 self.fx_skill_files.clear();
+                self.emote_asks.clear();
+                self.emoting.clear();
+                self.fx_emote_files.clear();
                 // PCs' battle motion sets, one per weapon combination seen: reloaded on the next engage.
                 let sets = self.sets.len();
                 self.sets.clear();
@@ -3828,6 +3931,8 @@ impl World {
                     self.colour_alpha.remove(&u.id);
                     self.colour_fades.remove(&u.id);
                     self.held_vitals.remove(&u.id);
+                    self.emoting.remove(&u.id);
+                    self.fx_emote_files.remove(&u.id);
                     self.sub_plays.retain(|p| p.0 != u.id);
                     self.ships.remove(&mut self.effects, u.id);
                     if self.target == Some(u.id) {
@@ -4194,7 +4299,7 @@ impl World {
             }
             NetEvent::Battle(m) => self.on_battle(&m),
             NetEvent::Action(a) => self.on_action(&a),
-            NetEvent::Emote { caster, target, emote, mode, .. } => self.on_emote(caster, target, emote, mode),
+            NetEvent::Emote { caster, target, emote, param, mode } => self.on_emote(caster, target, emote, param, mode),
             NetEvent::Logout { state } => {
                 log::info!("logged out (state {state})");
                 return Ok(true);
@@ -5330,6 +5435,7 @@ impl World {
             chars,
             me: my_id,
             skill: &self.fx_skill_files,
+            emote: &self.fx_emote_files,
             contacts: &self.contacts,
             ground: self.zone.as_ref().map(|z| &z.ground),
         };
@@ -6041,19 +6147,46 @@ impl World {
     }
 
     /// An emote (client/textcmd.rs emote, FUN_1007fcc0): "text" / "motion" first picks the mode, the target is the
-    /// current one (not ourselves). The server's 0x05A prints it (on_emote). /bell and /jobemote are not here.
+    /// current one (not ourselves). The server's 0x05A prints and plays it (on_emote). /bell takes a note, /jobemote
+    /// a job (ours when none is given).
     fn emote(&mut self, cid: u16, rest: &str) {
         let number = ((cid + 0x5e) & 0xff) as u8;
         let param: u16 = match number {
             43 => 1,
             65..=68 => (number - 63) as u16,
             96 => 0x35,
-            73 | 74 => {
-                self.print("/bell and /jobemote are not supported yet.", [0x80, 0x80, 0x80, 0x80]);
+            73 => {
+                // client/textcmd.rs emote: the note (BELL), C4 without one; no target, mode 0.
+                let note = rest.split_whitespace().next();
+                let Some(param) = (match note {
+                    None => Some(6),
+                    Some(n) => BELL.iter().find(|(b, _)| b.eq_ignore_ascii_case(n)).map(|b| b.1),
+                }) else {
+                    self.print("/bell: an unknown note.", [0x80, 0x80, 0x80, 0x80]);
+                    return;
+                };
+                let body = crate::client::wire::emote_body(0, 0, number, 0, param);
+                let _ = self.net.commands.send(NetCommand::Packet { id: 0x05D, body });
                 return;
+            }
+            74 => {
+                // The job first (its abbreviation; ours from a menu, which gives none), param job + 0x1e, mode 0.
+                let job = rest.split_whitespace().next();
+                let j = match job {
+                    Some(n) => {
+                        crate::client::items::JOBS.iter().position(|j| !j.is_empty() && j.eq_ignore_ascii_case(n))
+                    }
+                    None => self.jobs.map(|((main, _), _)| main as usize),
+                };
+                let Some(j) = j.filter(|&j| j > 0) else {
+                    self.print("/jobemote <job>", [0x80, 0x80, 0x80, 0x80]);
+                    return;
+                };
+                j as u16 + 0x1e
             }
             _ => 0,
         };
+        let rest = if number == 74 { rest.split_once(' ').map_or("", |r| r.1) } else { rest };
         let mode = match rest.split_whitespace().next() {
             Some(w) if w.starts_with("text") => 1,
             Some(w) if w.starts_with("motion") => 2,
@@ -6065,6 +6198,7 @@ impl World {
             .filter(|&t| t != my_id)
             .and_then(|t| self.actors.get(&t).map(|a| (t, a.index)))
             .unwrap_or((0, 0));
+        let mode = if number == 74 { 0 } else { mode };
         log::info!("emote {number} (mode {mode}, param {param}) at {target:#x}");
         let body = crate::client::wire::emote_body(target, index, number, mode, param);
         let _ = self.net.commands.send(NetCommand::Packet { id: 0x05D, body });
@@ -9820,12 +9954,123 @@ impl World {
     }
 
     /// s2c 0x05A's line (combat.rs on_emote, without the motion).
-    fn on_emote(&mut self, caster: u32, target: u32, emote: u16, mode: u8) {
+    /// The main weapon's motion class (client/combat.rs main_weapon_class: item record byte 0x28); 6 bare-handed.
+    fn main_weapon_class(&self) -> u8 {
+        let Some(slot) = self.equip[0] else { return 6 };
+        let Some(&(id, ..)) = self.inv.get(&slot) else { return 6 };
+        self.item_rec(id).map_or(6, |r| r.max_charges as u8)
+    }
+
+    /// Emotes waiting on their files (client/actmotion.rs emote / start_ready): the actor's PC look's emote files
+    /// (motionfile::emote_files) load as a motion set, which becomes its set while the `em0N` scheduler plays its
+    /// motions, and the effects get the scheduler too (the job emotes' particles and sounds). Then, once an actor's
+    /// emote is over, its set goes.
+    fn pump_emotes(&mut self) {
+        for (id, key) in std::mem::take(&mut self.emoting) {
+            let bound = self.event.is_some() && self.stage.poses.contains_key(&id);
+            let playing = match self.anim_of(id) {
+                Some(a) => a.emoting(),
+                None => false,
+            };
+            if playing {
+                self.emoting.insert(id, key);
+            } else if !bound && self.event_sets.get(&id) == Some(&key) {
+                self.event_sets.remove(&id);
+            }
+        }
+        let mut wait = Vec::new();
+        for (id, m, since) in std::mem::take(&mut self.emote_asks) {
+            match self.start_emote(id, m) {
+                Some(true) => {}
+                Some(false) if since.elapsed() < EVENT_MOTION_WAIT => wait.push((id, m, since)),
+                Some(false) => log::warn!("emote {m} on {id:#x}: its model or files never came; skipped"),
+                None => {}
+            }
+        }
+        self.emote_asks = wait;
+    }
+
+    /// One emote: Some(true) started, Some(false) still loading, None impossible (not a PC look, gone, in an event).
+    fn start_emote(&mut self, id: u32, motion: u32) -> Option<bool> {
+        if self.event.is_some() && self.stage.poses.contains_key(&id) {
+            return None;
+        }
+        let look = if id == self.my_id() {
+            self.me.as_ref().map(|x| x.look.clone())?
+        } else {
+            self.actors.get(&id).map(|a| a.look.clone())?
+        };
+        let Some(model) = self.model(&look) else { return Some(false) };
+        let Some(pc) = model.ch.pc.clone() else {
+            log::info!("emote {motion} on {id:#x}: not a PC look");
+            return None;
+        };
+        let (files, name) = dat::motionfile::emote_files(&pc, motion);
+        let key = format!("emo:{files:?}");
+        let set = match self.sets.get(&key) {
+            Some(SetSlot::Ready(s)) => s.clone(),
+            Some(SetSlot::Loading) => return Some(false),
+            Some(_) => {
+                log::info!("emote {motion} on {id:#x}: files {files:?} unusable");
+                return None;
+            }
+            None => {
+                self.sets.insert(key.clone(), SetSlot::Loading);
+                let _ = self.loader.tx.send((key, Job::Motions(files)));
+                return Some(false);
+            }
+        };
+        let known = model.schedulers(Some(&set)).any(|(s, _)| *s == name);
+        let a = self.anim_of(id)?;
+        let n = a.play_scheduler(&model, &set, &pc, &name, OnceKind::Emote);
+        // Its particles and sounds through the effects (a job emote's `cas0`, `se00`...; motions are ours).
+        if known && let Ok(f) = <[u8; 4]>::try_from(name.as_bytes()) {
+            a.fx.push(f);
+        }
+        log::info!("emote {motion} on {id:#x}: {name} from files {files:?}, {n} motion(s)");
+        if known {
+            self.fx_emote_files.insert(id, files.clone());
+        }
+        if n > 0 {
+            self.event_sets.insert(id, key.clone());
+            self.emoting.insert(id, key);
+        }
+        Some(true)
+    }
+
+    fn on_emote(&mut self, caster: u32, target: u32, emote: u16, param: u16, mode: u8) {
         let here = |id: u32| id == self.my_id() || self.actors.contains_key(&id);
-        if emote >= 0x61 || mode > 1 || !here(caster) || (target != 0 && !here(target)) {
+        if emote >= 0x61 || !here(caster) || (target != 0 && !here(target)) {
+            return;
+        }
+        // client/combat.rs on_emote: the caster plays it (FUN_100a0b90) unless Mode 1, busy with one, or not idle /
+        // resting / seated; /aim failing prints group 9 0x66 instead of the line.
+        let my_id = self.my_id();
+        let (status, busy) = if caster == my_id {
+            self.me.as_ref().map_or((0, true), |m| (m.motion.status, m.anim.emoting()))
+        } else {
+            self.actors.get(&caster).map_or((0, true), |a| (a.motion.status, a.anim.emoting()))
+        };
+        let busy = busy || self.emoting.contains_key(&caster) || self.emote_asks.iter().any(|q| q.0 == caster);
+        let class = if caster == my_id { self.main_weapon_class() } else { 6 };
+        let mut failed = false;
+        if mode != 1 && !busy && matches!(status, 0 | 4 | 0x2f | 0x30 | 0x3f..=0x53) {
+            match dat::motionfile::emote_index(emote as u32, param, status, class) {
+                Ok(Some(m)) => self.emote_asks.push((caster, m, Instant::now())),
+                Ok(None) => log::info!("emote {emote}: no motion"),
+                Err(()) => failed = true,
+            }
+        }
+        if mode > 1 {
             return;
         }
         let Some(bt) = &self.battle else { return };
+        if failed {
+            let colour = bt.colour_in(0x79, &self.cfg);
+            let line = bt.group9(0x66).unwrap_or_default();
+            self.print(&line, colour);
+            return;
+        }
         let ctx =
             Ctx { actor: self.who(caster), target: if target != 0 { self.who(target) } else { None }, ..self.ctx() };
         let Some(line) = bt.emote(emote as u32 * 2 + (target == 0) as u32, &ctx) else { return };
