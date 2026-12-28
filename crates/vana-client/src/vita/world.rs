@@ -2882,7 +2882,14 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         event_files: HashMap::new(),
         event_prefetch: None,
         event_mem: Default::default(),
+        settings_dirty: false,
     };
+    // The Config menu's settings from settings.txt (vita/settings.rs; made with these defaults when missing).
+    let (kept, notes) = super::settings::at_start(w.settings());
+    w.apply_settings(&kept);
+    for n in notes {
+        w.print(&n, [0x80, 0x80, 0x80, 0x80]);
+    }
     let mut sky = crate::render::sky::Sky::new()?;
     // The far plane: retail's at the draw distance D (render/cull.rs's seventh plane), the settings' `far` while
     // there is none (D 0, or before the zone's env). Before 078 it was `far` (200) always, nearer than every D.
@@ -3428,6 +3435,8 @@ struct World {
     plate_font: Vec<[f32; 5]>,
     /// A dead monster's plate colour ("menu    ncol" 9 once read; grey before).
     dead_plate: [u8; 4],
+    /// A Config row was changed: settings.txt is written when its menu page closes.
+    settings_dirty: bool,
     /// 0x0DF: (hp, mp, tp, hp%, mp%).
     vitals: Option<(u32, u32, u32, u8, u8)>,
     /// The party / alliance roster (client/party.rs: s2c 0x0C8 / 0x0DD / 0x0E2 / 0x0DF), and whether a member with
@@ -5209,6 +5218,7 @@ impl World {
                 self.set_time(h);
             }
             Item::WeatherFx(l) => {
+                self.settings_dirty = true;
                 self.set_weather_fx(l);
             }
             Item::FirstPerson(on) => {
@@ -5238,6 +5248,7 @@ impl World {
                 log::info!("characters drawn: {}", if c == 0 { "all".to_string() } else { format!("nearest {c}") });
             }
             Item::SceneRes(m) => {
+                self.settings_dirty = true;
                 super::menu::SCENE_MODE.store(m, std::sync::atomic::Ordering::Relaxed);
                 log::info!("scene resolution: {}", super::menu::scene_mode_text(m));
             }
@@ -5254,14 +5265,17 @@ impl World {
                 log::info!("effects behind walls left out: {}", if on { "on" } else { "off" });
             }
             Item::PartyIcons(n) => {
+                self.settings_dirty = true;
                 super::menu::PARTY_ICONS.store(n, std::sync::atomic::Ordering::Relaxed);
                 log::info!("party member icons: {}", super::menu::PARTY_ICON_NAMES[n as usize % 4]);
             }
             Item::DamageNumbers(on) => {
+                self.settings_dirty = true;
                 crate::render::effects::DAMAGE_NUMBERS.store(on, std::sync::atomic::Ordering::Relaxed);
                 log::info!("damage numbers {}", if on { "on" } else { "off" });
             }
             Item::NearLayer(on) => {
+                self.settings_dirty = true;
                 crate::render::effects::NEAR_LAYER.store(on, std::sync::atomic::Ordering::Relaxed);
                 log::info!("near effects at quarter resolution {}", if on { "on" } else { "off" });
             }
@@ -5279,6 +5293,7 @@ impl World {
             }
             // The menu stays open: the change is heard at once.
             Item::Volume(music, v) => {
+                self.settings_dirty = true;
                 if music {
                     self.volumes.0 = v;
                 } else {
@@ -5288,6 +5303,46 @@ impl World {
                 if let Some(a) = self.audio.as_mut() {
                     a.set_volumes(self.volumes.0 as f32 / 100.0, self.volumes.1 as f32 / 100.0);
                 }
+            }
+        }
+    }
+
+    /// The Config menu's settings as they are now.
+    fn settings(&self) -> super::settings::Settings {
+        use std::sync::atomic::Ordering::Relaxed;
+        super::settings::Settings {
+            weather_fx: self.weather_fx,
+            near_layer: crate::render::effects::NEAR_LAYER.load(Relaxed),
+            scene: super::menu::SCENE_MODE.load(Relaxed),
+            damage_numbers: crate::render::effects::DAMAGE_NUMBERS.load(Relaxed),
+            party_icons: super::menu::PARTY_ICONS.load(Relaxed),
+            music: self.volumes.0,
+            effects: self.volumes.1,
+        }
+    }
+
+    fn apply_settings(&mut self, s: &super::settings::Settings) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.weather_fx = s.weather_fx.min(super::menu::WEATHER_LEVELS.len() as u8 - 1);
+        crate::render::effects::NEAR_LAYER.store(s.near_layer, Relaxed);
+        super::menu::SCENE_MODE.store(s.scene, Relaxed);
+        crate::render::effects::DAMAGE_NUMBERS.store(s.damage_numbers, Relaxed);
+        super::menu::PARTY_ICONS.store(s.party_icons % 4, Relaxed);
+        self.volumes = (s.music.min(100), s.effects.min(100));
+        if let Some(a) = self.audio.as_mut() {
+            a.set_volumes(self.volumes.0 as f32 / 100.0, self.volumes.1 as f32 / 100.0);
+        }
+    }
+
+    /// settings.txt written after a Config change, once its menu page has closed (user, 2026-12-28).
+    fn save_settings(&mut self) {
+        self.settings_dirty = false;
+        let s = self.settings();
+        match super::settings::save(&s) {
+            Ok(()) => log::info!("settings saved: {s:?}"),
+            Err(e) => {
+                log::warn!("settings not saved: {e}");
+                self.print(&format!("The settings could not be saved ({e})."), [0x80, 0x80, 0x80, 0x80]);
             }
         }
     }
@@ -7864,6 +7919,9 @@ impl World {
         // first row (user: the START + SELECT combo was easy to miss and took screenshots).
         if tap(button::START) && self.menu.take().is_none() {
             self.menu = Some(Menu::new(Page::Commands));
+        }
+        if self.settings_dirty && !self.menu.as_ref().is_some_and(|m| matches!(m.page, Page::Config | Page::Debug)) {
+            self.save_settings();
         }
         if self.menu.is_some() {
             self.menu_buttons(&tap);

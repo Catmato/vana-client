@@ -34,6 +34,7 @@ mod menu;
 mod remote;
 mod script;
 mod session;
+mod settings;
 mod ships;
 mod spots;
 pub(crate) mod sys;
