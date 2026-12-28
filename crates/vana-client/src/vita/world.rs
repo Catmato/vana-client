@@ -5045,6 +5045,15 @@ impl World {
             Page::KeyDesc(id) => return self.key_desc_rows(id),
             Page::ItemSub(c, i) => return self.item_sub_rows(c, i),
             Page::DropAsk(c, i, stage) => return self.drop_ask_rows(c, i, stage),
+            Page::EquipPick(c, i, first) => {
+                return (first..first + 2)
+                    .map(|s| {
+                        let worn = self.equip[s as usize].and_then(|k| self.inv.get(&k)).map(|w| self.item_name(w.0));
+                        let label = format!("{}: {}", menu::SLOTS[s as usize], worn.unwrap_or_else(|| "-".into()));
+                        (label, Item::Equip(s, c, i))
+                    })
+                    .collect();
+            }
             Page::Party
             | Page::PartyKick
             | Page::PartyLeader
@@ -5205,6 +5214,7 @@ impl World {
                 self.use_item(c, i);
             }
             Item::DropItem(c, i) => self.drop_item(c, i),
+            Item::EquipFrom(c, i) => self.equip_from(c, i),
             Item::DropYes(c, i, stage) => {
                 let linkshell = self.inv.get(&(c, i)).is_some_and(|s| s.0 == 0x201);
                 if linkshell && stage < 2 {
@@ -5243,6 +5253,8 @@ impl World {
             Item::Equip(slot, c, i) => {
                 if let Some(m) = &mut self.menu {
                     m.back();
+                    // From the Items list (an item's sub-menu, or its slot question): back to the list.
+                    while matches!(m.page, Page::ItemSub(..)) && m.back() {}
                 }
                 log::info!("equip slot {slot}: container {c} index {i}");
                 let _ = self.net.commands.send(NetCommand::Equip { index: i, slot, container: c });
@@ -6506,8 +6518,8 @@ impl World {
     fn hovered_item(&self, m: &Menu) -> Option<(u8, u8)> {
         let rows = self.menu_rows();
         match rows.get(m.cursor)?.1 {
-            _ if matches!(m.page, Page::ItemSub(..) | Page::DropAsk(..)) => match m.page {
-                Page::ItemSub(c, i) | Page::DropAsk(c, i, _) => Some((c, i)),
+            _ if matches!(m.page, Page::ItemSub(..) | Page::DropAsk(..) | Page::EquipPick(..)) => match m.page {
+                Page::ItemSub(c, i) | Page::DropAsk(c, i, _) | Page::EquipPick(c, i, _) => Some((c, i)),
                 _ => None,
             },
             Item::UseItem(c, i) | Item::Describe(c, i) | Item::Page(Page::ItemSub(c, i)) => Some((c, i)),
@@ -6724,8 +6736,8 @@ impl World {
     /// The Items page: gil, then the temporary items and the inventory in slot order; usable items (a target kind
     /// in the record) are used, the rest describe themselves.
     fn item_rows(&self) -> Vec<(String, Item)> {
-        let gil = self.inv.get(&(0, 0)).map_or(0, |s| s.1);
-        let mut v = vec![(format!("Gil: {gil}"), Item::Line)];
+        // Gil is not listed (user: it isn't an item to pick; Status / Trade show it).
+        let mut v = Vec::new();
         for c in [3u8, 0] {
             for (&(_, i), &(id, count, _)) in self.inv.range((c, 1)..=(c, 255)) {
                 let rec = self.item_rec(id);
@@ -6740,7 +6752,7 @@ impl World {
                 v.push((label, Item::Page(Page::ItemSub(c, i))));
             }
         }
-        if v.len() == 1 {
+        if v.is_empty() {
             v.push(("(nothing yet: the server sends the bag at zone-in)".into(), Item::Line));
         }
         v
@@ -6771,7 +6783,10 @@ impl World {
         for c in Self::WEAR_FROM {
             for (&(_, i), &(id, ..)) in self.inv.range((c, 1)..=(c, 255)) {
                 let Some(r) = self.item_rec(id) else { continue };
-                let fits = r.slots & (1 << slot) != 0 && r.jobs & (1 << job) != 0 && r.level <= level as u16;
+                let fits = r.slots & (1 << slot) != 0
+                    && r.jobs & (1 << job) != 0
+                    && r.level <= level as u16
+                    && self.race_fits(r.races);
                 if fits && self.equip[slot as usize] != Some((c, i)) {
                     v.push((r.name.clone(), Item::Equip(slot, c, i)));
                 }
@@ -6885,10 +6900,60 @@ impl World {
                     && ext.is_some_and(|e| e[0] == 1 && u16::from_le_bytes([e[2], e[3]]) & 0x4000 != 0))
         });
         let free = !self.inv_locks.contains_key(&(c, i)) && !worn;
-        vec![
-            ("Use".into(), if usable { Item::UseItem(c, i) } else { Item::Off }),
-            ("Drop".into(), if free { Item::DropItem(c, i) } else { Item::Off }),
-        ]
+        let mut v = Vec::new();
+        // Equipment can be put on from here too (ours, not retail's): Equip first, greyed when worn, not for our
+        // job / level, or in a container we don't wear from.
+        if self.item_rec(id).is_some_and(|r| r.slots != 0) {
+            v.push(("Equip".into(), if !worn && self.wearable(c, id) { Item::EquipFrom(c, i) } else { Item::Off }));
+        }
+        v.push(("Use".into(), if usable { Item::UseItem(c, i) } else { Item::Off }));
+        v.push(("Drop".into(), if free { Item::DropItem(c, i) } else { Item::Off }));
+        v
+    }
+
+    /// Whether item `id` in container `c` can go on now (equip_rows' rule: our main job and level, a container we
+    /// wear from).
+    fn wearable(&self, c: u8, id: u16) -> bool {
+        let (job, level) = self.stats.as_ref().map_or((0, 0), |s| s.main);
+        Self::WEAR_FROM.contains(&c)
+            && self.item_rec(id).is_some_and(|r| {
+                r.slots != 0 && r.jobs & (1 << job) != 0 && r.level <= level as u16 && self.race_fits(r.races)
+            })
+    }
+
+    /// The record's race bits (1 << race, races 1..8; client/shop.rs) hold ours; unknown race (0) passes.
+    fn race_fits(&self, races: u16) -> bool {
+        self.my_race == 0 || races & (1 << self.my_race) != 0
+    }
+
+    /// Items list Equip: the record's slot; a pair (ears 11 / 12, rings 13 / 14) takes its empty slot (the first when
+    /// both are), and asks which when both are full (user's choice); other several-slot items (Main / Sub) take the
+    /// first.
+    fn equip_from(&mut self, c: u8, i: u8) {
+        let Some(r) = self.inv.get(&(c, i)).and_then(|s| self.item_rec(s.0)) else { return };
+        let first = r.slots.trailing_zeros() as u8;
+        if first >= 16 {
+            return;
+        }
+        let slot = if matches!(first, 11 | 13) && r.slots & (1 << (first + 1)) != 0 {
+            match (self.equip[first as usize], self.equip[first as usize + 1]) {
+                (None, _) => first,
+                (_, None) => first + 1,
+                _ => {
+                    if let Some(m) = &mut self.menu {
+                        m.open(Page::EquipPick(c, i, first));
+                    }
+                    return;
+                }
+            }
+        } else {
+            first
+        };
+        log::info!("equip slot {slot}: container {c} index {i} (from the Items list)");
+        let _ = self.net.commands.send(NetCommand::Equip { index: i, slot, container: c });
+        if let Some(m) = &mut self.menu {
+            while m.page != Page::Items && m.back() {}
+        }
     }
 
     /// The drop question (client/mod.rs Confirm::Drop): group 0xa 0x30 "Really dispose of the %s?", then for the

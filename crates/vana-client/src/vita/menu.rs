@@ -75,6 +75,8 @@ pub enum Page {
     ItemSub(u8, u8),
     /// "Really dispose of the X?" for (container, index); the Linkshell asks twice more (stage 1, 2).
     DropAsk(u8, u8, u8),
+    /// Which of two full slots (ears, rings) the item in (container, index) goes to; the pair's first slot.
+    EquipPick(u8, u8, u8),
     /// Communication: the keyboard, lines sent before, Emotes (a Motion checkbox first: "motion" = motion only),
     /// Job Emotes.
     Communication,
@@ -223,6 +225,9 @@ pub enum Item {
     DropItem(u8, u8),
     /// The drop question's Yes (container, index, stage).
     DropYes(u8, u8, u8),
+    /// Equip the item in (container, index) from the Items list (ours, not retail's): its slot, the empty one of a
+    /// pair, else a question.
+    EquipFrom(u8, u8),
     /// A sub-menu row that can't be picked (greyed).
     Off,
     /// The page before (a question's No).
@@ -744,6 +749,7 @@ impl Menu {
             Page::KeyAsk(_) => "Examine?",
             Page::ItemSub(..) => "Item",
             Page::DropAsk(..) => "Drop",
+            Page::EquipPick(..) => "Equip to",
             Page::Communication => "Communication",
             Page::Debug => "Debug menu",
             Page::Recent => "Lines sent before",
@@ -828,7 +834,8 @@ impl Menu {
             | Page::KeyAsk(_)
             | Page::KeyDesc(_)
             | Page::ItemSub(..)
-            | Page::DropAsk(..) => Vec::new(),
+            | Page::DropAsk(..)
+            | Page::EquipPick(..) => Vec::new(),
             Page::Config => vec![
                 ("Graphics".into(), Item::Page(Page::ConfigGraphics)),
                 ("UI".into(), Item::Page(Page::ConfigUi)),
