@@ -1580,6 +1580,8 @@ struct FxWorld<'a> {
     me: u32,
     /// The weapon skill files the effects asked to put on each character (World.fx_skill_files).
     skill: &'a HashMap<u32, Vec<u32>>,
+    /// World.contacts: the last foot contacts and floor normals.
+    contacts: &'a HashMap<u32, (Vec3, Vec3)>,
 }
 
 impl FxWorld<'_> {
@@ -1589,6 +1591,14 @@ impl FxWorld<'_> {
 }
 
 impl crate::fx::Actors for FxWorld<'_> {
+    fn foot(&self, id: u32) -> Option<Vec3> {
+        self.contacts.get(&id).map(|c| c.0)
+    }
+
+    fn floor(&self, id: u32) -> Option<Vec3> {
+        self.contacts.get(&id).map(|c| c.1)
+    }
+
     fn matrix(&self, id: u32) -> Option<Mat4> {
         if let Some(s) = self.ship(id) {
             return Some(s.2);
@@ -1753,6 +1763,8 @@ struct Foot {
     slot: usize,
     y: f32,
     pos: Vec3,
+    /// The foot point in the world (the contact a step leaves: attach point 0x34).
+    at: Vec3,
     ratio: f32,
     cib: [i8; 3],
 }
@@ -2405,6 +2417,7 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         item_recs: Default::default(),
         item_texts,
         feet: HashMap::new(),
+        contacts: HashMap::new(),
         step_count: 0,
         se_started: Default::default(),
         item_info: Default::default(),
@@ -3031,6 +3044,9 @@ struct World {
     item_texts: ItemTexts,
     /// Each stepping actor's last foot heights (footsteps), and the steps played since the last status line.
     feet: HashMap<u32, [f32; 4]>,
+    /// Each stepping actor's last foot contact and the floor normal under it (client/mod.rs contacts: fx foot /
+    /// floor, where a step's dust starts).
+    contacts: HashMap<u32, (Vec3, Vec3)>,
     step_count: u32,
     /// Sound effects started by the effects since the last status line: se number -> times.
     se_started: std::collections::BTreeMap<u32, u32>,
@@ -4899,7 +4915,13 @@ impl World {
         for (file, name, a1, a2) in std::mem::take(&mut self.stage.fx_stops) {
             self.effects.stop_event_scheduler(file, name, a1, a2);
         }
-        let actors = FxWorld { ships: self.ships.fx_actors(), chars, me: my_id, skill: &self.fx_skill_files };
+        let actors = FxWorld {
+            ships: self.ships.fx_actors(),
+            chars,
+            me: my_id,
+            skill: &self.fx_skill_files,
+            contacts: &self.contacts,
+        };
         let t1 = Instant::now();
         self.effects.tick(&f, &actors);
         // The cutscene camera's frame on its actors, now that they are placed.
@@ -6803,7 +6825,16 @@ impl World {
                     if let Some(&(bone, off)) = m.ch.skeleton.points.get(k)
                         && let Some(b) = anim.posed.get(bone as usize)
                     {
-                        feet_at.push(Foot { id: salt, slot, y: b.at(off).y, pos, ratio: anim.ratio, cib: m.ch.cib });
+                        let at = actor_matrix(pos, face, scale).transform_point3(b.at(off));
+                        feet_at.push(Foot {
+                            id: salt,
+                            slot,
+                            y: b.at(off).y,
+                            pos,
+                            at,
+                            ratio: anim.ratio,
+                            cib: m.ch.cib,
+                        });
                     }
                 }
             }
@@ -6934,12 +6965,14 @@ impl World {
 
     /// client/footsteps.rs steps: a foot point that came down to the root's level (height < 0 -> >= 0) on a moving
     /// actor plays the step of the floor's surface from the zone's footstep folder (`fses`, `fser` in the rain).
-    /// Not here yet: the model file's own folder when the zone's lacks the sound, dust, footprints, the wading
-    /// ripple, event op 0x61 and Sneak silencing.
+    /// Then the surface's dust (`w?00` walking, `0?00` running) from the same folder at the foot. Not here yet: the
+    /// model file's own folder when the zone's lacks the sound, footprints (no decals drawn), the wading ripple,
+    /// event op 0x61 and Sneak silencing.
     fn footsteps(&mut self, at: Vec<Foot>) {
         let my_id = self.my_id();
         let actors = &self.actors;
         self.feet.retain(|id, _| *id == my_id || actors.contains_key(id));
+        self.contacts.retain(|id, _| *id == my_id || actors.contains_key(id));
         let mut hits: HashMap<u32, Foot> = HashMap::new();
         for f in at {
             let prev = self.feet.entry(f.id).or_insert([0.0; 4]);
@@ -6966,7 +6999,10 @@ impl World {
             let name = [b'0', b'0' + sound, c, b'1' + f.cib[2].max(0) as u8];
             // Walking (ratio < 0.5) a little softer than running.
             let level = if f.ratio < 0.5 { 101 } else { 127 };
-            self.effects.footstep(id, None, f.pos, Some(name), None, false, rain && !covered, level);
+            self.contacts.insert(id, (f.at, z.ground.floor_normal(f.pos).unwrap_or(Vec3::Y)));
+            // client/footsteps.rs: the dust unless leg mode 3.
+            let dust = (f.cib[0] != 3).then_some([if level == 101 { b'w' } else { b'0' }, b'0' + surface, b'0', b'0']);
+            self.effects.footstep(id, None, f.pos, Some(name), dust, false, rain && !covered, level);
             self.step_count += 1;
         }
     }
