@@ -7170,7 +7170,9 @@ impl World {
             }
             // client/footsteps.rs: the dust unless leg mode 3.
             let dust = (f.cib[0] != 3).then_some([if level == 101 { b'w' } else { b'0' }, b'0' + surface, b'0', b'0']);
-            self.effects.footstep(id, f.model, f.pos, Some(name), dust, false, rain && !covered, level);
+            // Footprints ('fmrk') on surfaces 3, 4 and 8, unless leg mode 3.
+            let print = f.cib[0] != 3 && matches!(surface, 3 | 4 | 8);
+            self.effects.footstep(id, f.model, f.pos, Some(name), dust, print, rain && !covered, level);
             self.step_count += 1;
         }
     }
