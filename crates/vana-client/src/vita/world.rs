@@ -2986,6 +2986,7 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         trade: Default::default(),
         shop: None,
         synth: Default::default(),
+        inv_max: [0; 18],
     };
     // The Config menu's settings from settings.txt (vita/settings.rs; made with these defaults when missing).
     let (kept, notes) = super::settings::at_start(w.settings());
@@ -3552,6 +3553,8 @@ struct World {
     shop: Option<shop::Shop>,
     /// Synthesis: the window's crystal and slots, the request, the animations (vita/synth.rs).
     synth: synth::Synth,
+    /// s2c 0x01C: each container's ItemNum (1 + its size; 0 before the packet).
+    inv_max: [u8; 18],
     /// The Emotes page's Motion box: emotes go out as "/<emote> motion" (motion only).
     emote_motion: bool,
     /// 0x0DF: (hp, mp, tp, hp%, mp%).
@@ -4459,6 +4462,7 @@ impl World {
             NetEvent::TradeRequest { id, index } => self.on_trade_request(id, index),
             NetEvent::ShopOpen { count } => self.on_shop_open(count),
             NetEvent::SynthResult(a) => self.on_synth_result(a),
+            NetEvent::ItemMax(n, _) => self.inv_max = n,
             NetEvent::SynthOthers(a) => self.on_synth_others(a),
             NetEvent::SynthEffect { id, effect, kind, timer, .. } => self.on_synth_effect(id, effect, kind, timer),
             NetEvent::ShopList { last, entries } => self.on_shop_list(last, &entries),
@@ -7450,7 +7454,8 @@ impl World {
         } else {
             None
         };
-        let held = self.effect_held();
+        // Synthesizing holds us too (retail locks movement for the whole synthesis).
+        let held = self.effect_held() || self.synth_busy();
         let (Some(me), Some(zone)) = (self.me.as_mut(), self.zone.as_ref()) else { return };
         let [x, y] = pad.left;
         let mag = x.hypot(y);

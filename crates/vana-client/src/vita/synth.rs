@@ -56,6 +56,13 @@ impl World {
         self.item_rec(id).is_some_and(|r| r.item_type == 8)
     }
 
+    /// We are synthesizing: a request out, our animation playing, or our status 0x2c (movement is locked).
+    pub(super) fn synth_busy(&self) -> bool {
+        self.synth.waiting.is_some()
+            || self.synth.anims.contains_key(&self.my_id())
+            || self.me.as_ref().is_some_and(|m| m.motion.status == 0x2c)
+    }
+
     /// A crystal in the inventory (container 0: synthesis takes them from there only).
     pub(super) fn synth_crystal_at(&self, c: u8, i: u8) -> bool {
         c == 0 && self.inv.get(&(0, i)).is_some_and(|e| self.is_crystal(e.0))
@@ -64,6 +71,10 @@ impl World {
     /// A crystal's Use (or a pick in the crystal list): the window with that crystal, its slots empty.
     pub(super) fn synth_open(&mut self, slot: u8) {
         let Some(&(id, ..)) = self.inv.get(&(0, slot)) else { return };
+        if !self.synth_free_slot() {
+            self.refuse(0x8c);
+            return;
+        }
         self.synth.crystal = (slot, id);
         self.synth.slots = Default::default();
         match &mut self.menu {
@@ -76,6 +87,12 @@ impl World {
     pub(super) fn synth_slot_inv(&self, k: u8) -> Option<(u8, u8)> {
         let s = self.synth.slots.get(k as usize)?;
         (s.2 > 0).then_some((0, s.0))
+    }
+
+    /// client/synth.rs free_slot: an empty inventory slot within 0x01C's size (unknown size: assumed free).
+    fn synth_free_slot(&self) -> bool {
+        let size = self.inv_max[0] as usize;
+        size == 0 || (1..size).any(|i| self.inv.get(&(0, i as u8)).is_none_or(|e| e.0 == 0))
     }
 
     fn synth_units(&self) -> u32 {
@@ -231,6 +248,10 @@ impl World {
         }
         if units.is_empty() {
             self.refuse(0x63);
+            return;
+        }
+        if !self.synth_free_slot() {
+            self.refuse(0x8c);
             return;
         }
         units.sort_by_key(|u| u.0);
