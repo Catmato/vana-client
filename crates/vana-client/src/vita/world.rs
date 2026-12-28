@@ -1646,7 +1646,7 @@ struct FxWorld<'a> {
     me: u32,
     /// The weapon skill files the effects asked to put on each character (World.fx_skill_files).
     skill: &'a HashMap<u32, Vec<u32>>,
-    /// World.contacts: the last foot contacts and floor normals.
+    /// World.contacts: the last foot contacts (in the actor's frame) and floor normals.
     contacts: &'a HashMap<u32, (Vec3, Vec3)>,
 }
 
@@ -1657,8 +1657,11 @@ impl FxWorld<'_> {
 }
 
 impl crate::fx::Actors for FxWorld<'_> {
+    /// Actor+0x63c is kept relative to its actor: the step dust (attach mode 1 at point 0x34, re-read every frame)
+    /// stays under the feet as the actor moves on (retail; a world point left it a stride behind).
     fn foot(&self, id: u32) -> Option<Vec3> {
-        self.contacts.get(&id).map(|c| c.0)
+        let c = self.chars.get(&id)?;
+        self.contacts.get(&id).map(|k| actor_matrix(c.pos, c.face, 1.0).transform_point3(k.0))
     }
 
     fn floor(&self, id: u32) -> Option<Vec3> {
@@ -1835,6 +1838,7 @@ struct Foot {
     model: Option<u32>,
     ratio: f32,
     cib: [i8; 3],
+    face: f32,
 }
 
 /// The atlas id of the item info window's icon (one cell, replaced per item shown).
@@ -3115,7 +3119,8 @@ struct World {
     item_texts: ItemTexts,
     /// Each stepping actor's last foot heights (footsteps), and the steps played since the last status line.
     feet: HashMap<u32, [f32; 4]>,
-    /// Each stepping actor's last foot contact and the floor normal under it (client/mod.rs contacts: fx foot /
+    /// Each stepping actor's last foot contact in its own frame (actor_matrix without scale) and the floor normal
+    /// under it (client/mod.rs contacts: fx foot /
     /// floor, where a step's dust starts).
     contacts: HashMap<u32, (Vec3, Vec3)>,
     /// The model file each actor last stepped with: a rider and its chocobo / mount share the actor's id here, so a
@@ -6989,6 +6994,7 @@ impl World {
                             model: m.ch.files.first().copied(),
                             ratio: anim.ratio,
                             cib: m.ch.cib,
+                            face,
                         });
                     }
                 }
@@ -7164,7 +7170,8 @@ impl World {
             let name = [b'0', b'0' + sound, c, b'1' + f.cib[2].max(0) as u8];
             // Walking (ratio < 0.5) a little softer than running.
             let level = if f.ratio < 0.5 { 101 } else { 127 };
-            self.contacts.insert(id, (f.at, z.ground.floor_normal(f.pos).unwrap_or(Vec3::Y)));
+            let local = actor_matrix(f.pos, f.face, 1.0).inverse().transform_point3(f.at);
+            self.contacts.insert(id, (local, z.ground.floor_normal(f.pos).unwrap_or(Vec3::Y)));
             if self.step_models.insert(id, f.model).is_some_and(|was| was != f.model) {
                 self.effects.forget_steps(id);
             }
