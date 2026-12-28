@@ -71,6 +71,10 @@ pub enum Page {
     KeyCat(u8),
     KeyAsk(u16),
     KeyDesc(u16),
+    /// An Items row's sub-menu (client/items.rs iuse: Use, Drop) for (container, index).
+    ItemSub(u8, u8),
+    /// "Really dispose of the X?" for (container, index); the Linkshell asks twice more (stage 1, 2).
+    DropAsk(u8, u8, u8),
     /// Communication: the keyboard, lines sent before, Emotes (a Motion checkbox first: "motion" = motion only),
     /// Job Emotes.
     Communication,
@@ -215,6 +219,14 @@ pub enum Item {
     Line,
     /// Use the item in (container, index).
     UseItem(u8, u8),
+    /// Drop the item in (container, index): at once, or asked first (Ex / Rare / augmented / the Linkshell).
+    DropItem(u8, u8),
+    /// The drop question's Yes (container, index, stage).
+    DropYes(u8, u8, u8),
+    /// A sub-menu row that can't be picked (greyed).
+    Off,
+    /// The page before (a question's No).
+    Back,
     /// An item in (container, index) that is not used here (its description shows beside the list).
     Describe(u8, u8),
     /// A key item: its description (after "Examine?" when it is new).
@@ -264,7 +276,7 @@ pub const SOCIAL: [&str; 12] = [
 
 /// Whether a row can be picked (the greyed rows are not).
 pub fn usable(item: &Item) -> bool {
-    !matches!(item, Item::NotYet(_) | Item::Line | Item::TradeNo)
+    !matches!(item, Item::NotYet(_) | Item::Line | Item::TradeNo | Item::Off)
 }
 
 /// The rows Config and the debug menu share: weather effects, near effects at quarter resolution, scene resolution,
@@ -730,6 +742,8 @@ impl Menu {
             Page::EquipFor(_) => "Equip",
             Page::KeyItems | Page::KeyCat(_) | Page::KeyDesc(_) => "Key Items",
             Page::KeyAsk(_) => "Examine?",
+            Page::ItemSub(..) => "Item",
+            Page::DropAsk(..) => "Drop",
             Page::Communication => "Communication",
             Page::Debug => "Debug menu",
             Page::Recent => "Lines sent before",
@@ -812,7 +826,9 @@ impl Menu {
             | Page::KeyItems
             | Page::KeyCat(_)
             | Page::KeyAsk(_)
-            | Page::KeyDesc(_) => Vec::new(),
+            | Page::KeyDesc(_)
+            | Page::ItemSub(..)
+            | Page::DropAsk(..) => Vec::new(),
             Page::Config => vec![
                 ("Graphics".into(), Item::Page(Page::ConfigGraphics)),
                 ("UI".into(), Item::Page(Page::ConfigUi)),

@@ -2224,6 +2224,25 @@ fn party_colour(slots: &crate::client::party::Slots, id: u32, p: usize, here: bo
 /// Greyed rows (not usable now).
 const GREY: [u8; 4] = [128, 128, 128, 255];
 
+/// Breaks text into lines of at most `n` characters at spaces (the menu's '\n' rows); its own newlines kept.
+fn wrap_words(text: &str, n: usize) -> String {
+    let mut out = Vec::new();
+    for para in text.split('\n') {
+        let mut line = String::new();
+        for w in para.split(' ') {
+            if !line.is_empty() && line.chars().count() + 1 + w.chars().count() > n {
+                out.push(std::mem::take(&mut line));
+            }
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(w);
+        }
+        out.push(line);
+    }
+    out.join("\n")
+}
+
 fn i_line(i: &Item) -> bool {
     matches!(i, Item::Line)
 }
@@ -2271,7 +2290,12 @@ fn draw_list_at(hud: &mut Hud, x: f32, w: f32, title: &str, rows: &[(String, [u8
             hud.rect(x + 6.0, y - 1.0, w - 12.0, line_h * n as f32, [80, 90, 160, 160]);
             hud.say(">", x + 12.0, y, [255, 240, 160, 255]);
         }
-        let c = if sel { [255, 240, 160, 255] } else { *colour };
+        // A greyed row keeps a dim highlight under the cursor, so it still reads as unavailable.
+        let c = match sel {
+            true if *colour == GREY => [150, 145, 120, 255],
+            true => [255, 240, 160, 255],
+            false => *colour,
+        };
         for line in label.split('\n') {
             let (left, right) = line.split_once('\t').unwrap_or((line, ""));
             hud.text(&dat::font::encode_sjis(left), x + 28.0, y, c);
@@ -2804,6 +2828,7 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         jobs: None,
         stats: None,
         inv: Default::default(),
+        inv_locks: HashMap::new(),
         equip: [None; 16],
         key_items: vec![0; 128],
         ki_seen: vec![0; 128],
@@ -3482,6 +3507,8 @@ struct World {
     /// (id, count, 0x020's extdata), equipment slot -> (container, index), and the key item bits (0x055, tables
     /// 0..7).
     inv: std::collections::BTreeMap<(u8, u8), (u16, u32, Option<[u8; 24]>)>,
+    /// Each slot's lock byte (0x01F / 0x020 LockFlg; 0 = free, left out): a locked stack can't be dropped.
+    inv_locks: HashMap<(u8, u8), u8>,
     equip: [Option<(u8, u8)>; 16],
     key_items: Vec<u32>,
     /// The key items' seen bits (0x055; ours marked by c2s 0x064 added) and retail's ten categories (keyitems.rs
@@ -4152,7 +4179,12 @@ impl World {
             // only for a new number; it blends from the current mix over the change's time (a Vana'diel minute is
             // 2.4 s), at once with none (the chain goes).
             NetEvent::Music { slot, id } => self.music.set_slot(slot, id),
-            NetEvent::Item { container, index, id, count, ext, .. } => {
+            NetEvent::Item { container, index, id, count, ext, lock, .. } => {
+                if lock == 0 {
+                    self.inv_locks.remove(&(container, index));
+                } else {
+                    self.inv_locks.insert((container, index), lock);
+                }
                 if id == 0 {
                     self.inv.remove(&(container, index));
                 } else {
@@ -4165,8 +4197,13 @@ impl World {
                     }
                 }
             }
-            // The LockFlg (@0xa) marks a stack in use (synthesis, trade): nothing on the Vita reads it yet.
-            NetEvent::ItemNum { container, index, count, lock: _ } => {
+            // The LockFlg (@0xa) marks a stack in use (synthesis, trade, bazaar): it can't be dropped then.
+            NetEvent::ItemNum { container, index, count, lock } => {
+                if lock == 0 {
+                    self.inv_locks.remove(&(container, index));
+                } else {
+                    self.inv_locks.insert((container, index), lock);
+                }
                 if count == 0 {
                     self.inv.remove(&(container, index));
                 } else if let Some(s) = self.inv.get_mut(&(container, index)) {
@@ -5006,6 +5043,8 @@ impl World {
                 ];
             }
             Page::KeyDesc(id) => return self.key_desc_rows(id),
+            Page::ItemSub(c, i) => return self.item_sub_rows(c, i),
+            Page::DropAsk(c, i, stage) => return self.drop_ask_rows(c, i, stage),
             Page::Party
             | Page::PartyKick
             | Page::PartyLeader
@@ -5164,6 +5203,23 @@ impl World {
             Item::UseItem(c, i) => {
                 self.menu = None;
                 self.use_item(c, i);
+            }
+            Item::DropItem(c, i) => self.drop_item(c, i),
+            Item::DropYes(c, i, stage) => {
+                let linkshell = self.inv.get(&(c, i)).is_some_and(|s| s.0 == 0x201);
+                if linkshell && stage < 2 {
+                    if let Some(m) = &mut self.menu {
+                        (m.page, m.cursor) = (Page::DropAsk(c, i, stage + 1), 2);
+                    }
+                } else {
+                    self.drop_now(c, i);
+                }
+            }
+            Item::Off => {}
+            Item::Back => {
+                if let Some(m) = &mut self.menu {
+                    m.back();
+                }
             }
             Item::Describe(..) => {}
             Item::KeyItem(id) => {
@@ -6431,7 +6487,12 @@ impl World {
         } else if m.page == Page::Status || matches!(m.page, Page::KeyDesc(_)) {
             draw_list_at(hud, 24.0, 520.0, m.title(), &rows, None);
         } else {
-            draw_list(hud, m.title(), &rows, m.cursor);
+            // An item's sub-menu is titled with its name.
+            let title = match m.page {
+                Page::ItemSub(c, i) => self.inv.get(&(c, i)).map(|s| self.item_name(s.0)),
+                _ => None,
+            };
+            draw_list(hud, title.as_deref().unwrap_or(m.title()), &rows, m.cursor);
             if m.page == Page::Trade {
                 self.draw_trade_theirs(hud);
             }
@@ -6445,7 +6506,11 @@ impl World {
     fn hovered_item(&self, m: &Menu) -> Option<(u8, u8)> {
         let rows = self.menu_rows();
         match rows.get(m.cursor)?.1 {
-            Item::UseItem(c, i) | Item::Describe(c, i) => Some((c, i)),
+            _ if matches!(m.page, Page::ItemSub(..) | Page::DropAsk(..)) => match m.page {
+                Page::ItemSub(c, i) | Page::DropAsk(c, i, _) => Some((c, i)),
+                _ => None,
+            },
+            Item::UseItem(c, i) | Item::Describe(c, i) | Item::Page(Page::ItemSub(c, i)) => Some((c, i)),
             Item::Equip(_, c, i) if i != 0 => Some((c, i)),
             Item::Page(Page::EquipFor(k)) => self.equip[k as usize],
             _ => None,
@@ -6671,12 +6736,8 @@ impl World {
                     if count > 1 { format!(" x{count}") } else { String::new() },
                     if worn { "  (worn)" } else { "" }
                 );
-                let item = if rec.as_ref().is_some_and(|r| r.targets != 0) && !worn {
-                    Item::UseItem(c, i)
-                } else {
-                    Item::Describe(c, i)
-                };
-                v.push((label, item));
+                let _ = rec;
+                v.push((label, Item::Page(Page::ItemSub(c, i))));
             }
         }
         if v.len() == 1 {
@@ -6805,6 +6866,74 @@ impl World {
         b[0x46..0x48].copy_from_slice(&(table as u16).to_le_bytes());
         log::info!("key item {id} examined (c2s 0x064, table {table})");
         let _ = self.net.commands.send(NetCommand::Packet { id: 0x064, body: b });
+    }
+
+    /// An Items row's sub-menu (client/items.rs iuse_states): Use for items the record marks usable (flag 0x400, not
+    /// equipment) and charged gear that is worn and ready; crystals (synthesis) and maze tabulae are not on the Vita.
+    /// Drop while the slot's lock byte is 0 and it isn't worn.
+    fn item_sub_rows(&self, c: u8, i: u8) -> Vec<(String, Item)> {
+        let Some(&(id, _, ext)) = self.inv.get(&(c, i)) else { return vec![("(gone)".into(), Item::Off)] };
+        let worn = self.equip.contains(&Some((c, i)));
+        let usable = self.item_rec(id).is_some_and(|r| {
+            let gear = matches!(r.item_type, 4 | 5);
+            // Crystals (8: synthesis) and maze tabulae (0x16 / 0x17) open windows the Vita doesn't have yet.
+            let elsewhere = matches!(r.item_type, 8 | 0x16 | 0x17);
+            (!gear && !elsewhere && r.flags & 0x400 != 0)
+                || (gear
+                    && r.max_charges != 0
+                    && worn
+                    && ext.is_some_and(|e| e[0] == 1 && u16::from_le_bytes([e[2], e[3]]) & 0x4000 != 0))
+        });
+        let free = !self.inv_locks.contains_key(&(c, i)) && !worn;
+        vec![
+            ("Use".into(), if usable { Item::UseItem(c, i) } else { Item::Off }),
+            ("Drop".into(), if free { Item::DropItem(c, i) } else { Item::Off }),
+        ]
+    }
+
+    /// The drop question (client/mod.rs Confirm::Drop): group 0xa 0x30 "Really dispose of the %s?", then for the
+    /// Linkshell group 9 0x157 / 0x158. The cursor starts on No.
+    fn drop_ask_rows(&self, c: u8, i: u8, stage: u8) -> Vec<(String, Item)> {
+        let name = self.inv.get(&(c, i)).map(|s| self.item_name(s.0)).unwrap_or_default();
+        let text = match stage {
+            0 => self
+                .item_texts
+                .msg(0x0a, 0x30)
+                .unwrap_or_else(|| "Really dispose of the %s?".into())
+                .replacen("%s", &name, 1),
+            s => self.item_texts.msg(9, if s == 1 { 0x157 } else { 0x158 }).unwrap_or_default(),
+        };
+        vec![(wrap_words(&text, 38), Item::Line), ("Yes".into(), Item::DropYes(c, i, stage)), ("No".into(), Item::Back)]
+    }
+
+    /// Drop (client/items.rs drop_entry): Ex / Rare (record flags 0xc000), augmented (extdata kind 2 / 3) and the
+    /// Linkshell are asked first; anything else goes at once.
+    fn drop_item(&mut self, c: u8, i: u8) {
+        let Some(&(id, _, ext)) = self.inv.get(&(c, i)) else { return };
+        let rare = self.item_rec(id).is_some_and(|r| r.flags & 0xc000 != 0);
+        let aug = ext.is_some_and(|e| matches!(e[0], 2 | 3));
+        if rare || aug || id == 0x201 {
+            if let Some(m) = &mut self.menu {
+                m.open(Page::DropAsk(c, i, 0));
+                m.cursor = 2;
+            }
+        } else {
+            self.drop_now(c, i);
+        }
+    }
+
+    /// client/items.rs drop_now: c2s 0x028 {count = the whole stack, container, index}; back to the Items list.
+    fn drop_now(&mut self, c: u8, i: u8) {
+        if let Some(&(id, count, _)) = self.inv.get(&(c, i)) {
+            log::info!("drop item {id:#x} x{count} from {c}/{i} (c2s 0x028)");
+            let mut b = vec![0u8; 8];
+            b[0..4].copy_from_slice(&count.to_le_bytes());
+            (b[4], b[5]) = (c, i);
+            let _ = self.net.commands.send(NetCommand::Packet { id: 0x028, body: b });
+        }
+        if let Some(m) = &mut self.menu {
+            while m.page != Page::Items && m.back() {}
+        }
     }
 
     /// Uses an item (client/items.rs use_slot, c2s 0x037): on the target when the record allows others and one is
