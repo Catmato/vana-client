@@ -50,6 +50,11 @@ pub enum Page {
     Trade,
     TradePick(u8),
     TradeCount(u8, u8),
+    /// NPC shops (vita/shop.rs): Buy / Sell, the stock, the inventory, how many (sell?, stock index or inventory slot).
+    Shop,
+    ShopBuy,
+    ShopSell,
+    ShopCount(bool, u8),
     /// Retail's main menu (START): page 1 the commands, page 2 the rest (FUN_10140400 / FUN_1014e7b0's children).
     Commands,
     Social,
@@ -131,6 +136,10 @@ pub enum Item {
     TradeNo,
     /// The count page's row: offer that many.
     TradeCountOk,
+    /// Shop rows: a stock row (false, index) or an inventory slot (true, slot); a greyed one; the count page's row.
+    ShopRow(bool, u8),
+    ShopNo,
+    ShopCountOk,
     /// Opens the keyboard.
     Type,
     /// Config > Sound: the /tell notification sound on / off.
@@ -281,7 +290,7 @@ pub const SOCIAL: [&str; 12] = [
 
 /// Whether a row can be picked (the greyed rows are not).
 pub fn usable(item: &Item) -> bool {
-    !matches!(item, Item::NotYet(_) | Item::Line | Item::TradeNo | Item::Off)
+    !matches!(item, Item::NotYet(_) | Item::Line | Item::TradeNo | Item::Off | Item::ShopNo)
 }
 
 /// The rows Config and the debug menu share: weather effects, near effects at quarter resolution, scene resolution,
@@ -721,6 +730,10 @@ impl Page {
     pub fn is_trade(&self) -> bool {
         matches!(self, Page::Trade | Page::TradePick(_) | Page::TradeCount(..))
     }
+
+    pub fn is_shop(&self) -> bool {
+        matches!(self, Page::Shop | Page::ShopBuy | Page::ShopSell | Page::ShopCount(..))
+    }
 }
 
 impl Menu {
@@ -737,6 +750,10 @@ impl Menu {
             Page::Trade => "Trade",
             Page::TradePick(_) => "Trade: choose an item",
             Page::TradeCount(..) => "Trade: how many?",
+            Page::Shop => "Shop",
+            Page::ShopBuy => "Buy",
+            Page::ShopSell => "Sell",
+            Page::ShopCount(..) => "How many?",
             Page::ConfigGraphics => "Graphics",
             Page::ConfigUi => "UI",
             Page::ConfigSound => "Sound",
@@ -820,6 +837,10 @@ impl Menu {
             Page::Trade
             | Page::TradePick(_)
             | Page::TradeCount(..)
+            | Page::Shop
+            | Page::ShopBuy
+            | Page::ShopSell
+            | Page::ShopCount(..)
             | Page::Party
             | Page::PartyKick
             | Page::PartyLeader

@@ -145,6 +145,8 @@ const SEND_GAP: Duration = Duration::from_millis(1000);
 /// The game side of the Lua API (vita/script.rs runs the scripts).
 #[path = "script_api.rs"]
 mod script_api;
+#[path = "shop.rs"]
+mod shop;
 #[path = "trade.rs"]
 mod trade;
 
@@ -2936,6 +2938,7 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         muted: (false, false),
         vol_repeat: None,
         trade: Default::default(),
+        shop: None,
     };
     // The Config menu's settings from settings.txt (vita/settings.rs; made with these defaults when missing).
     let (kept, notes) = super::settings::at_start(w.settings());
@@ -3498,6 +3501,8 @@ struct World {
     vol_repeat: Option<(u32, Instant)>,
     /// Player trade (vita/trade.rs).
     trade: trade::Trade,
+    /// The open NPC shop (vita/shop.rs).
+    shop: Option<shop::Shop>,
     /// The Emotes page's Motion box: emotes go out as "/<emote> motion" (motion only).
     emote_motion: bool,
     /// 0x0DF: (hp, mp, tp, hp%, mp%).
@@ -4403,6 +4408,10 @@ impl World {
             NetEvent::Action(a) => self.on_action(&a),
             NetEvent::Emote { caster, target, emote, param, mode } => self.on_emote(caster, target, emote, param, mode),
             NetEvent::TradeRequest { id, index } => self.on_trade_request(id, index),
+            NetEvent::ShopOpen { count } => self.on_shop_open(count),
+            NetEvent::ShopList { last, entries } => self.on_shop_list(last, &entries),
+            NetEvent::ShopBuy { index, count } => self.on_shop_buy(index, count),
+            NetEvent::ShopSell { price, slot, kind, count } => self.on_shop_sell(price, slot, kind, count),
             NetEvent::TradeResponse { id, kind, index } => self.on_trade_response(id, kind, index),
             NetEvent::TradeTheirs { n, counter, item, slot, attr } => {
                 self.on_trade_theirs(n, counter, item, slot, attr)
@@ -5077,6 +5086,7 @@ impl World {
             | Page::AllianceLeader
             | Page::Invite { .. } => return self.party_rows(m.page),
             Page::Trade | Page::TradePick(_) | Page::TradeCount(..) => return self.trade_rows(m.page),
+            Page::Shop | Page::ShopBuy | Page::ShopSell | Page::ShopCount(..) => return self.shop_rows(m.page),
             _ => {}
         }
         m.items(&menu::Ctx {
@@ -5133,6 +5143,17 @@ impl World {
             return;
         }
         // The trade count page: LEFT / RIGHT 10, L / R 1 (held, they repeat).
+        if let Page::ShopCount(sell, idx) = m.page {
+            let step: i32 = [(button::LEFT, -10), (button::RIGHT, 10), (button::L_TRIGGER, -1), (button::R_TRIGGER, 1)]
+                .iter()
+                .filter(|(b, _)| tap(*b) || repeat & *b != 0)
+                .map(|b| b.1)
+                .sum();
+            if step != 0 {
+                self.shop_count_step(sell, idx, step);
+                return;
+            }
+        }
         if let Page::TradeCount(_, inv) = m.page {
             let step: i32 = [(button::LEFT, -10), (button::RIGHT, 10), (button::L_TRIGGER, -1), (button::R_TRIGGER, 1)]
                 .iter()
@@ -5208,6 +5229,7 @@ impl World {
             | Item::TradePut(..)
             | Item::TradeNo
             | Item::TradeCountOk => self.trade_pick(item),
+            Item::ShopRow(..) | Item::ShopNo | Item::ShopCountOk => self.shop_pick(item),
             Item::Page(p) => {
                 m.open(p);
                 if p == Page::Scripts {
@@ -6544,6 +6566,10 @@ impl World {
             if m.page == Page::Trade && self.trade.is_open() {
                 self.draw_trade_theirs(hud);
             }
+            // A shop's ware (not ours yet): its description by id.
+            if let Some((idx, id)) = self.shop_hovered_ware(m) {
+                self.draw_item_panel(hud, (0xfe, idx), id, None, None, false, 24.0 + 340.0 + 8.0, 72.0, None);
+            }
             if let Some(key) = self.hovered_item(m) {
                 let x = 24.0 + 340.0 + 8.0;
                 let mut y = self.draw_item_info(hud, key, x, 72.0, None);
@@ -6568,6 +6594,11 @@ impl World {
                 Page::ItemSub(c, i) | Page::DropAsk(c, i, _) | Page::EquipPick(c, i, _) => Some((c, i)),
                 _ => None,
             },
+            _ if matches!(m.page, Page::ShopCount(true, _)) => match m.page {
+                Page::ShopCount(true, i) => Some((0, i)),
+                _ => None,
+            },
+            Item::ShopRow(true, i) => Some((0, i)),
             Item::UseItem(c, i) | Item::Describe(c, i) | Item::Page(Page::ItemSub(c, i)) => Some((c, i)),
             Item::Equip(_, c, i) if i != 0 => Some((c, i)),
             Item::Page(Page::EquipFor(k)) => self.equip[k as usize],
@@ -8345,6 +8376,7 @@ impl World {
             self.menu = Some(Menu::new(Page::Commands));
         }
         self.trade_update();
+        self.shop_update();
         if self.settings_dirty
             && !self.menu.as_ref().is_some_and(|m| {
                 matches!(m.page, Page::ConfigGraphics | Page::ConfigUi | Page::ConfigSound | Page::Debug)
