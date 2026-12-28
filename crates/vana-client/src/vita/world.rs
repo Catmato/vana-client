@@ -3569,6 +3569,10 @@ impl World {
                 }
                 self.event_pending = None;
                 self.event_ending = false;
+                if !self.stage.plain() {
+                    log::info!("zoning clears the event's screen fade {:?}", self.stage.multiply());
+                }
+                self.stage.clear_screen();
                 self.area_loading = None;
                 self.stage.area_busy = false;
                 self.waiting_since = Instant::now();

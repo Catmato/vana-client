@@ -470,7 +470,10 @@ impl Stage {
         let f = |v: u8| v as f32 / 255.0;
         let now = self.tick;
         match code {
-            0x0f => self.fade = (self.lerp(self.fade), m, now, (ticks - 1.0).max(0.0)),
+            0x0f => {
+                log::info!("event fade to {m:?} over {ticks} ticks");
+                self.fade = (self.lerp(self.fade), m, now, (ticks - 1.0).max(0.0))
+            }
             0x51 => self.level = (self.lerp(self.level), m, now, (ticks - 1.0).max(0.0)),
             0x72 => {
                 log::info!("event flash {c:?} over {ticks} ticks");
@@ -483,6 +486,16 @@ impl Stage {
             }
             _ => {}
         }
+    }
+
+    /// A zone change: the screen back to normal (the desktop's `world.screen = Default::default()` at zone-in). An
+    /// event that faded the scene out (op 0x0f) and zoned us before its fade back (the Cavernous Maw's warp to
+    /// Abyssea) left the multiply at black for every zone after: the world drawn black under the HUD.
+    pub fn clear_screen(&mut self) {
+        let d = Stage::default();
+        (self.fade, self.level, self.flash, self.blur) = (d.fade, d.level, d.flash, d.blur);
+        (self.cross, self.cross_new) = (None, false);
+        self.fx_crosses.clear();
     }
 
     /// Op 0x10 in an event's effect task: a crossfade over `ticks`.
@@ -636,6 +649,7 @@ impl Stage {
             self.shot = Some(Shot { file: f, file_id, tag, path, start: now, ticks, from, follow, who, frame: None });
         }
         if let Some((to, at, ticks)) = fade {
+            log::info!("event fade to {to:?} over {ticks} ticks");
             self.fade = (self.lerp(self.fade), to, at, ticks);
         }
         if let Some((to, at, ticks)) = level {
