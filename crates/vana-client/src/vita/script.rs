@@ -80,6 +80,8 @@ pub enum Cmd {
     /// A setting by its script name (vita/script_api.rs set_setting).
     Set(String, Value),
     Quit,
+    /// test.keyboard(text): the open keyboard closed with this text, as if typed.
+    Keyboard(String),
 }
 
 /// One frame's measurements (world.rs run fills it after the swap while a script or the remote control runs).
@@ -723,6 +725,13 @@ fn test_table(lua: &Lua) -> mlua::Result<Table> {
             let mut s = st.borrow_mut();
             s.held.clear();
             s.sticks = [None, None];
+            Ok(())
+        })?,
+    )?;
+    t.set(
+        "keyboard",
+        lua.create_function(|lua, text: String| {
+            push(lua, Cmd::Keyboard(text));
             Ok(())
         })?,
     )?;

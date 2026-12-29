@@ -217,6 +217,12 @@ pub(super) fn apply(w: &mut World, c: Cmd, shot: &mut Vec<u32>) {
         Cmd::Target(n) => w.target_named(&n),
         Cmd::Quit => w.script_sends.push_back(ScriptSend::Line("/logout".into())),
         Cmd::Set(name, v) => set_setting(w, &name, &v),
+        Cmd::Keyboard(text) => {
+            if let Some(ime) = &mut w.ime {
+                ime.abort();
+                w.ime_answer = Some(text);
+            }
+        }
     }
 }
 

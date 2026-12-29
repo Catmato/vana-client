@@ -26,7 +26,7 @@ in the same commit that removes the code.
   `vita/mod.rs`'s `LOG_TAP`, and the stay-awake ticks it triggers (`sys::stay_awake`, `World.awake_until`).
 - **autotest.txt** (`vita/autotest.rs`) and the `autotest.lua` start (`AUTO_LUA_DELAY`, `World::run_script`'s
   autotest path).
-- **The Lua `test` table** (`vita/script.rs`): pad injection, `test.set`, measurements, `test.record`
+- **The Lua `test` table** (`vita/script.rs`): pad injection, `test.keyboard`, `test.set`, measurements, `test.record`
   (`run_NNN_results.jsonl`), `test.shot`, spots, `test.quit`. LUA SCRIPTING ITSELF STAYS as a feature (decided
   2026-12-16): keep the runtime, `game` / `chat` / `events`, `/lua run|stop|list` and the scripts list; drop only
   `test`. Rewrite `docs/vita-scripts.md` for players (no test API).

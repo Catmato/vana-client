@@ -377,6 +377,7 @@ unsafe extern "C" {
     fn sceImeDialogGetStatus() -> i32;
     fn sceImeDialogGetResult(result: *mut ImeDialogResult) -> i32;
     fn sceImeDialogTerm() -> i32;
+    fn sceImeDialogAbort() -> i32;
 }
 
 impl Ime {
@@ -425,6 +426,11 @@ impl Ime {
             return None;
         }
         Some(ime)
+    }
+
+    /// Closes the dialog as if cancelled (a script answering it: test.keyboard); poll then finishes it.
+    pub fn abort(&mut self) {
+        unsafe { sceImeDialogAbort() };
     }
 
     /// While it runs, None; then Some(the text), or Some(None) when cancelled.

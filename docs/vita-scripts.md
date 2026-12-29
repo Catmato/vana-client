@@ -132,6 +132,7 @@ coroutine, so it may sleep.
 - `test.record(name, value)` adds a JSON line `{"name": ..., "data": ...}` to `logs/run_NNN_results.jsonl`, and to
   the run log.
 - `test.shot()` takes a screenshot (`run_NNN_shot_N.png`) and returns its number.
+- `test.keyboard(text)` closes the open system keyboard as if `text` had been typed (nothing when none is open).
 - `test.note(text)` puts a marker in the run log.
 - `test.stats()` writes the status lines now and starts their window again.
 - `test.quit()` logs out (a real /logout); the app closes when the server lets the character go.

@@ -142,6 +142,8 @@ enum ScriptSend {
 /// The least time between a script's typed lines (World.script_sends).
 const SEND_GAP: Duration = Duration::from_millis(1000);
 
+#[path = "bazaar.rs"]
+mod bazaar;
 #[path = "guild.rs"]
 mod guild;
 #[path = "itemsort.rs"]
@@ -2920,6 +2922,7 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         start_used: false,
         menu: None,
         ime: None,
+        ime_answer: None,
         history: load_history(),
         home_at: None,
         me_drawn: 0,
@@ -3001,6 +3004,7 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         rows_stale: Cell::new(true),
         guild: Default::default(),
         ls: Default::default(),
+        bazaar: Default::default(),
         synth: Default::default(),
         inv_max: [0; 18],
         item_view: Default::default(),
@@ -3575,6 +3579,8 @@ struct World {
     guild: guild::Guild,
     /// Which linkshells are worn and their message state (vita/linkshell.rs).
     ls: linkshell::LsState,
+    /// Set Bazaar: our prices, the list's state, customers (vita/bazaar.rs).
+    bazaar: bazaar::Bazaar,
     /// Synthesis: the window's crystal and slots, the request, the animations (vita/synth.rs).
     synth: synth::Synth,
     /// s2c 0x01C: each container's ItemNum (1 + its size; 0 before the packet).
@@ -3649,6 +3655,8 @@ struct World {
     /// The START menu, the keyboard dialog, and the lines sent before (ux0:data/vana-client/history.txt).
     menu: Option<Menu>,
     ime: Option<Ime>,
+    /// test.keyboard's text for the keyboard being closed.
+    ime_answer: Option<String>,
     history: Vec<String>,
     /// When we asked to go to our home point (KO'd).
     home_at: Option<Instant>,
@@ -4291,7 +4299,10 @@ impl World {
             // only for a new number; it blends from the current mix over the change's time (a Vana'diel minute is
             // 2.4 s), at once with none (the chain goes).
             NetEvent::Music { slot, id } => self.music.set_slot(slot, id),
-            NetEvent::Item { container, index, id, count, ext, lock, .. } => {
+            NetEvent::Item { container, index, id, count, ext, lock, price } => {
+                if container == 0 {
+                    self.bazaar_item(index, id, price);
+                }
                 if lock == 0 {
                     self.inv_locks.remove(&(container, index));
                 } else {
@@ -4518,6 +4529,8 @@ impl World {
             NetEvent::GuildOpen { stat, time } => self.on_guild_open(stat, time),
             NetEvent::LinkshellEquip { num, index, bag } => self.on_ls_equip(num, index, bag),
             NetEvent::LinkshellMessage(p) => self.on_ls_message(&p),
+            NetEvent::BazaarShopper { state, hide, name } => self.on_bazaar_shopper(state, hide, &name),
+            NetEvent::BazaarSale { count, item, name } => self.on_bazaar_sale(count, item, name),
             NetEvent::GuildList { sell, stat, entries } => self.on_guild_list(sell, stat, &entries),
             NetEvent::GuildResult { sell, item, count, trade } => self.on_guild_result(sell, item, count, trade),
             NetEvent::TradeResponse { id, kind, index } => self.on_trade_response(id, kind, index),
@@ -5214,6 +5227,7 @@ impl World {
             Page::Trade | Page::TradePick(_) | Page::TradeCount(..) => return self.trade_rows(m.page),
             Page::Shop | Page::ShopBuy | Page::ShopSell | Page::ShopCount(..) => return self.shop_rows(m.page),
             p if p.is_guild() => return self.guild_rows(p),
+            Page::Bazaar => return self.bazaar_rows(),
             Page::Linkshell | Page::LinkshellSub(..) | Page::LinkshellSwitch(..) | Page::LinkshellDrop(..) => {
                 return self.ls_page_rows(m.page);
             }
@@ -5421,6 +5435,8 @@ impl World {
             | Item::LsPearl(_)
             | Item::LsDropYes
             | Item::LsCancel => self.ls_pick(item),
+            Item::BazaarOpen => self.bazaar_open(),
+            Item::BazaarSlot(_) | Item::BazaarNo => self.bazaar_pick(item),
             Item::SynthCrystalPick(_)
             | Item::SynthSlot(_)
             | Item::SynthPut(..)
@@ -6571,10 +6587,16 @@ impl World {
         let Some(ime) = &mut self.ime else { return };
         let Some(r) = ime.poll() else { return };
         self.ime = None;
+        // A script's answer (test.keyboard): the dialog was aborted, the text stands in for what was typed.
+        let r = self.ime_answer.take().map(Some).unwrap_or(r);
         // The keyboard's buttons are still down this frame: they must not act again in the world.
         self.pad_was = u32::MAX;
         if self.trade.asking_gil {
             self.trade_gil_typed(r);
+            return;
+        }
+        if self.bazaar.asking.is_some() {
+            self.bazaar_typed(r);
             return;
         }
         if let Some(line) = r {
@@ -6785,6 +6807,7 @@ impl World {
                 Page::Trade => self.trade.npc.map(|(n, _)| format!("Trade: {}", self.trade_name(n))),
                 p if p.is_guild() => self.guild_title(p),
                 Page::LinkshellSub(..) | Page::LinkshellSwitch(..) | Page::LinkshellDrop(..) => self.ls_title(m.page),
+                Page::Bazaar => Some(self.bazaar_title()),
                 p if p.is_shop() => self.shop_title(p),
                 Page::Items => Some("Items   (TRIANGLE: Sort)".into()),
                 Page::ItemSortManual => Some(self.manual_title()),
@@ -6852,7 +6875,7 @@ impl World {
                 Some((0, i))
             }
             Item::BinTake(i) | Item::BinNo(i, _) => Some((17, i)),
-            Item::GuildSlot(i) => Some((0, i)),
+            Item::GuildSlot(i) | Item::BazaarSlot(i) => Some((0, i)),
             Item::SynthSlot(k) => Some(self.synth_slot_inv(k)?),
             Item::UseItem(c, i) | Item::Describe(c, i) | Item::Page(Page::ItemSub(c, i)) => Some((c, i)),
             Item::Equip(_, c, i) if i != 0 => Some((c, i)),
@@ -8643,6 +8666,7 @@ impl World {
         self.shop_update();
         self.guild_update();
         self.ls_update();
+        self.bazaar_update();
         self.synth_update();
         self.sort_tick();
         if self.settings_dirty

@@ -63,6 +63,8 @@ pub enum Page {
     GuildCount(bool, u8),
     /// Synthesis (vita/synth.rs): our crystals, the window (crystal + 8 slots), slot k's inventory, how many of a
     /// stack (slot, inventory slot).
+    /// Set Bazaar's price list (vita/bazaar.rs).
+    Bazaar,
     /// The Linkshell menu (vita/linkshell.rs): the shells, one shell's choices (bag, slot), "take off the worn one?"
     /// (linkshell n, bag, slot), "drop it?" (bag, slot, stage: a holder asks twice).
     Linkshell,
@@ -177,6 +179,10 @@ pub enum Item {
     SynthCountOk,
     SynthGo,
     SynthNo,
+    /// Set Bazaar (vita/bazaar.rs): open the price list (c2s 0x10B), price this inventory slot, a greyed row.
+    BazaarOpen,
+    BazaarSlot(u8),
+    BazaarNo,
     /// Linkshell rows (vita/linkshell.rs): a shell (bag, slot), a greyed one, a refusal with why, ask for linkshell
     /// n's message, equip as n (0 unequip) the shell in (bag, slot), Yes over a worn one, create a pearl of n, drop
     /// Yes, back to the list.
@@ -355,6 +361,7 @@ pub fn usable(item: &Item) -> bool {
             | Item::Line
             | Item::LsNo(..)
             | Item::LsWhy(_)
+            | Item::BazaarNo
             | Item::TradeNo
             | Item::Off
             | Item::ShopNo
@@ -856,6 +863,7 @@ impl Menu {
             Page::SynthCount(..) => "Synthesis: how many?",
             Page::ItemSort => "Sort",
             Page::Linkshell => "Linkshell",
+            Page::Bazaar => "Set Bazaar",
             Page::LinkshellSub(..) => "Linkshell",
             Page::LinkshellSwitch(..) => "Take off the worn one?",
             Page::LinkshellDrop(..) => "Drop it?",
@@ -937,6 +945,7 @@ impl Menu {
                 .map(|(k, &name)| {
                     let item = match k {
                         2 => Item::Page(Page::KeyItems),
+                        4 => Item::BazaarOpen,
                         6 => Item::Page(Page::Config),
                         8 => Item::Page(Page::Communication),
                         9 => Item::Clock,
@@ -966,6 +975,7 @@ impl Menu {
             | Page::SynthPick(_)
             | Page::SynthCount(..)
             | Page::ItemSort
+            | Page::Bazaar
             | Page::Linkshell
             | Page::LinkshellSub(..)
             | Page::LinkshellSwitch(..)
