@@ -1,6 +1,7 @@
 //! Set Bazaar (client/bazaar.rs + shop.rs's price source, MODLOG "Set Bazaar"): the inventory with our prices.
-//! Opening it sends c2s 0x10B (LSB: prices may be set, browsers are sent away); a row's price is typed on the system
-//! keyboard (retail's moneyctr; 0 takes the item off) and sent as c2s 0x10A; leaving with a priced row sends c2s
+//! Opening it sends c2s 0x10B (LSB: prices may be set, browsers are sent away); a row's price is set with the gil
+//! selector (vita/moneyctr.rs, retail's moneyctr; 0 takes the item off) and sent as c2s 0x10A; leaving with a priced
+//! row sends c2s
 //! 0x109, which opens the bazaar. A priced stack is locked (0x19) and carries its price in s2c 0x020. The seller's
 //! lines: s2c 0x108 (a customer comes or goes) and 0x10A (a sale). Not done: the comment editor, buying from
 //! another player's bazaar.
@@ -16,8 +17,6 @@ const ON_SALE: u8 = 0x19;
 pub(super) struct Bazaar {
     /// Set Prices is up (0x10B sent); 0x109 is owed when it closes with a priced row.
     pub open: bool,
-    /// The inventory slot whose price the keyboard is asking for.
-    pub asking: Option<u8>,
     /// s2c 0x020's price per inventory slot (0 none).
     pub prices: HashMap<u8, u32>,
     /// Customers browsing (s2c 0x108).
@@ -64,7 +63,7 @@ impl World {
 
     /// Each frame: Set Prices left (the page gone, the menu closed) sends 0x109 when a row is priced (FUN_101de6f0).
     pub(super) fn bazaar_update(&mut self) {
-        let up = self.menu.as_ref().is_some_and(|m| m.page == Page::Bazaar) || self.bazaar.asking.is_some();
+        let up = self.menu.as_ref().is_some_and(|m| m.page == Page::Bazaar) || self.money.is_some();
         if !self.bazaar.open || up {
             return;
         }
@@ -82,7 +81,11 @@ impl World {
             .map(|(i, id, n)| {
                 let name = if n > 1 { format!("{} x{n}", self.item_name(id)) } else { self.item_name(id) };
                 let price = self.bazaar.prices.get(&i).copied().unwrap_or(0);
-                let label = if self.on_sale(i) && price > 0 { format!("{name}\t{} G", gil_text(price)) } else { name };
+                let label = if self.on_sale(i) && price > 0 {
+                    format!("{name}\t{} G", moneyctr::gil_text(price))
+                } else {
+                    name
+                };
                 (label, if self.bazaar_barred(i, id) { Item::BazaarNo } else { Item::BazaarSlot(i) })
             })
             .collect()
@@ -100,18 +103,13 @@ impl World {
         };
         let current = if self.on_sale(slot) { self.bazaar.prices.get(&slot).copied().unwrap_or(0) } else { 0 };
         let name = self.inv.get(&(0, slot)).map(|s| self.item_name(s.0)).unwrap_or_default();
-        self.ime = Ime::open_number(&format!("Price for {name} (0: not for sale)"), &current.to_string());
-        self.bazaar.asking = self.ime.is_some().then_some(slot);
+        let title = format!("Price for {name} (0: not for sale)");
+        self.money = Some(moneyctr::MoneyCtr::new(moneyctr::Ask::Bazaar(slot), title, PRICE_MAX, current));
     }
 
-    /// The keyboard closed: c2s 0x10A {slot, price} (FUN_100e0250); nothing for a cancel or a price too high.
-    pub(super) fn bazaar_typed(&mut self, text: Option<String>) {
-        let Some(slot) = self.bazaar.asking.take() else { return };
-        let Some(price) = text.and_then(|t| t.trim().replace(',', "").parse::<u32>().ok()) else { return };
-        if price > PRICE_MAX {
-            self.print(&format!("The highest price is {} G.", gil_text(PRICE_MAX)), [0xff, 0x90, 0x90, 0xff]);
-            return;
-        }
+    /// The selector closed: c2s 0x10A {slot, price} (FUN_100e0250); nothing when it was left.
+    pub(super) fn bazaar_priced(&mut self, slot: u8, price: Option<u32>) {
+        let Some(price) = price else { return };
         let mut b = vec![0u8; 8];
         b[0] = slot;
         b[4..8].copy_from_slice(&price.to_le_bytes());
@@ -142,14 +140,5 @@ impl World {
         log::info!("bazaar: 0x10A sold {count} of {item}");
         let ctx = Ctx { work: [item as i32, count as i32, 0, 0, 0], strings: [name, String::new()], ..self.ctx() };
         self.print_system(0x5c, &ctx);
-    }
-}
-
-/// inventory.rs gil_text (desktop-only): thousands separated.
-fn gil_text(g: u32) -> String {
-    match g {
-        0..1000 => format!("{g}"),
-        1000..1_000_000 => format!("{},{:03}", g / 1000, g % 1000),
-        _ => format!("{},{:03},{:03}", g / 1_000_000, g / 1000 % 1000, g % 1000),
     }
 }

@@ -154,6 +154,8 @@ mod journal;
 mod linkshell;
 #[path = "map.rs"]
 mod map;
+#[path = "moneyctr.rs"]
+mod moneyctr;
 /// The game side of the Lua API (vita/script.rs runs the scripts).
 #[path = "script_api.rs"]
 mod script_api;
@@ -3018,6 +3020,7 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         bazaar: Default::default(),
         search: search::Search { addr: Some(search_addr), ..Default::default() },
         map: map::MapState { regions: map_regions, ..Default::default() },
+        money: None,
         journal: journal::Journal {
             expansions,
             titles,
@@ -3606,6 +3609,8 @@ struct World {
     journal: journal::Journal,
     /// The map window (vita/map.rs).
     map: map::MapState,
+    /// The gil selector while it asks for a value (vita/moneyctr.rs).
+    money: Option<moneyctr::MoneyCtr>,
     /// Synthesis: the window's crystal and slots, the request, the animations (vita/synth.rs).
     synth: synth::Synth,
     /// s2c 0x01C: each container's ItemNum (1 + its size; 0 before the packet).
@@ -3909,11 +3914,13 @@ struct UiSnap {
     door: Option<(usize, usize)>,
     choice: Option<usize>,
     target: Option<u32>,
+    /// The gil selector is up.
+    money: bool,
 }
 
 /// The interface sound for a change (audio::Ui; client/mod.rs plays the same ids): a menu opened (START menu and door
 /// menu 0014, the action menu 0011), closed or a page back (CIRCLE: cancel 0003, else the pick 0002), a page deeper
-/// or a row chosen in place (0002), the cursor moved (0001); a target set (0009), switched (0010), cleared (0003).
+/// or a row chosen in place (0002), the cursor moved (0001), the gil selector closed (0002 / 0003); a target set (0009), switched (0010), cleared (0003).
 fn ui_sound(a: &UiSnap, b: &UiSnap, pressed: u32) -> Option<crate::audio::Ui> {
     use crate::audio::Ui;
     let back = pressed & button::CIRCLE != 0;
@@ -3927,6 +3934,10 @@ fn ui_sound(a: &UiSnap, b: &UiSnap, pressed: u32) -> Option<crate::audio::Ui> {
         (Some(_), Some(_)) if pick => Some(Ui::Select),
         _ => None,
     };
+    // The gil selector: nothing on its arrows (FUN_10140bc0), the pick or cancel when it closes.
+    if a.money && !b.money {
+        return Some(if back { Ui::Cancel } else { Ui::Select });
+    }
     menu(a.menu, b.menu, Ui::Open)
         .or_else(|| menu(a.act, b.act, Ui::ActionMenu))
         .or_else(|| menu(a.door, b.door, Ui::Open))
@@ -6635,10 +6646,6 @@ impl World {
             self.trade_gil_typed(r);
             return;
         }
-        if self.bazaar.asking.is_some() {
-            self.bazaar_typed(r);
-            return;
-        }
         if self.search.asking_name {
             self.search_name_typed(r);
             return;
@@ -8665,6 +8672,7 @@ impl World {
             door: self.mogdoor.as_ref().map(|m| (m.list as usize, m.sel)),
             choice: self.event.as_ref().and_then(|e| e.choice()).map(|c| c.cursor),
             target: self.target,
+            money: self.money.is_some(),
         }
     }
 
@@ -8698,6 +8706,10 @@ impl World {
         }
         // The map window has the buttons while it is open.
         if self.map_buttons(&tap) {
+            return;
+        }
+        // So does the gil selector.
+        if self.money_buttons(pressed, pad.buttons) {
             return;
         }
         // L3: first person on / off (retail's key function 0x10; the desktop's toggle_first).
@@ -11429,6 +11441,7 @@ impl World {
         // would show through the boxes.
         self.draw_map(&mut hud);
         self.draw_menu(&mut hud);
+        self.draw_money(&mut hud);
         hud.draw();
         self.hud = Some(hud);
     }
