@@ -1,8 +1,8 @@
 //! The main menu's Missions and Quests rows (client/missions.rs, client/quests.rs; MODLOG "Missions", "Quests"): the
 //! store s2c 0x056 fills and the rules that turn it into rows are client/journal.rs, shared with the desktop; the
-//! names and descriptions are the journal files (dat/journal.rs), read on a thread at login (3.9 s on the console). Missions: the logs our
-//! expansions allow (TVR once RoV is past 340), each with its current and completed missions; Quests: the areas, each
-//! with its current and completed quests. An entry opens its description. Read only, as retail's.
+//! names and descriptions are the journal files (dat/journal.rs), read on a thread at login (4-6 s on the console).
+//! Missions: the logs our expansions allow (TVR once RoV is past 340), each with its current and completed missions;
+//! Quests: the areas, each with its current and completed quests. An entry opens its description. Read only.
 
 use super::*;
 use crate::client::journal::{self, Row};
@@ -52,7 +52,7 @@ impl World {
         }
     }
 
-    /// Each frame until the name files are in.
+    /// Each frame: takes the name files from the "journal" thread once they are read.
     pub(super) fn journal_update(&mut self) {
         let Some(rx) = &self.journal.loading else { return };
         let Ok(logs) = rx.try_recv() else { return };
@@ -61,7 +61,8 @@ impl World {
         self.rows_stale.set(true);
     }
 
-    /// client/missions.rs shown_logs: the three nations, then those whose expansion is enabled.
+    /// client/missions.rs shown_logs: the three nations, then those whose expansion is enabled (TVR once RoV is past
+    /// 340).
     fn shown_logs(&self) -> Vec<usize> {
         let (e, s) = (self.journal.expansions, &self.journal.store);
         (0..15).filter(|&l| (l < 3 || e >> journal::MISSION_BITS[l] & 1 != 0) && !(l == 11 && s.rov < 0x154)).collect()
@@ -116,6 +117,7 @@ impl World {
                 let f = logs.quests.get(a).unwrap_or(&empty);
                 let s = &self.journal.store;
                 let mut v = vec![(self.g12(0x36), Item::Line)];
+                // client/quests.rs rows: current = held and (repeatable '+' or not completed); completed; file order.
                 let list = |done: bool, v: &mut Vec<(String, Item)>| {
                     let at = v.len();
                     for (i, e) in f.entries.iter().enumerate() {
@@ -163,7 +165,8 @@ impl World {
         match item {
             Item::MissionLog(l) => {
                 m.open(Page::MissionLog(l));
-                // The first row is "Current:" (retail's cursor starts on row 1).
+                // Row 0 is the "Current:" heading, which the cursor doesn't skip: start on the first entry (as
+                // client/missions.rs show_log).
                 m.cursor = 1;
             }
             Item::QuestArea(a) => {

@@ -2,8 +2,8 @@
 //! list pages instead of "menu    trade" / "menu    gift". c2s 0x032 asks, the other side accepts by choosing Trade
 //! (c2s 0x033 Start), s2c 0x022 Start opens Page::Trade (our eight slots, gil, OK, Cancel; their offer in a panel
 //! beside it); offers go as c2s 0x034 and come back as s2c 0x025 (ours) / 0x023 (theirs); both OKs (0x033 Make) end it
-//! with 0x022 End. While a trade is open the page stays up (retail's window is modal); CIRCLE moves to Cancel. NPC
-//! hand-overs (c2s 0x036) are not done yet.
+//! with 0x022 End. While a trade is open the page stays up (retail's window is modal); CIRCLE moves to Cancel. An
+//! NPC target gets the hand-over window instead (the same page; items and gil go in one c2s 0x036).
 
 use super::*;
 
@@ -101,8 +101,8 @@ impl World {
     }
 
     /// The main menu's Trade (FUN_1013fe70 / FUN_1013fd30): a pending request wins (Start, if the requester is
-    /// still in reach); else the target: a monster refuses (7031 0x1c), none 0x1d, an NPC is not done yet, a player
-    /// is asked (FUN_10151e40).
+    /// still in reach); else the target: a monster refuses (7031 0x1c), none 0x1d, an NPC in reach gets the hand-over
+    /// window (out of reach 7031 9), a player is asked (FUN_10151e40).
     pub(super) fn trade_start(&mut self) {
         if let Some((id, _)) = self.trade.incoming {
             if self.trade_in_reach(id) {

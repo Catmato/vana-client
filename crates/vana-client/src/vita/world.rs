@@ -3947,7 +3947,8 @@ impl World {
     /// Handles one event; true when we are logged out.
     fn event(&mut self, e: NetEvent) -> Result<bool> {
         // An event may change what a menu row shows (the bag, a list, the party); not the frequent ones (positions,
-        // actions, battle and chat lines): what rows take from those is picked up within ROWS_MAX_AGE.
+        // actions, battle and chat lines, schedulers, emotes): what rows take from those is picked up within
+        // ROWS_MAX_AGE.
         let frequent = matches!(
             e,
             NetEvent::Entity(_)
@@ -7340,7 +7341,8 @@ impl World {
     }
 
     /// An Items row's sub-menu (client/items.rs iuse_states): Use for items the record marks usable (flag 0x400, not
-    /// equipment) and charged gear that is worn and ready; crystals (synthesis) and maze tabulae are not on the Vita.
+    /// equipment) and charged gear that is worn and ready; a crystal's opens synthesis; maze tabulae have none (their
+    /// window is not on the Vita).
     /// Drop while the slot's lock byte is 0 and it isn't worn.
     fn item_sub_rows(&self, c: u8, i: u8) -> Vec<(String, Item)> {
         let Some(&(id, ..)) = self.inv.get(&(c, i)) else { return vec![("(gone)".into(), Item::Off)] };
@@ -7368,8 +7370,8 @@ impl World {
     }
 
     /// Whether the item in (container, index) has Use now: the record marks it usable (flag 0x400, not equipment),
-    /// or it is charged gear, worn and ready (extdata kind 1, u16 @2 bit 0x4000). Crystals (8: synthesis) and maze
-    /// tabulae (0x16 / 0x17) open windows the Vita doesn't have yet.
+    /// or it is charged gear, worn and ready (extdata kind 1, u16 @2 bit 0x4000). Not crystals (8: their Use is
+    /// synthesis, item_sub_rows) nor maze tabulae (0x16 / 0x17: a window the Vita doesn't have).
     fn item_usable(&self, c: u8, i: u8) -> bool {
         let Some(&(id, _, ext)) = self.inv.get(&(c, i)) else { return false };
         let worn = self.equip.contains(&Some((c, i)));
@@ -9073,7 +9075,8 @@ impl World {
                 self.actmenu = None;
                 self.check();
             }
-            // A player target (vita/trade.rs); an NPC's hand-over (cmd::TRADE_NPC) is not done yet.
+            // A player's trade or an NPC's hand-over (vita/trade.rs). The adventuring fellow's Trade (cmd::TRADE_NPC)
+            // is not done: it falls to the line below.
             cmd::TRADE => {
                 self.actmenu = None;
                 self.trade_start();

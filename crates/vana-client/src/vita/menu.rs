@@ -1,5 +1,5 @@
-//! The START menu: retail's main menu (Commands / Social pages: Status, Equipment, Magic, Items, Abilities, Key
-//! Items, Config, Communication, Current Time, Log out) and its first row, the debug menu: typing a line (the
+//! The START menu: retail's main menu (Commands / Social pages in retail's order; Region Info, View House, Macro
+//! Palette and Help Desk are greyed, not on the Vita yet) and its first row, the debug menu: typing a line (the
 //! system keyboard), lines sent before, GM commands (LSB's server/scripts/commands, sent as say lines starting with
 //! '!'), warps, test spots, scripts, forced weather / time, test settings, the home point, /logout, and the raise
 //! offer.
@@ -97,7 +97,7 @@ pub enum Page {
     /// Status (persona / statcom2): drawn as a panel, its rows are lines (World::status_lines, World::draw_menu).
     Status,
     /// Config: the Vita's own settings, in Graphics (weather effects, near effects, scene resolution), UI (damage
-    /// numbers, party member icons) and Sound (volumes, the tell's sound).
+    /// numbers, party member icons, Auto-sort, Sort type) and Sound (volumes, the tell's sound).
     Config,
     ConfigGraphics,
     ConfigUi,
@@ -431,7 +431,7 @@ fn graphics_rows(c: &Ctx, v: &mut Vec<(String, Item)>) {
     ));
 }
 
-/// Config > UI: damage numbers, party member icons.
+/// Config > UI: damage numbers, party member icons, Auto-sort, Sort type.
 fn ui_rows(v: &mut Vec<(String, Item)>) {
     let dmg = crate::render::effects::DAMAGE_NUMBERS.load(std::sync::atomic::Ordering::Relaxed);
     v.push((format!("Damage numbers: {}", if dmg { "On" } else { "Off" }), Item::DamageNumbers(!dmg)));

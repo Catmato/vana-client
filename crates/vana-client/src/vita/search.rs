@@ -91,11 +91,11 @@ impl World {
         }
     }
 
-    /// "WAR75/NIN37" (no sub job: "WAR75"; anonymous players send no job: "?").
+    /// "WAR75/NIN37" (no sub job: "WAR75"; no job sent, as for anonymous players: "?").
     fn search_job(&self, r: &Record) -> String {
         let job = |j: u8| crate::client::items::JOBS.get(j as usize).copied().unwrap_or("");
         match (job(r.job.0), job(r.job.1)) {
-            ("", _) => "?".into(),
+            ("", _) => "?".into(), // LSB search_list.cpp leaves job and level out for anonymous players
             (m, "") => format!("{m}{}", r.level.0),
             (m, s) => format!("{m}{}/{s}{}", r.level.0, r.level.1),
         }

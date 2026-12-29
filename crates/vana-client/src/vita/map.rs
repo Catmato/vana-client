@@ -1,8 +1,9 @@
-//! The main menu's Map row (client/map.rs, MODLOG "Map"; retail's mapframe, mode 0): the map of where we stand, with
-//! our marker. The region records are FFXiMain's table (client/map.rs regions: zone, sub-map key, scale, the key item
+//! The main menu's Map row (client/map.rs: FUN_101ee8f0 -> FUN_101f0af0 mode 0, mapframe): the map of where we stand,
+//! with our marker. The region records are FFXiMain's table (client/map.rs regions: zone, sub-map key, scale, the key item
 //! it needs, the image file, its origin in map pixels); the record is the one for the collision map id under us, else
-//! the zone's key-0 one. Without the map's key item the "NO MAP" image shows; a record needing no map item shows
-//! nothing ("There is no map of this area."). The image (512 x 512, a menumap UI file) is read on its own thread.
+//! the zone's key-0 one. Without the map's key item the "NO MAP" image shows. Where there is no record, or the record
+//! has no map (key item byte 0: retail opens an empty frame), we print "There is no map of this area." instead. The
+//! image (512 x 512, a menumap UI file's first image) is read on its own thread.
 //! CIRCLE or START closes it. Not done: markers, Change Map, Wide Scan, the map list, zoom and scrolling.
 
 use super::*;
@@ -117,7 +118,7 @@ impl World {
         find(key).or_else(|| find(0))
     }
 
-    /// The Map row: the window, or "There is no map of this area." (a record needing no map, or none).
+    /// The Map row: the window, or "There is no map of this area." (no record, or one with no map: our line).
     pub(super) fn map_open(&mut self) {
         let Some(r) = self.map_here().filter(|r| r.need().is_some()) else {
             self.print("There is no map of this area.", [0xff, 0x90, 0x90, 0xff]);
@@ -201,7 +202,8 @@ impl World {
         if !(x..x + SIZE).contains(&mx) || !(y..y + SIZE).contains(&my) {
             return;
         }
-        // Eight facings, 45 degrees apart (dir 0 = east, growing clockwise on the map).
+        // Eight facings, 45 degrees apart, turning clockwise as dir grows (as client/map.rs marker turns its sprite);
+        // dir 0 drawn pointing east: assumed, not yet checked against the scene.
         let k = ((me.dir as u32 + 16) / 32 % 8) as u16;
         if !hud.has_icon(MARKER_ICON + k) {
             hud.add_icon(MARKER_ICON + k, 32, 32, &arrow(k as f32 * std::f32::consts::FRAC_PI_4));
@@ -210,7 +212,8 @@ impl World {
     }
 }
 
-/// A 32 x 32 arrow (an atlas cell; drawn at 24) pointing at `angle` (0 = right, growing clockwise on screen): red, outlined white.
+/// A 32 x 32 arrow (an atlas cell; drawn at 24) pointing at `angle` (0 = right, growing clockwise on screen): red,
+/// outlined white.
 fn arrow(angle: f32) -> Vec<u8> {
     let (s, c) = angle.sin_cos();
     let mut px = vec![0u8; 32 * 32 * 4];

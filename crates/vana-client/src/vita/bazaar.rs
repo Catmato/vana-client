@@ -7,7 +7,7 @@
 
 use super::*;
 
-/// The highest price (LSB's range check, retail's moneyctr max).
+/// The highest price (LSB 0x10a_bazaar_itemset.cpp's range check).
 const PRICE_MAX: u32 = 99_999_999;
 /// The lock byte of a stack on sale.
 const ON_SALE: u8 = 0x19;

@@ -86,6 +86,7 @@ impl World {
                 let g = Self::ls_group(&e);
                 let elsewhere =
                     worn.iter().flatten().any(|&(s, b, we)| (s, b) != (slot, bag) && Self::ls_group(&we) == g);
+                // A new shell (flag 0, not yet named) is open only without a linkshell 1.
                 let (state, name, mut ok) = match e[8] {
                     0 => (0, String::new(), worn[0].is_none()),
                     f @ 1..=3 => (f, crate::client::wire::ls_name(&e[9..24]), true),
@@ -152,8 +153,8 @@ impl World {
         }
     }
 
-    /// FUN_100e95e0: c2s 0x0C4 {colour 0xf000, ItemIndex, Category, ActiveFlg, name (15), LinkshellId}.
-    /// The prompts' titles: a switch over a worn linkshell (group 9 0x07), a drop (9 0x08; a holder 0x157 then 0x158).
+    /// The pages' titles: a switch over a worn linkshell (group 9 0x07), a drop (9 0x08; a holder 0x157 then 0x158),
+    /// a shell's own page its item name.
     pub(super) fn ls_title(&self, page: Page) -> Option<String> {
         let id = match page {
             Page::LinkshellSwitch(..) => 0x07,
@@ -168,6 +169,8 @@ impl World {
         self.battle.as_ref().and_then(|b| b.group9(id))
     }
 
+    /// FUN_100e95e0: c2s 0x0C4 {colour 0xf000, ItemIndex, Category, ActiveFlg, name (15), LinkshellId}; an equip has
+    /// the message asked for when 0x0E0 confirms it.
     fn ls_send_active(&mut self, n: u8, bag: u8, slot: u8, active: bool) {
         let mut b = vec![0u8; 0x18];
         b[0..2].copy_from_slice(&0xf000u16.to_le_bytes());
@@ -215,7 +218,7 @@ impl World {
     }
 
     /// LAB_10080390: "[n]< LS: poster >" and the text with its Earth date; no text "No linkshell message exists."
-    /// (group 7 0x9d), an error 7 0x9c.
+    /// (group 7 0x9d); n 7 stands for an error (group 7 0x9c).
     fn ls_message_line(&mut self, n: u8, time: u32, ls: &str, poster: &str, text: Option<&str>) {
         use crate::dat::msgfmt;
         if n == 7 {
