@@ -190,6 +190,8 @@ pub enum Item {
     SynthCountOk,
     SynthGo,
     SynthNo,
+    /// The Map row (vita/map.rs): the map window.
+    MapOpen,
     /// Missions / Quests rows (vita/journal.rs): open the list (quests?), a log, an area, an entry (quest?, log or
     /// area, entry).
     JournalOpen(bool),
@@ -971,6 +973,7 @@ impl Menu {
                         7 => Item::Page(Page::Search),
                         8 => Item::Page(Page::Linkshell),
                         9 => Item::Page(Page::SynthCrystal),
+                        11 => Item::MapOpen,
                         _ => Item::NotYet(name),
                     };
                     v.push((name.into(), item));

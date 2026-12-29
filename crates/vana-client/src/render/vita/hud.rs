@@ -76,6 +76,9 @@ pub struct Hud {
     icon_draws: u32,
     icon_dirty: bool,
     icons: Vec<Vert>,
+    /// One large picture (the map window's map): its texture, set by set_image, and this frame's quads of it.
+    image_tex: GLuint,
+    images: Vec<Vert>,
     vbo: GLuint,
     ibo: GLuint,
     /// This frame's rectangles (white texture) and glyphs (atlas), each drawn in the order given.
@@ -103,10 +106,15 @@ impl Hud {
         let ibo = super::buffer(GL_ELEMENT_ARRAY_BUFFER, as_bytes(&idx));
         let mut vbo = 0;
         let mut icon_tex = 0;
+        let mut image_tex = 0;
         unsafe {
             glGenBuffers(1, &mut vbo);
             glGenTextures(1, &mut icon_tex);
             glBindTexture(GL_TEXTURE_2D, icon_tex);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glGenTextures(1, &mut image_tex);
+            glBindTexture(GL_TEXTURE_2D, image_tex);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
         }
@@ -124,6 +132,8 @@ impl Hud {
             icon_draws: 1,
             icon_dirty: true,
             icons: Vec::new(),
+            image_tex,
+            images: Vec::new(),
             vbo,
             ibo,
             rects: Vec::new(),
@@ -342,6 +352,32 @@ impl Hud {
         Self::quad(&mut self.icons, x, y, w, h, [u, v, u + du, v + dv], half(rgba));
     }
 
+    /// The large picture's pixels (RGBA, w x h), sent to the GPU now; it stays until the next set_image.
+    pub fn set_image(&mut self, w: u32, h: u32, rgba: &[u8]) {
+        if rgba.len() < (w * h * 4) as usize {
+            return;
+        }
+        unsafe {
+            glBindTexture(GL_TEXTURE_2D, self.image_tex);
+            glTexImage2D(
+                GL_TEXTURE_2D,
+                0,
+                GL_RGBA as GLint,
+                w as i32,
+                h as i32,
+                0,
+                GL_RGBA,
+                GL_UNSIGNED_BYTE,
+                rgba.as_ptr().cast(),
+            );
+        }
+    }
+
+    /// The large picture at (x, y), w x h, its texels `uv` (0..1), drawn over the rectangles and under icons and text.
+    pub fn image(&mut self, x: f32, y: f32, w: f32, h: f32, uv: [f32; 4], alpha: u8) {
+        Self::quad(&mut self.images, x, y, w, h, uv, half([255, 255, 255, alpha]));
+    }
+
     /// Plain text (UTF-8, ASCII mostly), as `text`.
     pub fn say(&mut self, s: &str, x: f32, y: f32, rgba: [u8; 4]) -> f32 {
         self.text(&crate::dat::font::encode_sjis(s), x, y, rgba)
@@ -401,6 +437,7 @@ impl Hud {
             }
         }
         self.batch(&self.rects, self.white, 1.0);
+        self.batch(&self.images, self.image_tex, 1.0);
         self.batch(&self.icons, self.icon_tex, 1.0);
         self.batch(&self.glyphs, self.atlas, self.atlas_alpha);
         unsafe {
@@ -411,6 +448,7 @@ impl Hud {
             glEnable(GL_DEPTH_TEST);
         }
         self.rects.clear();
+        self.images.clear();
         self.icons.clear();
         self.glyphs.clear();
     }
@@ -422,6 +460,7 @@ impl Drop for Hud {
         unsafe {
             glDeleteBuffers(2, b.as_ptr());
             glDeleteTextures(1, &self.icon_tex);
+            glDeleteTextures(1, &self.image_tex);
         }
     }
 }

@@ -152,6 +152,8 @@ mod itemsort;
 mod journal;
 #[path = "linkshell.rs"]
 mod linkshell;
+#[path = "map.rs"]
+mod map;
 /// The game side of the Lua API (vita/script.rs runs the scripts).
 #[path = "script_api.rs"]
 mod script_api;
@@ -2773,6 +2775,9 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         .collect();
     log::info!("{} emotes", emotes.len());
     let item_texts = ItemTexts::load(&index, &ffximain);
+    // The map window's region records (FFXiMain's table).
+    let map_regions = map::regions(&ffximain);
+    log::info!("{} map region records", map_regions.len());
     // Group 0xd: the mission logs' titles.
     let titles = dat::msg::group_file(&ffximain, 1, 0x0d).and_then(|f| dat::msg::Messages::load(&index, f).ok());
     drop(ffximain);
@@ -3012,6 +3017,7 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         ls: Default::default(),
         bazaar: Default::default(),
         search: search::Search { addr: Some(search_addr), ..Default::default() },
+        map: map::MapState { regions: map_regions, ..Default::default() },
         journal: journal::Journal {
             expansions,
             titles,
@@ -3598,6 +3604,8 @@ struct World {
     search: search::Search,
     /// Missions and Quests: s2c 0x056's store, the name files (vita/journal.rs).
     journal: journal::Journal,
+    /// The map window (vita/map.rs).
+    map: map::MapState,
     /// Synthesis: the window's crystal and slots, the request, the animations (vita/synth.rs).
     synth: synth::Synth,
     /// s2c 0x01C: each container's ItemNum (1 + its size; 0 before the packet).
@@ -5458,6 +5466,7 @@ impl World {
             | Item::LsDropYes
             | Item::LsCancel => self.ls_pick(item),
             Item::BazaarOpen => self.bazaar_open(),
+            Item::MapOpen => self.map_open(),
             Item::JournalOpen(quests) => self.journal_open(if quests { Page::Quests } else { Page::Missions }),
             Item::MissionLog(_) | Item::QuestArea(_) | Item::JournalEntry(..) => self.journal_pick(item),
             Item::SearchArea
@@ -8685,6 +8694,10 @@ impl World {
         if self.event_pending.is_some() && self.event.is_none() {
             return;
         }
+        // The map window has the buttons while it is open.
+        if self.map_buttons(&tap) {
+            return;
+        }
         // L3: first person on / off (retail's key function 0x10; the desktop's toggle_first).
         if tap(button::L3) {
             self.set_first_person(!self.first_person);
@@ -11411,6 +11424,7 @@ impl World {
         self.fx_gl.draw_damage_numbers();
         // The menus as a second layer: the HUD draws its rectangles before its text, so name plates and the log
         // would show through the boxes.
+        self.draw_map(&mut hud);
         self.draw_menu(&mut hud);
         hud.draw();
         self.hud = Some(hud);
