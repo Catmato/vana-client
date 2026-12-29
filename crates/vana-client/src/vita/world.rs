@@ -153,6 +153,8 @@ mod linkshell;
 /// The game side of the Lua API (vita/script.rs runs the scripts).
 #[path = "script_api.rs"]
 mod script_api;
+#[path = "search.rs"]
+mod search;
 #[path = "shop.rs"]
 mod shop;
 #[path = "synth.rs"]
@@ -2790,7 +2792,7 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
     log::info!("spell / ability tables loaded in {:.2?}: {}", t.elapsed(), super::heap_line());
     let progs = Programs::new()?;
     let chars = CharProgram::new()?;
-    let net = super::session::start(game, s)?;
+    let (net, search_addr) = super::session::start(game, s)?;
     let keys = Arc::new(keys);
     let effects = new_effects(&index, &keys);
     let fx_gl = crate::render::effects::EffectsGl::new()?;
@@ -3005,6 +3007,7 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         guild: Default::default(),
         ls: Default::default(),
         bazaar: Default::default(),
+        search: search::Search { addr: Some(search_addr), ..Default::default() },
         synth: Default::default(),
         inv_max: [0; 18],
         item_view: Default::default(),
@@ -3581,6 +3584,8 @@ struct World {
     ls: linkshell::LsState,
     /// Set Bazaar: our prices, the list's state, customers (vita/bazaar.rs).
     bazaar: bazaar::Bazaar,
+    /// The Search menu's query and answer (vita/search.rs).
+    search: search::Search,
     /// Synthesis: the window's crystal and slots, the request, the animations (vita/synth.rs).
     synth: synth::Synth,
     /// s2c 0x01C: each container's ItemNum (1 + its size; 0 before the packet).
@@ -5228,6 +5233,7 @@ impl World {
             Page::Shop | Page::ShopBuy | Page::ShopSell | Page::ShopCount(..) => return self.shop_rows(m.page),
             p if p.is_guild() => return self.guild_rows(p),
             Page::Bazaar => return self.bazaar_rows(),
+            Page::Search | Page::SearchResults | Page::SearchPerson(_) => return self.search_rows(m.page),
             Page::Linkshell | Page::LinkshellSub(..) | Page::LinkshellSwitch(..) | Page::LinkshellDrop(..) => {
                 return self.ls_page_rows(m.page);
             }
@@ -5436,6 +5442,12 @@ impl World {
             | Item::LsDropYes
             | Item::LsCancel => self.ls_pick(item),
             Item::BazaarOpen => self.bazaar_open(),
+            Item::SearchArea
+            | Item::SearchAll
+            | Item::SearchName
+            | Item::SearchRow(_)
+            | Item::SearchTell(_)
+            | Item::SearchInvite(_) => self.search_pick(item),
             Item::BazaarSlot(_) | Item::BazaarNo => self.bazaar_pick(item),
             Item::SynthCrystalPick(_)
             | Item::SynthSlot(_)
@@ -6599,6 +6611,10 @@ impl World {
             self.bazaar_typed(r);
             return;
         }
+        if self.search.asking_name {
+            self.search_name_typed(r);
+            return;
+        }
         if let Some(line) = r {
             self.send_line(&line);
         }
@@ -6808,6 +6824,7 @@ impl World {
                 p if p.is_guild() => self.guild_title(p),
                 Page::LinkshellSub(..) | Page::LinkshellSwitch(..) | Page::LinkshellDrop(..) => self.ls_title(m.page),
                 Page::Bazaar => Some(self.bazaar_title()),
+                Page::SearchResults | Page::SearchPerson(_) => self.search_title(m.page),
                 p if p.is_shop() => self.shop_title(p),
                 Page::Items => Some("Items   (TRIANGLE: Sort)".into()),
                 Page::ItemSortManual => Some(self.manual_title()),
@@ -8667,6 +8684,7 @@ impl World {
         self.guild_update();
         self.ls_update();
         self.bazaar_update();
+        self.search_update();
         self.synth_update();
         self.sort_tick();
         if self.settings_dirty

@@ -63,6 +63,10 @@ pub enum Page {
     GuildCount(bool, u8),
     /// Synthesis (vita/synth.rs): our crystals, the window (crystal + 8 slots), slot k's inventory, how many of a
     /// stack (slot, inventory slot).
+    /// Search (vita/search.rs): what to look for, the players found, one of them.
+    Search,
+    SearchResults,
+    SearchPerson(u16),
     /// Set Bazaar's price list (vita/bazaar.rs).
     Bazaar,
     /// The Linkshell menu (vita/linkshell.rs): the shells, one shell's choices (bag, slot), "take off the worn one?"
@@ -179,6 +183,14 @@ pub enum Item {
     SynthCountOk,
     SynthGo,
     SynthNo,
+    /// Search rows (vita/search.rs): this area, all areas, by name (the keyboard), a player found, a tell to them, a
+    /// party invitation.
+    SearchArea,
+    SearchAll,
+    SearchName,
+    SearchRow(u16),
+    SearchTell(u16),
+    SearchInvite(u16),
     /// Set Bazaar (vita/bazaar.rs): open the price list (c2s 0x10B), price this inventory slot, a greyed row.
     BazaarOpen,
     BazaarSlot(u8),
@@ -864,6 +876,9 @@ impl Menu {
             Page::ItemSort => "Sort",
             Page::Linkshell => "Linkshell",
             Page::Bazaar => "Set Bazaar",
+            Page::Search => "Search",
+            Page::SearchResults => "Search",
+            Page::SearchPerson(_) => "Search",
             Page::LinkshellSub(..) => "Linkshell",
             Page::LinkshellSwitch(..) => "Take off the worn one?",
             Page::LinkshellDrop(..) => "Drop it?",
@@ -931,6 +946,7 @@ impl Menu {
                         4 => Item::Cats(false),
                         5 => Item::Page(Page::Party),
                         6 => Item::Trade,
+                        7 => Item::Page(Page::Search),
                         8 => Item::Page(Page::Linkshell),
                         9 => Item::Page(Page::SynthCrystal),
                         _ => Item::NotYet(name),
@@ -976,6 +992,9 @@ impl Menu {
             | Page::SynthCount(..)
             | Page::ItemSort
             | Page::Bazaar
+            | Page::Search
+            | Page::SearchResults
+            | Page::SearchPerson(_)
             | Page::Linkshell
             | Page::LinkshellSub(..)
             | Page::LinkshellSwitch(..)
