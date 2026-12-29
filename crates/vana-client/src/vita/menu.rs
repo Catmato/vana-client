@@ -63,6 +63,13 @@ pub enum Page {
     GuildCount(bool, u8),
     /// Synthesis (vita/synth.rs): our crystals, the window (crystal + 8 slots), slot k's inventory, how many of a
     /// stack (slot, inventory slot).
+    /// Missions and Quests (vita/journal.rs): the logs, one log (its index), the quest areas, one area, an entry's
+    /// description (quest?, log or area, entry).
+    Missions,
+    MissionLog(u8),
+    Quests,
+    QuestArea(u8),
+    JournalDesc(bool, u8, u16),
     /// Search (vita/search.rs): what to look for, the players found, one of them.
     Search,
     SearchResults,
@@ -183,6 +190,12 @@ pub enum Item {
     SynthCountOk,
     SynthGo,
     SynthNo,
+    /// Missions / Quests rows (vita/journal.rs): open the list (quests?), a log, an area, an entry (quest?, log or
+    /// area, entry).
+    JournalOpen(bool),
+    MissionLog(u8),
+    QuestArea(u8),
+    JournalEntry(bool, u8, u16),
     /// Search rows (vita/search.rs): this area, all areas, by name (the keyboard), a player found, a tell to them, a
     /// party invitation.
     SearchArea,
@@ -877,6 +890,15 @@ impl Menu {
             Page::Linkshell => "Linkshell",
             Page::Bazaar => "Set Bazaar",
             Page::Search => "Search",
+            Page::Missions | Page::MissionLog(_) => "Missions",
+            Page::Quests | Page::QuestArea(_) => "Quests",
+            Page::JournalDesc(quest, ..) => {
+                if quest {
+                    "Quests"
+                } else {
+                    "Missions"
+                }
+            }
             Page::SearchResults => "Search",
             Page::SearchPerson(_) => "Search",
             Page::LinkshellSub(..) => "Linkshell",
@@ -960,6 +982,8 @@ impl Menu {
                 .enumerate()
                 .map(|(k, &name)| {
                     let item = match k {
+                        0 => Item::JournalOpen(false),
+                        1 => Item::JournalOpen(true),
                         2 => Item::Page(Page::KeyItems),
                         4 => Item::BazaarOpen,
                         6 => Item::Page(Page::Config),
@@ -992,6 +1016,11 @@ impl Menu {
             | Page::SynthCount(..)
             | Page::ItemSort
             | Page::Bazaar
+            | Page::Missions
+            | Page::MissionLog(_)
+            | Page::Quests
+            | Page::QuestArea(_)
+            | Page::JournalDesc(..)
             | Page::Search
             | Page::SearchResults
             | Page::SearchPerson(_)

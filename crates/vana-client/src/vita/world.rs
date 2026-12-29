@@ -148,6 +148,8 @@ mod bazaar;
 mod guild;
 #[path = "itemsort.rs"]
 mod itemsort;
+#[path = "journal.rs"]
+mod journal;
 #[path = "linkshell.rs"]
 mod linkshell;
 /// The game side of the Lua API (vita/script.rs runs the scripts).
@@ -2771,6 +2773,8 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         .collect();
     log::info!("{} emotes", emotes.len());
     let item_texts = ItemTexts::load(&index, &ffximain);
+    // Group 0xd: the mission logs' titles.
+    let titles = dat::msg::group_file(&ffximain, 1, 0x0d).and_then(|f| dat::msg::Messages::load(&index, f).ok());
     drop(ffximain);
     // Zone names: the place names ("La Theine Plateau", dat/names.rs PLACES, English), else the short ones of message
     // group 4 ("LaTheine", the desktop's info panel).
@@ -2792,7 +2796,7 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
     log::info!("spell / ability tables loaded in {:.2?}: {}", t.elapsed(), super::heap_line());
     let progs = Programs::new()?;
     let chars = CharProgram::new()?;
-    let (net, search_addr) = super::session::start(game, s)?;
+    let (net, search_addr, expansions) = super::session::start(game, s)?;
     let keys = Arc::new(keys);
     let effects = new_effects(&index, &keys);
     let fx_gl = crate::render::effects::EffectsGl::new()?;
@@ -3008,6 +3012,12 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         ls: Default::default(),
         bazaar: Default::default(),
         search: search::Search { addr: Some(search_addr), ..Default::default() },
+        journal: journal::Journal {
+            expansions,
+            titles,
+            loading: Some(journal::preload(index.clone())),
+            ..Default::default()
+        },
         synth: Default::default(),
         inv_max: [0; 18],
         item_view: Default::default(),
@@ -3586,6 +3596,8 @@ struct World {
     bazaar: bazaar::Bazaar,
     /// The Search menu's query and answer (vita/search.rs).
     search: search::Search,
+    /// Missions and Quests: s2c 0x056's store, the name files (vita/journal.rs).
+    journal: journal::Journal,
     /// Synthesis: the window's crystal and slots, the request, the animations (vita/synth.rs).
     synth: synth::Synth,
     /// s2c 0x01C: each container's ItemNum (1 + its size; 0 before the packet).
@@ -4534,6 +4546,7 @@ impl World {
             NetEvent::GuildOpen { stat, time } => self.on_guild_open(stat, time),
             NetEvent::LinkshellEquip { num, index, bag } => self.on_ls_equip(num, index, bag),
             NetEvent::LinkshellMessage(p) => self.on_ls_message(&p),
+            NetEvent::MissionLog { port, data } => self.on_mission_log(port, data),
             NetEvent::BazaarShopper { state, hide, name } => self.on_bazaar_shopper(state, hide, &name),
             NetEvent::BazaarSale { count, item, name } => self.on_bazaar_sale(count, item, name),
             NetEvent::GuildList { sell, stat, entries } => self.on_guild_list(sell, stat, &entries),
@@ -5234,6 +5247,9 @@ impl World {
             p if p.is_guild() => return self.guild_rows(p),
             Page::Bazaar => return self.bazaar_rows(),
             Page::Search | Page::SearchResults | Page::SearchPerson(_) => return self.search_rows(m.page),
+            Page::Missions | Page::MissionLog(_) | Page::Quests | Page::QuestArea(_) | Page::JournalDesc(..) => {
+                return self.journal_rows(m.page);
+            }
             Page::Linkshell | Page::LinkshellSub(..) | Page::LinkshellSwitch(..) | Page::LinkshellDrop(..) => {
                 return self.ls_page_rows(m.page);
             }
@@ -5442,6 +5458,8 @@ impl World {
             | Item::LsDropYes
             | Item::LsCancel => self.ls_pick(item),
             Item::BazaarOpen => self.bazaar_open(),
+            Item::JournalOpen(quests) => self.journal_open(if quests { Page::Quests } else { Page::Missions }),
+            Item::MissionLog(_) | Item::QuestArea(_) | Item::JournalEntry(..) => self.journal_pick(item),
             Item::SearchArea
             | Item::SearchAll
             | Item::SearchName
@@ -6813,7 +6831,7 @@ impl World {
         if m.is_main() {
             // Retail's main menu stands at the right edge, a narrow column.
             draw_list_at(hud, render::W as f32 - 224.0, 200.0, m.title(), &rows, Some(m.cursor));
-        } else if m.page == Page::Status || matches!(m.page, Page::KeyDesc(_)) {
+        } else if m.page == Page::Status || matches!(m.page, Page::KeyDesc(_) | Page::JournalDesc(..)) {
             draw_list_at(hud, 24.0, 520.0, m.title(), &rows, None);
         } else {
             // An item's sub-menu is titled with its name.
@@ -6825,6 +6843,7 @@ impl World {
                 Page::LinkshellSub(..) | Page::LinkshellSwitch(..) | Page::LinkshellDrop(..) => self.ls_title(m.page),
                 Page::Bazaar => Some(self.bazaar_title()),
                 Page::SearchResults | Page::SearchPerson(_) => self.search_title(m.page),
+                Page::MissionLog(_) | Page::QuestArea(_) => self.journal_title(m.page),
                 p if p.is_shop() => self.shop_title(p),
                 Page::Items => Some("Items   (TRIANGLE: Sort)".into()),
                 Page::ItemSortManual => Some(self.manual_title()),
@@ -8685,6 +8704,7 @@ impl World {
         self.ls_update();
         self.bazaar_update();
         self.search_update();
+        self.journal_update();
         self.synth_update();
         self.sort_tick();
         if self.settings_dirty

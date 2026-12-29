@@ -11,6 +11,8 @@ pub mod gm;
 pub mod ground;
 #[allow(dead_code)]
 pub mod iteminfo;
+// The quest and mission store and its rules (the Vita's Missions / Quests rows).
+pub mod journal;
 pub mod myroom;
 pub mod net;
 pub mod party;

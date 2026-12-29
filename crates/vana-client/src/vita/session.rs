@@ -11,8 +11,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-/// The session and the search server's address (login.search).
-pub fn start(game: &Path, s: &Settings) -> Result<(NetHandle, (std::net::Ipv4Addr, u16))> {
+/// The session, the search server's address (login.search) and the lobby's expansion bits.
+pub fn start(game: &Path, s: &Settings) -> Result<(NetHandle, (std::net::Ipv4Addr, u16), u32)> {
     let dll = std::fs::read(dat::ffximain(game)).context("reading FFXiMain.dll")?;
     let codec = Codec::from_ffximain(&dll).context("the packet codec from FFXiMain.dll")?;
 
@@ -54,6 +54,7 @@ pub fn start(game: &Path, s: &Settings) -> Result<(NetHandle, (std::net::Ipv4Add
     .clone();
     let login = lobby.select(&ch)?;
     log::info!("select {}: map server {}:{}", ch.name, login.map.0, login.map.1);
-    let search = login.search;
-    Ok((crate::client::net::spawn(login, s.user.clone(), codec, false), search))
+    let (search, expansions) = (login.search, lobby.expansions);
+    log::info!("lobby: expansions {expansions:#010x}");
+    Ok((crate::client::net::spawn(login, s.user.clone(), codec, false), search, expansions))
 }
