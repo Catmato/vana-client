@@ -90,7 +90,7 @@ impl World {
     }
 
     /// client/synth.rs free_slot: an empty inventory slot within 0x01C's size (unknown size: assumed free).
-    fn synth_free_slot(&self) -> bool {
+    pub(super) fn synth_free_slot(&self) -> bool {
         let size = self.inv_max[0] as usize;
         size == 0 || (1..size).any(|i| self.inv.get(&(0, i as u8)).is_none_or(|e| e.0 == 0))
     }

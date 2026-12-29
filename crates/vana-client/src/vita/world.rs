@@ -146,6 +146,8 @@ const SEND_GAP: Duration = Duration::from_millis(1000);
 mod guild;
 #[path = "itemsort.rs"]
 mod itemsort;
+#[path = "linkshell.rs"]
+mod linkshell;
 /// The game side of the Lua API (vita/script.rs runs the scripts).
 #[path = "script_api.rs"]
 mod script_api;
@@ -2998,6 +3000,7 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         rows_cache: RefCell::new(None),
         rows_stale: Cell::new(true),
         guild: Default::default(),
+        ls: Default::default(),
         synth: Default::default(),
         inv_max: [0; 18],
         item_view: Default::default(),
@@ -3570,6 +3573,8 @@ struct World {
     rows_stale: Cell<bool>,
     /// The guild shop's window and lists (vita/guild.rs).
     guild: guild::Guild,
+    /// Which linkshells are worn and their message state (vita/linkshell.rs).
+    ls: linkshell::LsState,
     /// Synthesis: the window's crystal and slots, the request, the animations (vita/synth.rs).
     synth: synth::Synth,
     /// s2c 0x01C: each container's ItemNum (1 + its size; 0 before the packet).
@@ -4511,6 +4516,8 @@ impl World {
             NetEvent::ShopBuy { index, count } => self.on_shop_buy(index, count),
             NetEvent::ShopSell { price, slot, kind, count } => self.on_shop_sell(price, slot, kind, count),
             NetEvent::GuildOpen { stat, time } => self.on_guild_open(stat, time),
+            NetEvent::LinkshellEquip { num, index, bag } => self.on_ls_equip(num, index, bag),
+            NetEvent::LinkshellMessage(p) => self.on_ls_message(&p),
             NetEvent::GuildList { sell, stat, entries } => self.on_guild_list(sell, stat, &entries),
             NetEvent::GuildResult { sell, item, count, trade } => self.on_guild_result(sell, item, count, trade),
             NetEvent::TradeResponse { id, kind, index } => self.on_trade_response(id, kind, index),
@@ -5207,6 +5214,9 @@ impl World {
             Page::Trade | Page::TradePick(_) | Page::TradeCount(..) => return self.trade_rows(m.page),
             Page::Shop | Page::ShopBuy | Page::ShopSell | Page::ShopCount(..) => return self.shop_rows(m.page),
             p if p.is_guild() => return self.guild_rows(p),
+            Page::Linkshell | Page::LinkshellSub(..) | Page::LinkshellSwitch(..) | Page::LinkshellDrop(..) => {
+                return self.ls_page_rows(m.page);
+            }
             p if p.is_synth() => return self.synth_rows(p),
             Page::ItemSort | Page::ItemSortAsk | Page::ItemSortManual | Page::RecycleBin => {
                 return self.sort_rows(m.page);
@@ -5260,6 +5270,10 @@ impl World {
             return;
         }
         let Some(m) = &mut self.menu else { return };
+        // A list that got shorter under the cursor (a drop, a take-back): the cursor to its last row.
+        if !rows.is_empty() && m.cursor >= rows.len() {
+            m.cursor = rows.len() - 1;
+        }
         // TRIANGLE on the Items list: its Sort menu (retail's itmsort2).
         if m.page == Page::Items && tap(button::TRIANGLE) {
             m.open(Page::ItemSort);
@@ -5398,6 +5412,15 @@ impl World {
             Item::GuildList(_) | Item::GuildRow(..) | Item::GuildSlot(_) | Item::GuildNo | Item::GuildCountOk => {
                 self.guild_pick(item)
             }
+            Item::LsRow(..)
+            | Item::LsNo(..)
+            | Item::LsWhy(_)
+            | Item::LsMessage(_)
+            | Item::LsSet(..)
+            | Item::LsSwitchYes
+            | Item::LsPearl(_)
+            | Item::LsDropYes
+            | Item::LsCancel => self.ls_pick(item),
             Item::SynthCrystalPick(_)
             | Item::SynthSlot(_)
             | Item::SynthPut(..)
@@ -6733,6 +6756,8 @@ impl World {
                 let colour = match i {
                     // The Items list (user): worn green, usable yellow.
                     Item::Page(Page::ItemSub(c, k)) if self.equip.contains(&Some((c, k))) => WORN_GREEN,
+                    // A worn linkshell item, in the Items and Linkshell lists.
+                    Item::Page(Page::ItemSub(c, k)) | Item::LsRow(c, k) if self.ls_worn_at(c, k) => WORN_GREEN,
                     // Manual sort: the held row light blue, else the Items list's colours.
                     Item::SortMove(k) if self.item_view.held == Some(k) => HELD_BLUE,
                     Item::SortMove(k) if self.equip.contains(&Some((0, k))) => WORN_GREEN,
@@ -6759,6 +6784,7 @@ impl World {
                 // A hand-over is titled with the NPC's name.
                 Page::Trade => self.trade.npc.map(|(n, _)| format!("Trade: {}", self.trade_name(n))),
                 p if p.is_guild() => self.guild_title(p),
+                Page::LinkshellSub(..) | Page::LinkshellSwitch(..) | Page::LinkshellDrop(..) => self.ls_title(m.page),
                 p if p.is_shop() => self.shop_title(p),
                 Page::Items => Some("Items   (TRIANGLE: Sort)".into()),
                 Page::ItemSortManual => Some(self.manual_title()),
@@ -8616,6 +8642,7 @@ impl World {
         self.trade_update();
         self.shop_update();
         self.guild_update();
+        self.ls_update();
         self.synth_update();
         self.sort_tick();
         if self.settings_dirty

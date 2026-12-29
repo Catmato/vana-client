@@ -63,6 +63,12 @@ pub enum Page {
     GuildCount(bool, u8),
     /// Synthesis (vita/synth.rs): our crystals, the window (crystal + 8 slots), slot k's inventory, how many of a
     /// stack (slot, inventory slot).
+    /// The Linkshell menu (vita/linkshell.rs): the shells, one shell's choices (bag, slot), "take off the worn one?"
+    /// (linkshell n, bag, slot), "drop it?" (bag, slot, stage: a holder asks twice).
+    Linkshell,
+    LinkshellSub(u8, u8),
+    LinkshellSwitch(u8, u8, u8),
+    LinkshellDrop(u8, u8, u8),
     /// The Items list's Sort menu (TRIANGLE; vita/itemsort.rs) and Auto sort's Yes / No.
     ItemSort,
     ItemSortAsk,
@@ -171,6 +177,18 @@ pub enum Item {
     SynthCountOk,
     SynthGo,
     SynthNo,
+    /// Linkshell rows (vita/linkshell.rs): a shell (bag, slot), a greyed one, a refusal with why, ask for linkshell
+    /// n's message, equip as n (0 unequip) the shell in (bag, slot), Yes over a worn one, create a pearl of n, drop
+    /// Yes, back to the list.
+    LsRow(u8, u8),
+    LsNo(u8, u8),
+    LsWhy(&'static str),
+    LsMessage(u8),
+    LsSet(u8, u8, u8),
+    LsSwitchYes,
+    LsPearl(u8),
+    LsDropYes,
+    LsCancel,
     /// Sort now / back (vita/itemsort.rs); the Config rows Auto-sort and Sort type (the setting to change to).
     SortNow,
     SortCancel,
@@ -335,6 +353,8 @@ pub fn usable(item: &Item) -> bool {
         item,
         Item::NotYet(_)
             | Item::Line
+            | Item::LsNo(..)
+            | Item::LsWhy(_)
             | Item::TradeNo
             | Item::Off
             | Item::ShopNo
@@ -835,6 +855,10 @@ impl Menu {
             Page::SynthPick(_) => "Synthesis: choose a material",
             Page::SynthCount(..) => "Synthesis: how many?",
             Page::ItemSort => "Sort",
+            Page::Linkshell => "Linkshell",
+            Page::LinkshellSub(..) => "Linkshell",
+            Page::LinkshellSwitch(..) => "Take off the worn one?",
+            Page::LinkshellDrop(..) => "Drop it?",
             Page::Guild => "Guild",
             Page::GuildBuy => "Guild: buy",
             Page::GuildSell => "Guild: sell",
@@ -899,6 +923,7 @@ impl Menu {
                         4 => Item::Cats(false),
                         5 => Item::Page(Page::Party),
                         6 => Item::Trade,
+                        8 => Item::Page(Page::Linkshell),
                         9 => Item::Page(Page::SynthCrystal),
                         _ => Item::NotYet(name),
                     };
@@ -941,6 +966,10 @@ impl Menu {
             | Page::SynthPick(_)
             | Page::SynthCount(..)
             | Page::ItemSort
+            | Page::Linkshell
+            | Page::LinkshellSub(..)
+            | Page::LinkshellSwitch(..)
+            | Page::LinkshellDrop(..)
             | Page::ItemSortAsk
             | Page::ItemSortManual
             | Page::RecycleBin
