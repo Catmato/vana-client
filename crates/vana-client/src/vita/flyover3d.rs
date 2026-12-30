@@ -1,7 +1,8 @@
 //! The title screen's 3-D backdrop, as the desktop's client/flyover.rs: one random field movie (mov1..mov8 of file
 //! 23's "loop") played behind the login form and the title menu, with its camera paths, fades, clock, weather and
-//! environment ops; the next movie of the pass follows. Not on the Vita yet: the zones' effects (and their sounds),
-//! op 0x0e's blur, and op 0x10's crossfade (a plain cut here).
+//! environment ops and the zone's effects (as the desktop's LobbyFx: auto-start generators and the weather's, the sea
+//! and clouds among them); the next movie of the pass follows. Silent: retail plays no zone sounds there (user), so
+//! the effects' sound commands are dropped. Not on the Vita yet: op 0x0e's blur, op 0x10's crossfade (a cut here).
 
 use super::select3d::{self, Gl};
 use crate::client::ground::Ground;
@@ -31,6 +32,8 @@ pub struct Data {
     rest: Vec<String>,
     zone: u32,
     name: String,
+    /// DAT 0 and the zone's effect library (None: no effects, logged).
+    fx: Option<(crate::fx::lib::Library, crate::fx::lib::Library)>,
 }
 
 impl Data {
@@ -67,7 +70,12 @@ impl Data {
         let zone_file = index.read(zone::file_id(zone))?;
         let mut scene = zone::load_scene(keys, &zone_file)?;
         let weather = ZoneWeather::parse(&zone_file).ok();
-        drop(zone_file);
+        let lib = crate::fx::lib::Library::load;
+        let fx = index
+            .read(0)
+            .and_then(|g| Ok((lib(0, g)?, lib(zone::file_id(zone), zone_file)?)))
+            .map_err(|e| log::warn!("title flyover {movie}: effects: {e:#}"))
+            .ok();
         let ground = match scene.collision.take() {
             Some(c) => Ground::from_collision_owned(c, &scene.light_keys),
             None => Ground::build(&scene),
@@ -78,7 +86,7 @@ impl Data {
             t.elapsed(),
             super::heap_line()
         );
-        Ok(Self { title, ops, scene, ground, weather, envs, rest: q, zone, name: movie })
+        Ok(Self { title, ops, scene, ground, weather, envs, rest: q, zone, name: movie, fx })
     }
 }
 
@@ -104,12 +112,28 @@ pub struct Movie {
     weather: String,
     env: Option<Env>,
     cam_list: u32,
+    effects: Option<crate::fx::Effects>,
     pub done: bool,
 }
 
 impl Movie {
-    pub fn new(data: Data) -> Self {
+    pub fn new(mut data: Data, index: &Arc<DatIndex>, keys: &Arc<Keys>) -> Self {
+        let effects = data.fx.take().map(|(global, zone)| {
+            let mut fx = crate::fx::Effects::new();
+            fx.set_keys(keys.clone());
+            fx.set_index(index.clone());
+            fx.hollow_kinds = vec![0x29, 0x2a, 0x2b];
+            // As the world's (vita/world.rs new_effects): far generators run less often.
+            fx.far_every = 4;
+            fx.mid_every = (2, 30.0);
+            fx.set_global(global);
+            fx.load_zone(zone);
+            fx.set_weather("suny", 0.0);
+            fx.reg.aspect = render::W as f32 / render::H as f32;
+            fx
+        });
         Self {
+            effects,
             data,
             zone: None,
             tick: 0.0,
@@ -157,6 +181,9 @@ impl Movie {
                 Op::Time(t) => self.minute = hour_of(t) * 60.0,
                 Op::Env(name) => self.env = self.data.envs.iter().find(|e| e.0 == name).map(|e| e.1),
                 Op::Weather { tag, .. } => {
+                    if let Some(fx) = &mut self.effects {
+                        fx.set_weather(&tag, 0.0);
+                    }
                     self.weather = tag;
                     self.env = None;
                 }
@@ -189,9 +216,13 @@ impl Movie {
         Some((k.eye, k.target, up_of(k.eye, k.target, k.roll), fov_y(k.focal)))
     }
 
-    fn atmos(&self) -> crate::render::zone::Atmos {
+    fn env(&self) -> Env {
         let env = self.env.or_else(|| self.data.weather.as_ref().and_then(|w| w.at(&self.weather, self.minute)));
-        select3d::atmos_of(Env::scene(env, None), self.data.zone, self.minute)
+        Env::scene(env, None)
+    }
+
+    fn atmos(&self) -> crate::render::zone::Atmos {
+        select3d::atmos_of(self.env(), self.data.zone, self.minute)
     }
 
     /// The clear colour for render::begin_frame (black before the first camera).
@@ -200,7 +231,7 @@ impl Movie {
     }
 
     /// The zone through the movie camera, after render::begin_frame. False: nothing drawn (no camera yet).
-    pub fn draw(&mut self, gl: &mut Gl) -> bool {
+    pub fn draw(&mut self, gl: &mut Gl, fx_gl: &mut crate::render::effects::EffectsGl, dt: f32) -> bool {
         let Some((eye, target, up, fov)) = self.camera() else { return false };
         if self.zone.is_none() {
             let t = std::time::Instant::now();
@@ -221,13 +252,44 @@ impl Movie {
         // The lobby probes under its camera each frame and puts that camera list in force (FUN_101829c0 /
         // FUN_1017a960), as the world does: a zone placing a detailed mesh and a stand-in at one spot draws both
         // without it.
-        let under = self.data.ground.camera_list(eye);
-        if under != 0 {
-            self.cam_list = under;
-        }
+        // As the desktop's flyover: the list under the eye, none (all drawn) where the floor names none: holding the
+        // last one left a camera high over Pashhow with no ground drawn (console run 409 shots 9-10).
+        self.cam_list = self.data.ground.camera_list(eye);
         let none = |_: u32, _: usize| None;
         if let Some(z) = &self.zone {
             z.draw(&gl.progs, &vp, eye, None, self.cam_list, &none, &atmos, &HashMap::new(), None, &HashMap::new());
+        }
+        let env = self.env();
+        if let Some(fx) = &mut self.effects {
+            let view = glam::camera::rh::view::look_at_mat4(eye, target, up);
+            let mut view_rot = view;
+            view_rot.w_axis = glam::Vec4::W;
+            let f = crate::fx::Frame {
+                dt: (dt * 60.0).max(1e-3),
+                seconds: dt,
+                dayfrac: self.minute / 1440.0,
+                view,
+                view_rot,
+                eye,
+                draw_distance: if atmos.reach > 0.0 { atmos.reach } else { 2000.0 },
+                area_light: Vec3::ONE,
+                focal: 192.0 / (fov * 0.5).tan(),
+                moon_phase: 0,
+                weekday: 0,
+            };
+            fx.tick(&f, &crate::fx::NoActors);
+            // No zone sounds on the title screen (retail's, per the user).
+            fx.sound_cmds.clear();
+            let k = crate::dat::weather::clipping(
+                env.draw_dist,
+                crate::dat::weather::clipping_factor(25),
+                self.data.zone as u16,
+            )
+            .1;
+            let l = crate::dat::weather::Lighting::from_env_k(&env, self.minute, k);
+            fx_gl.light = Some((l.dir, l.diffuse, l.ambient));
+            fx_gl.update(fx, &f);
+            fx_gl.draw(fx, &proj, atmos.fog, atmos.fog_range, false);
         }
         true
     }
@@ -241,11 +303,14 @@ pub struct Flyover {
     index: Arc<DatIndex>,
     keys: Arc<Keys>,
     enabled: u32,
+    /// The effects' GL side (made on the first draw; cleared between movies), and the time since the last draw.
+    fx_gl: Option<crate::render::effects::EffectsGl>,
+    dt: f32,
 }
 
 impl Flyover {
     pub fn new(index: Arc<DatIndex>, keys: Arc<Keys>, enabled: u32) -> Self {
-        Self { movie: None, loading: None, failed: false, index, keys, enabled }
+        Self { movie: None, loading: None, failed: false, index, keys, enabled, fx_gl: None, dt: 0.0 }
     }
 
     fn load(&mut self, queue: Vec<String>) {
@@ -270,7 +335,7 @@ impl Flyover {
             match rx.try_recv() {
                 Ok(Ok(d)) => {
                     self.loading = None;
-                    self.movie = Some(Movie::new(d));
+                    self.movie = Some(Movie::new(d, &self.index, &self.keys));
                 }
                 Ok(Err(e)) => {
                     self.loading = None;
@@ -286,10 +351,14 @@ impl Flyover {
         }
         if let Some(m) = &mut self.movie {
             m.advance(dt);
+            self.dt += dt;
         }
         if self.movie.as_ref().is_some_and(|m| m.done) {
             // The old zone goes before the next one loads.
             let rest = self.movie.take().map(|m| m.rest()).unwrap_or_default();
+            if let Some(g) = &mut self.fx_gl {
+                g.clear();
+            }
             self.load(rest);
         } else if self.movie.is_none() && self.loading.is_none() && !self.failed {
             self.load(Vec::new());
@@ -303,6 +372,18 @@ impl Flyover {
     /// The zone (after begin_frame); the fade's darkness to lay over it, or None when nothing was drawn.
     pub fn draw(&mut self, gl: &mut Gl) -> Option<f32> {
         let m = self.movie.as_mut()?;
-        m.draw(gl).then(|| m.dim())
+        if self.fx_gl.is_none() {
+            match crate::render::effects::EffectsGl::new() {
+                Ok(g) => self.fx_gl = Some(g),
+                Err(e) => {
+                    log::warn!("title flyover: effects GL: {e:#}");
+                    self.failed = true;
+                    return None;
+                }
+            }
+        }
+        let fx_gl = self.fx_gl.as_mut()?;
+        let dt = std::mem::take(&mut self.dt);
+        m.draw(gl, fx_gl, dt).then(|| m.dim())
     }
 }
