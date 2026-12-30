@@ -38,6 +38,8 @@ jiff = "0.2"
 log = "0.4.34"
 memchr = "2.8.3"
 md-5 = "0.11.0"
+# The installer's file list (msi_db.rs): the desktop's install and the Vita's (vita/install.rs).
+msi = "0.10.0"
 png = "0.18.1"
 ring = "0.17.14"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12", "logging"] }
@@ -61,7 +63,6 @@ egui-winit = "0.37"
 env_logger = "0.11.11"
 # The Lua mod layer (docs/lua-mods.md): Lua 5.4, built from source.
 mlua = { version = "0.12", features = ["lua54", "vendored", "serde"] }
-msi = "0.10.0"
 pollster = "1.0.1"
 # The two-factor setup's QR code (no image or SVG output).
 qrcode = { version = "0.14", default-features = false }
@@ -91,6 +92,8 @@ socket2 = "0.6"
 # vita/build.sh (lua-src's vendored build doesn't know the Vita target) and linked through LUA_LIB.
 [target.'cfg(target_os = "vita")'.dependencies]
 mlua = { version = "0.12", features = ["lua54", "serde"] }
+# The installer's downloads (vita/http.rs): a socket with its receive buffer set before the connect.
+socket2 = "0.6"
 
 [target."cfg(windows)".dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_System_Time", "Win32_Foundation", "Win32_System_Console", "Win32_System_Threading", "Win32_Devices_HumanInterfaceDevice", "Win32_Devices_DeviceAndDriverInstallation", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_System_Registry", "Win32_Security", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

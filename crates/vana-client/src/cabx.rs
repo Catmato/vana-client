@@ -115,7 +115,7 @@ impl<R: Read> FolderStream<'_, R> {
 impl<R: Read> Read for FolderStream<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         while self.pos == self.block.len() {
-            if !self.next_block()? {
+            if !timed(0, || self.next_block())? {
                 return Ok(0);
             }
         }
@@ -124,6 +124,24 @@ impl<R: Read> Read for FolderStream<'_, R> {
         self.pos += n;
         Ok(n)
     }
+}
+
+/// The Vita's install measures where its time goes (microseconds): inflating, MD5, writing, creating files, closing
+/// them, the whole call.
+#[cfg(target_os = "vita")]
+pub static TIMES: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
+
+#[inline]
+fn timed<T>(_slot: usize, f: impl FnOnce() -> T) -> T {
+    #[cfg(target_os = "vita")]
+    {
+        let t = std::time::Instant::now();
+        let r = f();
+        TIMES[_slot].fetch_add(t.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        r
+    }
+    #[cfg(not(target_os = "vita"))]
+    f()
 }
 
 /// Extracts every file `dest_for` maps to a path, reporting uncompressed bytes as they are written.
@@ -227,7 +245,7 @@ pub fn extract_all<R: Read + Seek>(
             if let Some(parent) = path.parent() {
                 fs::create_dir_all(parent)?;
             }
-            let mut out = BufWriter::with_capacity(1 << 20, fs::File::create(&path)?);
+            let mut out = BufWriter::with_capacity(1 << 20, timed(3, || fs::File::create(&path))?);
             let mut md5 = Md5::new();
             let mut written = 0u64;
             loop {
@@ -235,15 +253,16 @@ pub fn extract_all<R: Read + Seek>(
                 if n == 0 {
                     break;
                 }
-                md5.update(&buf[..n]);
-                out.write_all(&buf[..n])?;
+                timed(1, || md5.update(&buf[..n]));
+                timed(2, || out.write_all(&buf[..n]))?;
                 written += n as u64;
                 on_bytes(n as u64);
             }
-            out.flush()?;
+            timed(2, || out.flush())?;
             if written != e.size as u64 {
                 bail!("{}: cabinet ended after {written} of {} bytes", e.name, e.size);
             }
+            timed(4, || drop(out));
             let md5: [u8; 16] = md5.finalize().into();
             stored.insert(key, Some((path.clone(), md5)));
             if wanted {

@@ -5,7 +5,6 @@
 #![cfg_attr(target_os = "vita", allow(dead_code))]
 
 mod audio;
-#[cfg(not(target_os = "vita"))]
 mod cabx;
 #[cfg_attr(target_os = "vita", path = "client/vita.rs")]
 mod client;
@@ -69,7 +68,6 @@ mod modpack;
 mod motion;
 #[cfg(not(target_os = "vita"))]
 mod motionq;
-#[cfg(not(target_os = "vita"))]
 mod msi_db;
 mod net;
 #[cfg_attr(target_os = "vita", path = "render/vita/mod.rs")]

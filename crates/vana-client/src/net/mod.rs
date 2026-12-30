@@ -23,9 +23,12 @@ pub fn link_down(e: &std::io::Error) -> bool {
 /// system's two-minute retries. Each address gets an even share of the time left (an IPv6 address that hangs leaves
 /// the IPv4 one its turn).
 pub fn tcp(host: &str, port: u16) -> std::io::Result<std::net::TcpStream> {
-    use std::net::ToSocketAddrs;
     use std::time::{Duration, Instant};
-    let addrs: Vec<_> = (host, port).to_socket_addrs()?.collect();
+    // The Vita's std lookup knows no names (vita/dns.rs).
+    #[cfg(target_os = "vita")]
+    let addrs = crate::vita::dns::addrs(host, port)?;
+    #[cfg(not(target_os = "vita"))]
+    let addrs: Vec<_> = std::net::ToSocketAddrs::to_socket_addrs(&(host, port))?.collect();
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut last = std::io::Error::new(std::io::ErrorKind::NotFound, format!("{host} has no address"));
     for (k, a) in addrs.iter().enumerate() {

@@ -29,7 +29,12 @@ mod chat;
 mod creator;
 mod cutscene;
 mod doors;
+pub(crate) mod dns;
 mod event;
+mod font8x8;
+mod http;
+mod install;
+mod rar5;
 pub(crate) mod lamps;
 mod menu;
 mod lobby;
@@ -40,6 +45,7 @@ mod select3d;
 mod remote;
 mod script;
 mod settings;
+mod setup;
 mod ships;
 mod spots;
 pub(crate) mod sys;
@@ -287,7 +293,17 @@ pub fn main() {
         heap_line()
     );
     let mut cfg = crate::config::Config::load();
-    let game = if cfg.ffxi_dir().join("VTABLE.DAT").is_file() { cfg.ffxi_dir() } else { root.join("FINAL FANTASY XI") };
+    // Where the game is, or goes on a first run: `game_root.txt` (one line) may name another folder than ROOT.
+    let game_root = std::fs::read_to_string(root.join("game_root.txt"))
+        .ok()
+        .map(|s| PathBuf::from(s.trim()))
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| root.clone());
+    let game = if game_root == root && cfg.ffxi_dir().join("VTABLE.DAT").is_file() {
+        cfg.ffxi_dir()
+    } else {
+        game_root.join("FINAL FANTASY XI")
+    };
     let settings = Settings::read(&root.join("vita.txt"), &cfg);
 
     if let Err(e) = crate::render::init(settings.vsync) {
@@ -300,6 +316,12 @@ pub fn main() {
     // The remote control (remote.txt): one listener for the lobby and the world in turn.
     let server = remote::Server::start().map(std::rc::Rc::new);
     let result = (|| -> anyhow::Result<()> {
+        // No game yet, or an install stopped part way: the install screen first (vita/setup.rs).
+        if !game.join("VTABLE.DAT").is_file() || install::unfinished(&game_root).is_some() {
+            if !setup::run(&game_root, server.as_ref())? {
+                return Ok(());
+            }
+        }
         crate::dat::use_ffxi_dir(&game);
         loop {
             // The lobby's game data is dropped before the world loads its own.
