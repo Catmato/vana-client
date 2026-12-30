@@ -68,12 +68,19 @@ enum Screen {
     Create,
 }
 
-/// A prompt over the list: Log in with / Delete (Yes highlighted or not).
+/// A prompt over the list: Log in with / Delete (Yes highlighted or not), then retail's two more steps of a
+/// delete (ptc9dele): Erase (Delete highlighted or not; Delete needs L1 held, retail's L3 / "D" key) and the
+/// countdown (since when; Cancel stops it, at DELETE_WAIT the character is deleted).
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Prompt {
     Login(bool),
     Delete(bool),
+    Erase(bool),
+    Countdown(Instant, bool),
 }
+
+/// Retail's countdown before a delete goes to the server.
+const DELETE_WAIT: u64 = 30;
 
 /// Work on a thread: its answer comes back on the channel.
 enum Job {
@@ -308,7 +315,7 @@ pub fn run(
                     sounds.push(Se::Select);
                 }
             }
-        } else if let Some(quit) = input(&mut st, cfg, game, &art, pressed, &mut sounds) {
+        } else if let Some(quit) = input(&mut st, cfg, game, &art, pressed, pad.buttons, &mut sounds) {
             if quit {
                 return Ok(None);
             }
@@ -400,7 +407,15 @@ fn use_saved(cfg: &mut Config, st: &mut State, l: &crate::config::SavedLogin) {
 }
 
 /// The pad on the screen up; Some(true) to leave the app (Exit).
-fn input(st: &mut State, cfg: &mut Config, game: &Path, art: &Art, pressed: u32, sounds: &mut Vec<Se>) -> Option<bool> {
+fn input(
+    st: &mut State,
+    cfg: &mut Config,
+    game: &Path,
+    art: &Art,
+    pressed: u32,
+    held: u32,
+    sounds: &mut Vec<Se>,
+) -> Option<bool> {
     let p = |b: u32| pressed & b != 0;
     if st.busy() {
         return None;
@@ -574,26 +589,64 @@ fn input(st: &mut State, cfg: &mut Config, game: &Path, art: &Art, pressed: u32,
         Screen::Select => match st.prompt {
             Some(pr) => {
                 let yes = match pr {
-                    Prompt::Login(y) | Prompt::Delete(y) => y,
+                    Prompt::Login(y) | Prompt::Delete(y) | Prompt::Erase(y) | Prompt::Countdown(_, y) => y,
                 };
+                if let Prompt::Countdown(since, _) = pr
+                    && since.elapsed().as_secs() >= DELETE_WAIT
+                {
+                    st.prompt = None;
+                    delete(st);
+                    return None;
+                }
                 if p(button::LEFT) || p(button::RIGHT) {
                     st.prompt = Some(match pr {
                         Prompt::Login(y) => Prompt::Login(!y),
                         Prompt::Delete(y) => Prompt::Delete(!y),
+                        Prompt::Erase(y) => Prompt::Erase(!y),
+                        Prompt::Countdown(t, y) => Prompt::Countdown(t, !y),
                     });
                     sounds.push(Se::Cursor);
                 }
                 if p(button::CIRCLE) {
+                    if matches!(pr, Prompt::Countdown(..)) {
+                        log::info!("lobby: delete cancelled in the countdown");
+                    }
                     st.prompt = None;
                     sounds.push(Se::Cancel);
                 } else if p(button::CROSS) {
-                    sounds.push(Se::Select);
-                    st.prompt = None;
-                    if yes {
-                        match pr {
-                            Prompt::Login(_) => enter(st, cfg),
-                            Prompt::Delete(_) => delete(st),
+                    match pr {
+                        Prompt::Login(_) | Prompt::Delete(_) if !yes => {
+                            sounds.push(Se::Cancel);
+                            st.prompt = None;
                         }
+                        Prompt::Login(_) => {
+                            sounds.push(Se::Select);
+                            st.prompt = None;
+                            enter(st, cfg);
+                        }
+                        // "Delete character: X? ... Proceed?" Yes: the second confirmation, Delete highlighted.
+                        Prompt::Delete(_) => {
+                            sounds.push(Se::Select);
+                            st.prompt = Some(Prompt::Erase(true));
+                        }
+                        Prompt::Erase(_) if !yes => {
+                            sounds.push(Se::Cancel);
+                            st.prompt = None;
+                        }
+                        // Delete only with L1 held (retail: L3 or the "D" key held); without it nothing happens.
+                        Prompt::Erase(_) if held & button::L_TRIGGER == 0 => sounds.push(Se::Error),
+                        Prompt::Erase(_) => {
+                            sounds.push(Se::Select);
+                            log::info!("lobby: delete countdown started ({DELETE_WAIT} s)");
+                            st.prompt = Some(Prompt::Countdown(Instant::now(), true));
+                        }
+                        // Cancel stops it; Delete waits for the countdown.
+                        Prompt::Countdown(..) if !yes => {
+                            sounds.push(Se::Cancel);
+                            log::info!("lobby: delete cancelled in the countdown");
+                            st.prompt = None;
+                        }
+                        Prompt::Countdown(..) => sounds.push(Se::Error),
                     }
                 }
             }
@@ -1207,8 +1260,32 @@ fn draw(q: &mut Quads, top: &mut Quads, hud: &mut Hud, st: &State, cfg: &Config,
                 let name = st.chosen().map_or("", |c| c.name.as_str());
                 (y, format!("{}\n{}", printf(&art.msg(10, 0x29, "Delete %s?"), &[name]), art.msg(8, 0xae, "")))
             }
+            // Retail's line names L3 and the "D" key (not in the message files): ours names L1.
+            Prompt::Erase(y) => (
+                y,
+                format!(
+                    "{}\nTo delete your character, hold down\nthe L1 button and select the \"Delete\" button.",
+                    art.msg(8, 0xbc, "Are you sure you want to erase this data?")
+                ),
+            ),
+            Prompt::Countdown(since, y) => {
+                let left = DELETE_WAIT.saturating_sub(since.elapsed().as_secs());
+                (
+                    y,
+                    format!(
+                        "{}\n{}",
+                        art.msg(10, 0x37, "Your character will be deleted in %d seconds.")
+                            .replace("%d", &left.to_string()),
+                        art.msg(8, 0xe7, "Select cancel to terminate the deletion process.")
+                    ),
+                )
+            }
         };
-        if let Some(r) = art::yes_no(top, art, yes, W, H, frame) {
+        let r = match p {
+            Prompt::Login(_) | Prompt::Delete(_) => art::yes_no(top, art, yes, W, H, frame),
+            Prompt::Erase(_) | Prompt::Countdown(..) => art::delete_cancel(top, art, yes, W, H, frame),
+        };
+        if let Some(r) = r {
             pending_block(hud, &text, r);
         }
     }
@@ -1383,6 +1460,14 @@ fn snapshot(st: &State, cfg: &Config) -> Snap {
         prompt: match st.prompt {
             Some(Prompt::Login(y)) => format!("login {}", if y { "yes" } else { "no" }),
             Some(Prompt::Delete(y)) => format!("delete {}", if y { "yes" } else { "no" }),
+            Some(Prompt::Erase(y)) => format!("erase {}", if y { "delete" } else { "cancel" }),
+            Some(Prompt::Countdown(t, y)) => {
+                format!(
+                    "countdown {} {}",
+                    DELETE_WAIT.saturating_sub(t.elapsed().as_secs()),
+                    if y { "delete" } else { "cancel" }
+                )
+            }
             None => String::new(),
         },
         ok: st.ok.clone().unwrap_or_default(),

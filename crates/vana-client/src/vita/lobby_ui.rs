@@ -565,6 +565,14 @@ pub fn yes_no(q: &mut Quads, art: &Art, yes: bool, w: f32, h: f32, hand_frame: u
     Some([r[0] + 48.0, r[1], r[2], r[3] - 28.0])
 }
 
+/// ptc9dele, centred: Delete / Cancel (children 1 / 2), the warning icon (child 3), the delete confirmation's
+/// window. Returns the text rect (x0, y0, x1, y1).
+pub fn delete_cancel(q: &mut Quads, art: &Art, delete: bool, w: f32, h: f32, hand_frame: usize) -> Option<[f32; 4]> {
+    let f = window(q, art, "menu    ptc9dele", w, h, true, Some(if delete { 1 } else { 2 }), Some(hand_frame), &[])?;
+    let r = clamp_rect(f, w, h);
+    Some([r[0] + 48.0, r[1], r[2], r[3] - 28.0])
+}
+
 /// menu ok, centred, with its OK child. Returns the text rect (x0, y0, x1, y1).
 pub fn ok(q: &mut Quads, art: &Art, w: f32, h: f32, hand_frame: usize) -> Option<[f32; 4]> {
     let f = window(q, art, "menu    ok", w, h, true, Some(1), Some(hand_frame), &[])?;
