@@ -201,7 +201,16 @@ pub fn run(
     let art = Art::load(index, &ffximain).context("the lobby's art")?;
     let font = crate::dat::font::Font::load(index, &ffximain, 1, crate::dat::font::Quality::Compressed)?;
     let mut hud = Hud::new(font)?;
+    let keys = Arc::new(crate::dat::zone::Keys::from_ffximain(&ffximain)?);
     drop(ffximain);
+    // The select screen's 3-D scene (vita/select3d.rs): its GL programs once a run, the scene loaded on a thread
+    // for the list it shows.
+    let mut gl3d: Option<super::select3d::Gl> = None;
+    let mut scene: Option<super::select3d::Scene> = None;
+    let mut scene_key = String::new();
+    let mut scene_load: Option<super::select3d::Loader> = None;
+    let mut scene_cursor = usize::MAX;
+    let mut last_frame = Instant::now();
     let mut ui2d = Ui2d::new()?;
     log::info!("lobby: art loaded in {:.2?}; {}", t.elapsed(), super::heap_line());
     let mut audio = crate::audio::Audio::open(game.to_path_buf(), None, 0.5, 0.9);
@@ -326,8 +335,50 @@ pub fn run(
             }
         }
 
+        // The select scene: (re)loaded when the list it shows changes, the camera following the cursor.
+        let dt = last_frame.elapsed().as_secs_f32().min(0.25);
+        last_frame = Instant::now();
+        let selecting = st.screen == Screen::Select && !st.chars.is_empty();
+        if selecting {
+            let (looks, key) = super::select3d::looks(&st.chars, &st.entries);
+            if key != scene_key && scene_load.as_ref().is_none_or(|l| l.key != key) {
+                log::info!("select scene: loading for {} characters", looks.iter().flatten().count());
+                scene_load = Some(super::select3d::Loader::start(st.index.clone(), keys.clone(), looks, key));
+            }
+        }
+        if let Some(r) = scene_load.as_ref().and_then(|l| l.poll()) {
+            let key = scene_load.take().map(|l| l.key).unwrap_or_default();
+            match r {
+                Ok(data) => {
+                    scene = Some(super::select3d::Scene::new(data, st.cursor));
+                    scene_cursor = st.cursor;
+                }
+                Err(e) => log::warn!("select scene: {e:#}"),
+            }
+            scene_key = key;
+        }
+        let show_scene = selecting && scene.is_some();
+        if let Some(sc) = scene.as_mut().filter(|_| show_scene) {
+            if st.cursor != scene_cursor {
+                sc.cursor_moved(st.cursor);
+                scene_cursor = st.cursor;
+            }
+            if pressed != 0 {
+                sc.input();
+            }
+            sc.advance(dt, st.cursor);
+        }
+
         // The frame.
-        crate::render::begin_frame([0.0; 3]);
+        crate::render::begin_frame(scene.as_ref().filter(|_| show_scene).map_or([0.0; 3], |s| s.clear()));
+        if let Some(sc) = scene.as_mut().filter(|_| show_scene) {
+            if gl3d.is_none() {
+                gl3d = super::select3d::Gl::new().map_err(|e| log::warn!("select scene: GL programs: {e:#}")).ok();
+            }
+            if let Some(g) = gl3d.as_mut() {
+                sc.draw(g);
+            }
+        }
         crate::render::finish_scene();
         let mut q = Quads::new();
         let mut top = Quads::new();
