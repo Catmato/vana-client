@@ -31,9 +31,10 @@ mod doors;
 mod event;
 pub(crate) mod lamps;
 mod menu;
+mod lobby;
+mod lobby_ui;
 mod remote;
 mod script;
-mod session;
 mod settings;
 mod ships;
 mod spots;
@@ -257,6 +258,14 @@ pub fn heap_line() -> String {
     )
 }
 
+/// A few seconds of red, so a failure is seen before the app closes or goes back to the lobby; the log says why.
+fn red() {
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < until {
+        crate::render::clear_frame([0.5, 0.05, 0.05]);
+    }
+}
+
 pub fn main() {
     let root = PathBuf::from(ROOT);
     let _ = std::fs::create_dir_all(&root);
@@ -273,7 +282,7 @@ pub fn main() {
         jiff::Timestamp::now().strftime("%Y-%m-%d %H:%M:%S"),
         heap_line()
     );
-    let cfg = crate::config::Config::load();
+    let mut cfg = crate::config::Config::load();
     let game = if cfg.ffxi_dir().join("VTABLE.DAT").is_file() { cfg.ffxi_dir() } else { root.join("FINAL FANTASY XI") };
     let settings = Settings::read(&root.join("vita.txt"), &cfg);
 
@@ -284,14 +293,34 @@ pub fn main() {
     sys::clocks_up();
     crate::render::warm_up();
     sys::pad_init();
-    let result = world::run(&game, &settings);
+    // The remote control (remote.txt): one listener for the lobby and the world in turn.
+    let server = remote::Server::start().map(std::rc::Rc::new);
+    let result = (|| -> anyhow::Result<()> {
+        crate::dat::use_ffxi_dir(&game);
+        loop {
+            // The lobby's game data is dropped before the world loads its own.
+            let entered = {
+                let index = std::sync::Arc::new(
+                    crate::dat::DatIndex::open(&game)
+                        .map_err(|e| anyhow::anyhow!("the game files at {}: {e:#}", game.display()))?,
+                );
+                lobby::run(&game, &index, &settings, &mut cfg, server.as_ref())?
+            };
+            let Some(entered) = entered else { return Ok(()) };
+            log::info!("world: starting; {}", heap_line());
+            match world::run(&game, &settings, entered, server.clone()) {
+                Ok(true) => log::info!("logged out: back to the lobby; {}", heap_line()),
+                Ok(false) => return Ok(()),
+                Err(e) => {
+                    log::error!("{e:#}");
+                    red();
+                }
+            }
+        }
+    })();
     if let Err(e) = &result {
         log::error!("{e:#}");
-        // A few seconds of red, so a failure is seen before the app closes; the log says why.
-        let until = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        while std::time::Instant::now() < until {
-            crate::render::clear_frame([0.5, 0.05, 0.05]);
-        }
+        red();
     }
     // vitaGL's splash thread must have seen a frame before the process ends (render/vita clear_frame).
     crate::render::clear_frame([0.0; 3]);

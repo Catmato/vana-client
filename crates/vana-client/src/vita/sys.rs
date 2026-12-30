@@ -389,8 +389,18 @@ impl Ime {
         Self::open_kind(title, initial, 1)
     }
 
+    /// A password's dialog: the text shown as dots while typed (SCE_IME_DIALOG_TEXTBOX_MODE_PASSWORD).
+    pub fn open_secret(title: &str, initial: &str) -> Option<Ime> {
+        Self::open_mode(title, initial, 1, 1)
+    }
+
     /// `kind`: SceImeType (1 basic Latin, 2 number).
     fn open_kind(title: &str, initial: &str, kind: u32) -> Option<Ime> {
+        Self::open_mode(title, initial, kind, 2)
+    }
+
+    /// `text_box`: SceImeDialogTextboxMode (1 password, 2 with a clear button).
+    fn open_mode(title: &str, initial: &str, kind: u32, text_box: u32) -> Option<Ime> {
         let utf16 = |s: &str, n: usize| {
             let mut v: Vec<u16> = s.encode_utf16().take(n).collect();
             v.resize(n + 1, 0);
@@ -407,7 +417,7 @@ impl Ime {
         p.kind = kind as _; // SCE_IME_TYPE_BASIC_LATIN 1, SCE_IME_TYPE_NUMBER 2
         p.option = if kind == 1 { 0x2 } else { 0 }; // SCE_IME_OPTION_NO_AUTO_CAPITALIZATION
         p.dialog_mode = 1; // SCE_IME_DIALOG_DIALOG_MODE_WITH_CANCEL
-        p.text_box_mode = 2; // SCE_IME_DIALOG_TEXTBOX_MODE_WITH_CLEAR
+        p.text_box_mode = text_box as _; // SCE_IME_DIALOG_TEXTBOX_MODE_PASSWORD 1, _WITH_CLEAR 2
         p.title = ime.title.as_ptr();
         p.max_text_length = Self::MAX_TEXT as u32;
         p.initial_text = ime.initial.as_mut_ptr();

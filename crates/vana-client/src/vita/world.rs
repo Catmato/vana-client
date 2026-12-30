@@ -2732,7 +2732,14 @@ struct Stats {
 /// Stats::parts' names, in order.
 const PARTS: [&str; 6] = ["update", "input", "zone", "actors", "hud", "swap"];
 
-pub fn run(game: &Path, s: &Settings) -> Result<()> {
+/// The world until we are out: Ok(true) to go back to the lobby (Log out), Ok(false) to end the app (Shutdown, a
+/// script's test.quit).
+pub fn run(
+    game: &Path,
+    s: &Settings,
+    entered: super::lobby::Entered,
+    server: Option<std::rc::Rc<super::remote::Server>>,
+) -> Result<bool> {
     // The main thread gets core 0 to itself (sys::pin): the loader, sub-area and network threads take 1 and 2.
     super::sys::pin("main", 0b001);
     render::clear_frame(LOADING);
@@ -2803,7 +2810,7 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
     log::info!("spell / ability tables loaded in {:.2?}: {}", t.elapsed(), super::heap_line());
     let progs = Programs::new()?;
     let chars = CharProgram::new()?;
-    let (net, search_addr, expansions) = super::session::start(game, s)?;
+    let super::lobby::Entered { net, search: search_addr, expansions } = entered;
     let keys = Arc::new(keys);
     let effects = new_effects(&index, &keys);
     let fx_gl = crate::render::effects::EffectsGl::new()?;
@@ -2891,8 +2898,7 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         plate_font: Vec::new(),
         dead_plate: [160, 160, 160, 255],
         script: None,
-        remote: super::remote::Server::start()
-            .and_then(|srv| script::Host::remote(script_api::install).map(|h| (srv, h))),
+        remote: server.and_then(|srv| script::Host::remote(script_api::install).map(|h| (srv, h))),
         awake_until: None,
         script_start: None,
         script_chat: Vec::new(),
@@ -2931,6 +2937,7 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         refused: false,
         banner_at: None,
         logout_at: None,
+        shutdown: false,
         start_held: None,
         start_used: false,
         menu: None,
@@ -3083,7 +3090,7 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
                         w.hitch.slowest = (label, took);
                     }
                     if quit {
-                        return Ok(());
+                        return Ok(!w.shutdown);
                     }
                 }
                 Err(TryRecvError::Empty) => break,
@@ -3096,7 +3103,7 @@ pub fn run(game: &Path, s: &Settings) -> Result<()> {
         w.hitch.loaded = t.elapsed();
         let pad = sys::pad_read();
         if w.quit(&pad)? {
-            return Ok(());
+            return Ok(!w.shutdown);
         }
         if w.zone.is_none() || w.me.is_none() {
             if w.zone.is_none() && w.waiting_since.elapsed() > ZONE_IN_WAIT && w.logout_at.is_none() {
@@ -3441,7 +3448,7 @@ struct World {
     /// folder as the menu lists it, and whether autotest.lua was looked for.
     script: Option<script::Host>,
     /// The remote control (vita/remote.rs; only with remote.txt) and its own script host.
-    remote: Option<(super::remote::Server, script::Host)>,
+    remote: Option<(std::rc::Rc<super::remote::Server>, script::Host)>,
     /// Until when a script or remote request keeps the console out of automatic standby (sys::stay_awake).
     awake_until: Option<Instant>,
     script_start: Option<String>,
@@ -3678,6 +3685,8 @@ struct World {
     /// The last zone-in, for the zone name's banner.
     banner_at: Option<Instant>,
     logout_at: Option<Instant>,
+    /// Shutdown (or a script's test.quit) asked for the logout: the app ends after it, not back to the lobby.
+    shutdown: bool,
     /// While no zone is shown (logging in, zoning): START held this long logs out (in the world, the menu's /logout).
     start_held: Option<Instant>,
     /// This hold of START has done its action.
@@ -5590,6 +5599,7 @@ impl World {
             Item::Shutdown => {
                 self.menu = None;
                 log::info!("menu: shutdown");
+                self.shutdown = true;
                 self.logout();
             }
             Item::Type => {

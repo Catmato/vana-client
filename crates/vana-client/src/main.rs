@@ -75,7 +75,6 @@ mod msi_db;
 mod net;
 #[cfg_attr(target_os = "vita", path = "render/vita/mod.rs")]
 mod render;
-#[cfg(not(target_os = "vita"))]
 mod secret;
 #[cfg(not(target_os = "vita"))]
 mod sounddump;

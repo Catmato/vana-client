@@ -10,6 +10,7 @@ pub mod fxupdate;
 pub mod gl;
 pub mod hud;
 pub mod sky;
+pub mod ui2d;
 pub mod zone;
 
 use crate::dat::character::Character;
