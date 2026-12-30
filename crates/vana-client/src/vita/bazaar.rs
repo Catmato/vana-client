@@ -63,7 +63,8 @@ impl World {
 
     /// Each frame: Set Prices left (the page gone, the menu closed) sends 0x109 when a row is priced (FUN_101de6f0).
     pub(super) fn bazaar_update(&mut self) {
-        let up = self.menu.as_ref().is_some_and(|m| m.page == Page::Bazaar) || self.money.is_some();
+        let up = self.menu.as_ref().is_some_and(|m| matches!(m.page, Page::Bazaar | Page::BazaarConfirm(..)))
+            || self.money.is_some();
         if !self.bazaar.open || up {
             return;
         }
@@ -97,9 +98,28 @@ impl World {
     }
 
     pub(super) fn bazaar_pick(&mut self, item: Item) {
-        let Item::BazaarSlot(slot) = item else {
-            self.refused = true;
-            return;
+        let page = self.menu.as_ref().map(|m| m.page);
+        let slot = match item {
+            Item::BazaarSlot(slot) => slot,
+            Item::BazaarYes => {
+                if let Some(Page::BazaarConfirm(slot, price)) = page {
+                    self.bazaar_send(slot, price);
+                }
+                if let Some(m) = &mut self.menu {
+                    m.back();
+                }
+                return;
+            }
+            Item::BazaarBack => {
+                if let Some(m) = &mut self.menu {
+                    m.back();
+                }
+                return;
+            }
+            _ => {
+                self.refused = true;
+                return;
+            }
         };
         let current = if self.on_sale(slot) { self.bazaar.prices.get(&slot).copied().unwrap_or(0) } else { 0 };
         let name = self.inv.get(&(0, slot)).map(|s| self.item_name(s.0)).unwrap_or_default();
@@ -107,9 +127,28 @@ impl World {
         self.money = Some(moneyctr::MoneyCtr::new(moneyctr::Ask::Bazaar(slot), title, PRICE_MAX, current));
     }
 
-    /// The selector closed: c2s 0x10A {slot, price} (FUN_100e0250); nothing when it was left.
+    /// The selector closed (LAB_101deba0): a price asks first (shopsell, the cursor on No), 0 takes the item off
+    /// sale at once; nothing when it was left.
     pub(super) fn bazaar_priced(&mut self, slot: u8, price: Option<u32>) {
-        let Some(price) = price else { return };
+        match price {
+            Some(0) => self.bazaar_send(slot, 0),
+            Some(p) => {
+                if let Some(m) = &mut self.menu {
+                    m.open(Page::BazaarConfirm(slot, p));
+                    m.cursor = 1;
+                }
+            }
+            None => {}
+        }
+    }
+
+    pub(super) fn bazaar_confirm_title(&self, slot: u8, price: u32) -> String {
+        let name = self.inv.get(&(0, slot)).map(|s| self.item_name(s.0)).unwrap_or_default();
+        format!("Sell {name} for {} G?", moneyctr::gil_text(price))
+    }
+
+    /// c2s 0x10A {slot, price} (FUN_100e0250).
+    fn bazaar_send(&mut self, slot: u8, price: u32) {
         let mut b = vec![0u8; 8];
         b[0] = slot;
         b[4..8].copy_from_slice(&price.to_le_bytes());

@@ -5266,6 +5266,7 @@ impl World {
             Page::Shop | Page::ShopBuy | Page::ShopSell | Page::ShopCount(..) => return self.shop_rows(m.page),
             p if p.is_guild() => return self.guild_rows(p),
             Page::Bazaar => return self.bazaar_rows(),
+            Page::BazaarConfirm(..) => return vec![("Yes".into(), Item::BazaarYes), ("No".into(), Item::BazaarBack)],
             Page::Search | Page::SearchResults | Page::SearchPerson(_) => return self.search_rows(m.page),
             Page::Missions | Page::MissionLog(_) | Page::Quests | Page::QuestArea(_) | Page::JournalDesc(..) => {
                 return self.journal_rows(m.page);
@@ -5487,7 +5488,7 @@ impl World {
             | Item::SearchRow(_)
             | Item::SearchTell(_)
             | Item::SearchInvite(_) => self.search_pick(item),
-            Item::BazaarSlot(_) | Item::BazaarNo => self.bazaar_pick(item),
+            Item::BazaarSlot(_) | Item::BazaarNo | Item::BazaarYes | Item::BazaarBack => self.bazaar_pick(item),
             Item::SynthCrystalPick(_)
             | Item::SynthSlot(_)
             | Item::SynthPut(..)
@@ -6642,10 +6643,6 @@ impl World {
         let r = self.ime_answer.take().map(Some).unwrap_or(r);
         // The keyboard's buttons are still down this frame: they must not act again in the world.
         self.pad_was = u32::MAX;
-        if self.trade.asking_gil {
-            self.trade_gil_typed(r);
-            return;
-        }
         if self.search.asking_name {
             self.search_name_typed(r);
             return;
@@ -6859,6 +6856,7 @@ impl World {
                 p if p.is_guild() => self.guild_title(p),
                 Page::LinkshellSub(..) | Page::LinkshellSwitch(..) | Page::LinkshellDrop(..) => self.ls_title(m.page),
                 Page::Bazaar => Some(self.bazaar_title()),
+                Page::BazaarConfirm(slot, price) => Some(self.bazaar_confirm_title(slot, price)),
                 Page::SearchResults | Page::SearchPerson(_) => self.search_title(m.page),
                 Page::MissionLog(_) | Page::QuestArea(_) => self.journal_title(m.page),
                 p if p.is_shop() => self.shop_title(p),

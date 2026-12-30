@@ -36,8 +36,6 @@ pub(super) struct Trade {
     pub(super) npc: Option<(u32, u16)>,
     /// The count asked on Page::TradeCount.
     pub(super) count: u32,
-    /// The keyboard is up for the gil.
-    pub(super) asking_gil: bool,
 }
 
 impl Trade {
@@ -247,6 +245,9 @@ impl World {
 
     fn trade_close(&mut self) {
         self.trade.reset();
+        if self.money.as_ref().is_some_and(|m| m.ask == moneyctr::Ask::TradeGil) {
+            self.money = None;
+        }
         if self.menu.as_ref().is_some_and(|m| m.page.is_trade()) {
             self.menu = None;
         }
@@ -400,8 +401,9 @@ impl World {
             }
             Item::TradeGil if !locked => {
                 let current = if self.trade.mine[0].1 == GIL { self.trade.mine[0].0 } else { 0 };
-                self.ime = Ime::open_number("Gil to offer", &current.to_string());
-                self.trade.asking_gil = self.ime.is_some();
+                let gil = self.inv.get(&(0, 0)).map_or(0, |s| s.1);
+                self.money =
+                    Some(moneyctr::MoneyCtr::new(moneyctr::Ask::TradeGil, "Gil to offer".into(), gil, current));
             }
             Item::TradeOk if self.trade.npc.is_some() => {
                 if self.handover_send() {
@@ -494,10 +496,9 @@ impl World {
         self.trade.count = (self.trade.count as i32 + step).clamp(1, max) as u32;
     }
 
-    /// The keyboard's gil (our gil at most; 0 takes it back).
-    pub(super) fn trade_gil_typed(&mut self, text: Option<String>) {
-        self.trade.asking_gil = false;
-        let Some(n) = text.and_then(|t| t.trim().parse::<u32>().ok()) else { return };
+    /// The gil selector's gil (our gil at most; 0 takes it back; None: left as it was).
+    pub(super) fn trade_gil_set(&mut self, n: Option<u32>) {
+        let Some(n) = n else { return };
         if !(self.trade.open || self.trade.npc.is_some()) || self.trade.state == 4 {
             return;
         }

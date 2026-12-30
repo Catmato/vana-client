@@ -82,6 +82,8 @@ pub enum Page {
     LinkshellSub(u8, u8),
     LinkshellSwitch(u8, u8, u8),
     LinkshellDrop(u8, u8, u8),
+    /// Set Bazaar's "put it up at this price?" (inventory slot, price): retail's shopsell, the cursor on No.
+    BazaarConfirm(u8, u32),
     /// The Items list's Sort menu (TRIANGLE; vita/itemsort.rs) and Auto sort's Yes / No.
     ItemSort,
     ItemSortAsk,
@@ -162,7 +164,7 @@ pub enum Page {
 pub enum Item {
     /// The main menu's Trade: accept a request, else ask the target (vita/trade.rs trade_start).
     Trade,
-    /// Trade page rows: slot 1..8 (pick an item / take it back), gil (the keyboard), OK, Cancel.
+    /// Trade page rows: slot 1..8 (pick an item / take it back), gil (the gil selector), OK, Cancel.
     TradeSlot(u8),
     TradeGil,
     TradeOk,
@@ -210,6 +212,9 @@ pub enum Item {
     BazaarOpen,
     BazaarSlot(u8),
     BazaarNo,
+    /// Page::BazaarConfirm's Yes (send the price) and No (back to the list).
+    BazaarYes,
+    BazaarBack,
     /// Linkshell rows (vita/linkshell.rs): a shell (bag, slot), a greyed one, a refusal with why, ask for linkshell
     /// n's message, equip as n (0 unequip) the shell in (bag, slot), Yes over a worn one, create a pearl of n, drop
     /// Yes, back to the list.
@@ -891,6 +896,7 @@ impl Menu {
             Page::ItemSort => "Sort",
             Page::Linkshell => "Linkshell",
             Page::Bazaar => "Set Bazaar",
+            Page::BazaarConfirm(..) => "Set this price?",
             Page::Search => "Search",
             Page::Missions | Page::MissionLog(_) => "Missions",
             Page::Quests | Page::QuestArea(_) => "Quests",
@@ -1019,6 +1025,7 @@ impl Menu {
             | Page::SynthCount(..)
             | Page::ItemSort
             | Page::Bazaar
+            | Page::BazaarConfirm(..)
             | Page::Missions
             | Page::MissionLog(_)
             | Page::Quests

@@ -389,11 +389,6 @@ impl Ime {
         Self::open_kind(title, initial, 1)
     }
 
-    /// The number keyboard (SCE_IME_TYPE_NUMBER: digits only; user, for the trade's gil).
-    pub fn open_number(title: &str, initial: &str) -> Option<Ime> {
-        Self::open_kind(title, initial, 2)
-    }
-
     /// `kind`: SceImeType (1 basic Latin, 2 number).
     fn open_kind(title: &str, initial: &str, kind: u32) -> Option<Ime> {
         let utf16 = |s: &str, n: usize| {

@@ -1,7 +1,8 @@
 //! The gil selector (retail's "menu    moneyctr", FUN_10140bc0; client/shop.rs / post.rs keys): a value stepped by
 //! one decimal digit at a time instead of the system keyboard. UP / DOWN add / take the step, RIGHT moves the step a
 //! digit down (at 1: the value to 0), LEFT a digit up (when it would pass the most: the value to the most, retail's
-//! "All"); held UP / DOWN repeat. CROSS sets the value, CIRCLE leaves it. Used by Set Bazaar's prices.
+//! "All"); held UP / DOWN repeat. CROSS sets the value, CIRCLE leaves it. Used by Set Bazaar's prices and the
+//! trade window's gil.
 
 use super::*;
 
@@ -20,6 +21,8 @@ const AT: (f32, f32, f32, f32) = (380.0, 330.0, 480.0, 104.0);
 pub(super) enum Ask {
     /// A Set Bazaar price for this inventory slot.
     Bazaar(u8),
+    /// The gil we offer in a trade (at most what we hold).
+    TradeGil,
 }
 
 pub(super) struct MoneyCtr {
@@ -100,6 +103,7 @@ impl World {
     fn money_set(&mut self, ask: Ask, value: Option<u32>) {
         match ask {
             Ask::Bazaar(slot) => self.bazaar_priced(slot, value),
+            Ask::TradeGil => self.trade_gil_set(value),
         }
         self.rows_stale.set(true);
     }
