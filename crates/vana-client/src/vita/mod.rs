@@ -26,6 +26,7 @@ mod actions;
 pub mod alloc;
 mod autotest;
 mod chat;
+mod creator;
 mod cutscene;
 mod doors;
 mod event;

@@ -53,7 +53,7 @@ const TRUST_CAPTION: &str = "Trust this console";
 /// The title menu in screen order (Select, Create, Delete, Config, Back) and loby2win's children for them.
 const ITEMS: [(&str, &str); 5] = [
     ("Select Character", "Select a character to log on with."),
-    ("Create Character", "Create a new character. (Not on the Vita yet.)"),
+    ("Create Character", "Create a new character."),
     ("Delete Character", "Delete a character."),
     ("Config", "Change settings. (Not on the Vita yet.)"),
     ("Back", "Return to the previous screen."),
@@ -65,6 +65,7 @@ enum Screen {
     Login,
     Title,
     Select,
+    Create,
 }
 
 /// A prompt over the list: Log in with / Delete (Yes highlighted or not).
@@ -80,6 +81,10 @@ enum Job {
     Create(Receiver<Result<()>>),
     Enter(Receiver<Result<(MapLogin, Lobby)>>),
     Delete(Receiver<Result<(Lobby, Vec<Character>)>>),
+    /// The creator's name check: the lobby back and the refusal code.
+    NameCheck(Receiver<Result<(Lobby, Option<u16>)>>),
+    /// The creator's create: the lobby back, the refusal code, the new list.
+    Made(Receiver<Result<(Lobby, Option<u16>, Vec<Character>)>>),
 }
 
 /// Which field the keyboard is for.
@@ -113,7 +118,15 @@ struct State {
     note: Option<String>,
     /// vita.txt's character, for the login done by itself.
     pick: Option<String>,
+    index: Arc<DatIndex>,
+    game: std::path::PathBuf,
+    /// The character creator, while it is up (Screen::Create).
+    creator: Option<super::creator::Creator>,
 }
+
+/// The keyboard's field for the creator's name and pass (Typing).
+const TYPE_NAME: usize = 100;
+const TYPE_PASS: usize = 101;
 
 /// The login done by itself happens once a run (not again after a Log out).
 static AUTO_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -160,6 +173,10 @@ struct Snap {
     server: String,
     account: String,
     has_password: bool,
+    /// The creator's step (0 race .. 5 name, 6 nation, 7 confirm, 8 creating), -1 outside it.
+    step: i32,
+    /// The creator's name.
+    name: String,
 }
 
 /// The lobby until a character is entered (Some) or Exit is picked (None).
@@ -222,6 +239,9 @@ pub fn run(
         auto,
         note: None,
         pick: s.character.clone(),
+        index: index.clone(),
+        game: game.to_path_buf(),
+        creator: None,
     };
     if auto {
         log::info!("lobby: autotest.lua present: logging in by itself");
@@ -304,6 +324,11 @@ pub fn run(
         crate::render::finish_scene();
         let mut q = Quads::new();
         let mut top = Quads::new();
+        // The creator's portrait under its windows.
+        if let Some(c) = st.creator.as_mut().filter(|_| st.screen == Screen::Create) {
+            c.draw_portrait(&mut hud);
+            hud.draw();
+        }
         draw(&mut q, &mut top, &mut hud, &st, cfg, &art, installed);
         ui2d.draw(&art.ui, &q);
         hud.draw();
@@ -349,6 +374,16 @@ fn set_field(cfg: &mut Config, st: &mut State, i: usize, text: String) {
             }
         }
         2 => st.password = text,
+        TYPE_NAME => {
+            if let Some(c) = st.creator.as_mut() {
+                c.set_name(&text);
+            }
+        }
+        TYPE_PASS => {
+            if let Some(c) = st.creator.as_mut() {
+                c.set_pass(&text);
+            }
+        }
         _ => st.otp = text,
     }
 }
@@ -489,8 +524,50 @@ fn input(st: &mut State, cfg: &mut Config, game: &Path, art: &Art, pressed: u32,
                         st.screen = Screen::Select;
                         st.prompt = None;
                     }
+                    1 => {
+                        log::info!("lobby: character creator");
+                        st.creator = Some(super::creator::Creator::open(st.index.clone(), &st.game));
+                        st.screen = Screen::Create;
+                    }
                     4 => back_to_login(st, cfg),
                     _ => {}
+                }
+            }
+        }
+        Screen::Create => {
+            let Some(c) = st.creator.as_mut() else {
+                st.screen = Screen::Title;
+                return None;
+            };
+            let worlds = st.lobby.as_ref().map(|l| l.worlds.clone()).unwrap_or_default();
+            match c.input(pressed, art, &st.chars, &worlds, sounds) {
+                super::creator::Act::None => {}
+                super::creator::Act::Leave => {
+                    st.creator = None;
+                    st.screen = Screen::Title;
+                }
+                super::creator::Act::LeaveLobby => {
+                    st.creator = None;
+                    back_to_login(st, cfg);
+                }
+                super::creator::Act::Keyboard(name, text) => {
+                    let ime = if name {
+                        Ime::open("Character name", &text)
+                    } else {
+                        Ime::open_number("Gold World Pass", &text)
+                    };
+                    if let Some(ime) = ime {
+                        st.ime = Some((ime, Typing(if name { TYPE_NAME } else { TYPE_PASS })));
+                    }
+                }
+                super::creator::Act::Check { name, world, pass } => name_check(st, name, world, pass),
+                super::creator::Act::Create(made) => create(st, made),
+                super::creator::Act::Login(ch) => {
+                    st.creator = None;
+                    st.screen = Screen::Select;
+                    st.list();
+                    st.cursor = st.entries.iter().position(|&i| st.chars[i].content_id == ch.content_id).unwrap_or(0);
+                    enter(st, cfg);
                 }
             }
         }
@@ -556,10 +633,44 @@ fn input(st: &mut State, cfg: &mut Config, game: &Path, art: &Art, pressed: u32,
     None
 }
 
-/// Select / Delete need a character (Create a free slot: not on the Vita yet; Config not yet either).
+/// Select / Delete need a character, Create a free slot (FUN_102333b0); Config is not on the Vita yet.
 fn title_enabled(st: &State) -> [bool; 5] {
     let any = !st.entries.is_empty();
-    [any, false, any, false, true]
+    let free = st.chars.iter().any(|c| c.is_empty_slot());
+    [any, free, any, false, true]
+}
+
+/// The creator's name check (view 0x22) on a thread.
+fn name_check(st: &mut State, name: String, world: String, pass: String) {
+    let Some(mut lobby) = st.lobby.take() else { return };
+    let (tx, rx) = channel();
+    st.status = "Checking the name...".into();
+    log::info!("lobby: name check on {world}");
+    std::thread::spawn(move || {
+        let r = crate::net::lobby::refusal(lobby.check_name(&name, &world, &pass)).map(|r| (lobby, r.err()));
+        let _ = tx.send(r);
+    });
+    st.job = Some(Job::NameCheck(rx));
+}
+
+/// The create (view 0x21), then the list again when it was taken (client/mod.rs refused_then_refresh).
+fn create(st: &mut State, made: crate::net::lobby::NewCharacter) {
+    let Some(mut lobby) = st.lobby.take() else { return };
+    let (tx, rx) = channel();
+    st.status = "Creating the character...".into();
+    log::info!("lobby: creating a character (race {}, job {}, nation {})", made.race, made.job, made.nation);
+    std::thread::spawn(move || {
+        let r = (|| {
+            let refused = crate::net::lobby::refusal(lobby.create_character(&made))?.err();
+            let list = match refused {
+                None => lobby.refresh()?,
+                Some(_) => Vec::new(),
+            };
+            Ok((lobby, refused, list))
+        })();
+        let _ = tx.send(r);
+    });
+    st.job = Some(Job::Made(rx));
 }
 
 /// LEFT / RIGHT on Server or Account: the next value used before.
@@ -830,6 +941,42 @@ fn poll_job(st: &mut State, cfg: &mut Config, art: &Art, game: &Path) -> Result<
                 fail(st, error_text(art, &e));
             }
         },
+        Job::NameCheck(rx) => match rx.try_recv() {
+            Err(TryRecvError::Empty) => st.job = Some(Job::NameCheck(rx)),
+            Err(TryRecvError::Disconnected) => creator_failed(st, "The name check stopped.".into()),
+            Ok(Ok((lobby, refused))) => {
+                st.status.clear();
+                log::info!("lobby: name check: {}", refused.map_or("passed".into(), |c| format!("refused ({c})")));
+                st.lobby = Some(lobby);
+                if let Some(c) = st.creator.as_mut() {
+                    c.checked(art, refused);
+                }
+            }
+            Ok(Err(e)) => {
+                log::warn!("lobby: name check failed: {e:#}");
+                creator_failed(st, error_text(art, &e));
+            }
+        },
+        Job::Made(rx) => match rx.try_recv() {
+            Err(TryRecvError::Empty) => st.job = Some(Job::Made(rx)),
+            Err(TryRecvError::Disconnected) => creator_failed(st, "The create stopped.".into()),
+            Ok(Ok((lobby, refused, list))) => {
+                st.status.clear();
+                log::info!("lobby: create: {}", refused.map_or("done".into(), |c| format!("refused ({c})")));
+                st.lobby = Some(lobby);
+                if refused.is_none() {
+                    st.chars = list.clone();
+                    st.list();
+                }
+                if let Some(c) = st.creator.as_mut() {
+                    c.created(art, refused, &list);
+                }
+            }
+            Ok(Err(e)) => {
+                log::warn!("lobby: create failed: {e:#}");
+                creator_failed(st, error_text(art, &e));
+            }
+        },
         Job::Delete(rx) => match rx.try_recv() {
             Err(TryRecvError::Empty) => st.job = Some(Job::Delete(rx)),
             Err(TryRecvError::Disconnected) => {
@@ -851,6 +998,15 @@ fn poll_job(st: &mut State, cfg: &mut Config, art: &Art, game: &Path) -> Result<
         },
     }
     Ok(None)
+}
+
+/// A creator request lost the lobby link: its error, then (on OK) the login form.
+fn creator_failed(st: &mut State, text: String) {
+    st.status.clear();
+    match st.creator.as_mut() {
+        Some(c) => c.failed(text),
+        None => fail(st, text),
+    }
 }
 
 fn fail(st: &mut State, text: String) {
@@ -1002,6 +1158,16 @@ fn draw(q: &mut Quads, top: &mut Quads, hud: &mut Hud, st: &State, cfg: &Config,
                 if st.status.is_empty() { (ITEMS[st.menu].1.to_string(), WHITE) } else { (st.status.clone(), YELLOW) };
             help_text(hud, help.unwrap_or_default(), &text.0, text.1);
         }
+        Screen::Create => {
+            let help = art::help_frame(q, art, W, H).unwrap_or_default();
+            if let Some(c) = &st.creator {
+                let mut over = Vec::new();
+                c.draw(q, top, hud, art, frame, &mut over);
+                PENDING.with(|p| p.borrow_mut().extend(over));
+                let text = if st.status.is_empty() { (c.help(art), WHITE) } else { (st.status.clone(), YELLOW) };
+                help_text(hud, help, &text.0, text.1);
+            }
+        }
         Screen::Select => {
             let used: Vec<bool> = (0..16).map(|i| i < st.entries.len()).collect();
             let help = art::help_frame(q, art, W, H).unwrap_or_default();
@@ -1092,7 +1258,7 @@ fn pending_block(hud: &Hud, text: &str, r: [f32; 4]) {
     });
 }
 
-fn wrap(hud: &Hud, line: &str, max: f32) -> Vec<String> {
+pub(super) fn wrap(hud: &Hud, line: &str, max: f32) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
     for word in line.split(' ') {
@@ -1124,10 +1290,33 @@ fn version_text(hud: &mut Hud, at: art::Slot) {
 }
 
 /// The help line, centred in the help strip (cut at the screen's edge when too long).
+/// The help line (client/game_ui.rs help_line): centred when it fits in W - 16, else after 30 frames it scrolls left
+/// 2 px a 30 Hz frame, drawn twice end to end with a gap.
 fn help_text(hud: &mut Hud, at: art::Slot, text: &str, colour: [u8; 4]) {
     let w = hud.say_width(text);
-    let x = if w <= W - 16.0 { ((W - w) / 2.0).trunc() } else { 8.0 };
-    hud.say(text, x, at.y, colour);
+    if w <= W - 16.0 {
+        hud.say(text, ((W - w) / 2.0).trunc(), at.y, colour);
+        return;
+    }
+    let since = HELP.with(|h| {
+        let mut h = h.borrow_mut();
+        if h.0 != text {
+            *h = (text.to_string(), Instant::now());
+        }
+        h.1.elapsed().as_secs_f32()
+    });
+    let looped = format!("        {text}");
+    let cycle = hud.say_width(&looped);
+    let off = ((since * 30.0 - 30.0).max(0.0) * 2.0) % cycle;
+    hud.say(&looped, -off, at.y, colour);
+    if cycle - off < W {
+        hud.say(&looped, cycle - off, at.y, colour);
+    }
+}
+
+thread_local! {
+    /// The help line scrolling: its text and since when.
+    static HELP: std::cell::RefCell<(String, Instant)> = std::cell::RefCell::new((String::new(), Instant::now()));
 }
 
 fn login_help(st: &State, cfg: &Config, filled: bool) -> &'static str {
@@ -1186,6 +1375,7 @@ fn snapshot(st: &State, cfg: &Config) -> Snap {
             Screen::Login => "login",
             Screen::Title => "title",
             Screen::Select => "select",
+            Screen::Create => "create",
         },
         focus: st.focus,
         menu: st.menu,
@@ -1203,6 +1393,8 @@ fn snapshot(st: &State, cfg: &Config) -> Snap {
         server: cfg.server.clone(),
         account: cfg.username.clone(),
         has_password: !st.password.is_empty(),
+        step: st.creator.as_ref().map_or(-1, |c| c.step as i32),
+        name: st.creator.as_ref().map(|c| c.name.clone()).unwrap_or_default(),
     }
 }
 
@@ -1229,6 +1421,8 @@ fn install(lua: &mlua::Lua, snap: Rc<std::cell::RefCell<Snap>>) -> mlua::Result<
             t.set("server", s.server)?;
             t.set("account", s.account)?;
             t.set("has_password", s.has_password)?;
+            t.set("step", s.step)?;
+            t.set("name", s.name)?;
             Ok(t)
         })?,
     )?;

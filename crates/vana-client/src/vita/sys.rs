@@ -389,6 +389,11 @@ impl Ime {
         Self::open_kind(title, initial, 1)
     }
 
+    /// A dialog for digits (SCE_IME_TYPE_NUMBER).
+    pub fn open_number(title: &str, initial: &str) -> Option<Ime> {
+        Self::open_kind(title, initial, 2)
+    }
+
     /// A password's dialog: the text shown as dots while typed (SCE_IME_DIALOG_TEXTBOX_MODE_PASSWORD).
     pub fn open_secret(title: &str, initial: &str) -> Option<Ime> {
         Self::open_mode(title, initial, 1, 1)

@@ -37,7 +37,6 @@ mod mpeg1;
 #[cfg(not(target_os = "vita"))]
 mod padreg;
 mod patch;
-#[cfg(not(target_os = "vita"))]
 mod poldic;
 
 /// unrar_sys's build script picks its sources by the host (`cfg!(windows)`), so a MinGW cross build from Linux

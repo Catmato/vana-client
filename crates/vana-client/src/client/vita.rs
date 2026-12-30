@@ -19,6 +19,8 @@ pub mod party;
 // The name plate icons (the target window's glyph is the desktop's).
 #[allow(dead_code)]
 pub mod plate;
+// The creator's random names (vita/creator.rs).
+pub mod randname;
 pub mod widescan;
 pub mod wire;
 

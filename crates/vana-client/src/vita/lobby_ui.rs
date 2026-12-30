@@ -32,6 +32,8 @@ pub struct Art {
     areas: Option<Messages>,
     /// FFXiMain's error table: (code, kind, group, id) rows.
     errors: Vec<[u32; 4]>,
+    /// The creator's STR..CHR by race and job (8 x 6 x 7, FUN_102306d0's table).
+    pub stats: Vec<u8>,
 }
 
 impl Art {
@@ -60,7 +62,8 @@ impl Art {
                     .collect()
             })
             .unwrap_or_default();
-        Ok(Self { ui, style, msgs, areas, errors })
+        let stats = crate::dat::battle::va_bytes(ffximain, t.stats, 8 * 6 * 7).map(<[u8]>::to_vec).unwrap_or_default();
+        Ok(Self { ui, style, msgs, areas, errors, stats })
     }
 
     /// A lobby message's Shift-JIS bytes (group, id), else the fallback's.
@@ -506,9 +509,25 @@ pub fn window(
     hand_frame: Option<usize>,
     hide: &[u16],
 ) -> Option<[f32; 4]> {
+    let off = if centred { (((w - 512.0) / 2.0).trunc(), ((h - 448.0) / 2.0).trunc()) } else { (0.0, 0.0) };
+    window_off(q, art, name, w, h, off, sel, hand_frame, hide)
+}
+
+/// `window` moved by `off`.
+pub fn window_off(
+    q: &mut Quads,
+    art: &Art,
+    name: &str,
+    w: f32,
+    h: f32,
+    off: (f32, f32),
+    sel: Option<u16>,
+    hand_frame: Option<usize>,
+    hide: &[u16],
+) -> Option<[f32; 4]> {
     let ui = &art.ui;
     let m = art.menu(name)?;
-    let (dx, dy) = if centred { (((w - 512.0) / 2.0).trunc(), ((h - 448.0) / 2.0).trunc()) } else { (0.0, 0.0) };
+    let (dx, dy) = off;
     let (x, y) = window_pos(m, w, h);
     let (fx, fy, fw, fh) = frame_rect(m, w, h);
     let (x, y, fx, fy) = (x + dx, y + dy, fx + dx, fy + dy);
@@ -597,4 +616,84 @@ pub fn script_text(q: &mut Quads, art: &Art, s: &[u8], x: f32, y: f32) -> f32 {
         i += 1;
     }
     x
+}
+
+/// A creator step's menu window (render/screens.rs push_menu): the frame and sprite, each child's sprite, the
+/// `sel`th label child (windowps) gold a pixel up-left with the hand. Returns the label rects.
+pub fn menu(
+    q: &mut Quads,
+    art: &Art,
+    name: &str,
+    w: f32,
+    h: f32,
+    sel: usize,
+    hand_frame: Option<usize>,
+) -> Vec<[f32; 4]> {
+    let ui = &art.ui;
+    let Some(m) = art.menu(name) else { return Vec::new() };
+    let (x, y) = window_pos(m, w, h);
+    let (fx, fy, fw, fh) = frame_rect(m, w, h);
+    q.frame(ui, &art.style, fx, fy, fw, fh, 0x8080_8080, 0);
+    if let Some(r) = m.elements[0].refs.iter().find(|r| r.kind == 0)
+        && let Some(lib) = ui.lib(&r.lib)
+    {
+        q.sprite_from(ui, lib, r.index as usize, 1, x, y, 1.0, 1.0, 0x8080_8080, 0);
+    }
+    let mut rects = Vec::new();
+    for c in m.elements.iter().skip(1) {
+        let Some(r) = c.refs.iter().find(|r| r.kind == 0) else { continue };
+        let Some(lib) = ui.lib(&r.lib) else { continue };
+        let (cx, cy) = (x + c.x as f32, y + c.y as f32);
+        let label = r.lib.ends_with("windowps");
+        let on = label && rects.len() == sel;
+        let d = if on { -1.0 } else { 0.0 };
+        q.sprite(ui, lib, r.index as usize, cx + d, cy + d, 1.0, 1.0, if on { 0x8080_5020 } else { 0x8080_8080 });
+        if on && let (Some(f), Some(anc)) = (hand_frame, ui.lib("anc     anc_s")) {
+            q.sprite(ui, anc, f % anc.sprites.len().max(1), cx, cy, 1.0, 1.0, 0x8080_8080);
+        }
+        if label {
+            rects.push([cx, cy, c.w as f32, c.h as f32]);
+        }
+    }
+    rects
+}
+
+/// A frameless window (race1..8, nation1..3): its sprite, every cell. Returns its place.
+pub fn bare_window(q: &mut Quads, art: &Art, name: &str, w: f32, h: f32) -> Option<(f32, f32)> {
+    let m = art.menu(name)?;
+    let (x, y) = window_pos(m, w, h);
+    let r = m.elements[0].refs.iter().find(|r| r.kind == 0)?;
+    let lib = art.ui.lib(&r.lib)?;
+    q.sprite(&art.ui, lib, r.index as usize, x, y, 1.0, 1.0, 0x8080_8080);
+    Some((x, y))
+}
+
+/// A window's place (layout pos with its anchor).
+pub fn place(art: &Art, name: &str, w: f32, h: f32) -> Option<(f32, f32)> {
+    art.menu(name).map(|m| window_pos(m, w, h))
+}
+
+/// The creator's race name, stat labels and values, and Face / Hair / Size line (client/game_ui.rs creator_stats,
+/// FUN_102306d0).
+pub fn creator_stats(q: &mut Quads, art: &Art, race: usize, face: usize, hair: usize, size: usize, job: usize) {
+    if let Some(s) = art.lib("menu    lobbywin").and_then(|l| l.sprites.get(11)) {
+        for c in s.cells.iter().take(0x14) {
+            q.cell(&art.ui, c, 56.0, 216.0, 1.0, 1.0, 0x8080_8080, 0);
+        }
+    }
+    script_text(q, art, &art.msg_raw(6, race, ""), 40.0, 184.0);
+    let fill = |f: Vec<u8>, arg: &[u8]| -> Vec<u8> {
+        let at = f.windows(2).position(|p| p[0] == b'%' && (p[1] == b'c' || p[1] == b's'));
+        at.map_or(f.clone(), |a| [&f[..a], arg, &f[a + 2..]].concat())
+    };
+    let face_t = fill(art.msg_raw(1, 5, "Face %c "), &[b'1' + face as u8]);
+    let hair_t = fill(art.msg_raw(1, 6, "Hair %s "), &art.msg_raw(1, 0xb + hair.min(1), "A"));
+    let size_t = fill(art.msg_raw(1, 7, "Size %s "), &art.msg_raw(1, 8 + size.min(2), "S"));
+    let mut x = script_text(q, art, &face_t, 30.0, 342.0);
+    x = script_text(q, art, &hair_t, x + 10.0, 342.0);
+    script_text(q, art, &size_t, x + 10.0, 342.0);
+    let base = (job.min(5) + race.min(7) * 6) * 7;
+    for (i, n) in art.stats.iter().skip(base).take(7).enumerate() {
+        script_text(q, art, format!("{n:4}").as_bytes(), 84.0, 216.0 + 16.0 * i as f32);
+    }
 }
