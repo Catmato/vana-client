@@ -742,6 +742,15 @@ fn input(
                             log::info!("lobby: delete cancelled in the countdown");
                             st.prompt = None;
                         }
+                        // Delete with L1 still held takes a second off the countdown (retail: each press with
+                        // L3 / "D" held), so it can be hurried but never runs out without the player.
+                        Prompt::Countdown(since, y) if held & button::L_TRIGGER != 0 => {
+                            let since = since.checked_sub(std::time::Duration::from_secs(1)).unwrap_or(since);
+                            let left = DELETE_WAIT.saturating_sub(since.elapsed().as_secs());
+                            log::info!("lobby: delete countdown hurried ({left} s left)");
+                            sounds.push(Se::Cursor);
+                            st.prompt = Some(Prompt::Countdown(since, y));
+                        }
                         Prompt::Countdown(..) => sounds.push(Se::Error),
                     }
                 }
