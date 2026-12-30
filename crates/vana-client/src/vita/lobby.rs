@@ -210,6 +210,8 @@ pub fn run(
     let mut scene_key = String::new();
     let mut scene_load: Option<super::select3d::Loader> = None;
     let mut scene_cursor = usize::MAX;
+    // The creator's 3-D preview (vita/dancer3d.rs): open while the creator is.
+    let mut creator3d: Option<super::dancer3d::Scene> = None;
     let mut last_frame = Instant::now();
     let mut ui2d = Ui2d::new()?;
     log::info!("lobby: art loaded in {:.2?}; {}", t.elapsed(), super::heap_line());
@@ -358,6 +360,38 @@ pub fn run(
             scene_key = key;
         }
         let show_scene = selecting && scene.is_some();
+        // The creator's preview follows its look; R1 cycles the views (FUN_10243450).
+        match st.creator.as_ref().filter(|_| st.screen == Screen::Create) {
+            Some(c) => {
+                let sc = creator3d.get_or_insert_with(|| {
+                    log::info!("creator: loading the 3-D preview");
+                    super::dancer3d::Scene::open(st.index.clone(), keys.clone())
+                });
+                let (race, face, hair, dancing) = c.look();
+                sc.want(race, face, hair);
+                sc.show_dancer = dancing;
+                if pressed & button::R_TRIGGER != 0 && dancing {
+                    sc.next_view();
+                }
+                sc.advance(dt);
+                if let Some(a) = audio.as_mut() {
+                    if let Some(race) = sc.restarted.take() {
+                        a.play_music_now(crate::dat::dancer::creator::BGM[race.min(7)] as u32);
+                    }
+                    for id in sc.sounds.drain(..) {
+                        a.play_se(id, 127);
+                    }
+                }
+            }
+            None if creator3d.is_some() && st.creator.is_none() => {
+                creator3d = None;
+                if let Some(a) = audio.as_mut() {
+                    a.stop_music(30);
+                }
+            }
+            None => {}
+        }
+        let show_creator = st.screen == Screen::Create && creator3d.as_ref().is_some_and(|c| c.ready());
         if let Some(sc) = scene.as_mut().filter(|_| show_scene) {
             if st.cursor != scene_cursor {
                 sc.cursor_moved(st.cursor);
@@ -370,7 +404,18 @@ pub fn run(
         }
 
         // The frame.
-        crate::render::begin_frame(scene.as_ref().filter(|_| show_scene).map_or([0.0; 3], |s| s.clear()));
+        let clear = match (&creator3d, &scene) {
+            (Some(c), _) if show_creator => c.clear(),
+            (_, Some(s)) if show_scene => s.clear(),
+            _ => [0.0; 3],
+        };
+        crate::render::begin_frame(clear);
+        if show_creator && gl3d.is_none() {
+            gl3d = super::select3d::Gl::new().map_err(|e| log::warn!("creator scene: GL programs: {e:#}")).ok();
+        }
+        if let (Some(c), Some(g)) = (creator3d.as_mut().filter(|_| show_creator), gl3d.as_mut()) {
+            c.draw(g);
+        }
         if let Some(sc) = scene.as_mut().filter(|_| show_scene) {
             if gl3d.is_none() {
                 gl3d = super::select3d::Gl::new().map_err(|e| log::warn!("select scene: GL programs: {e:#}")).ok();
@@ -383,7 +428,7 @@ pub fn run(
         let mut q = Quads::new();
         let mut top = Quads::new();
         // The creator's portrait under its windows.
-        if let Some(c) = st.creator.as_mut().filter(|_| st.screen == Screen::Create) {
+        if let Some(c) = st.creator.as_mut().filter(|_| st.screen == Screen::Create && creator3d.is_none()) {
             c.draw_portrait(&mut hud);
             hud.draw();
         }

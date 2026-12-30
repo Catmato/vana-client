@@ -185,14 +185,21 @@ impl Curve {
 
 /// The GL side, made once a lobby run (the programs have no Drop).
 pub struct Gl {
-    progs: Programs,
+    pub(super) progs: Programs,
     chars: CharProgram,
-    sky: crate::render::sky::Sky,
+    pub(super) sky: crate::render::sky::Sky,
+    /// The creator dancer's programs (vita/dancer3d.rs), made on its first draw.
+    pub(super) dancer: Option<super::dancer3d::Programs>,
 }
 
 impl Gl {
     pub fn new() -> Result<Self> {
-        Ok(Self { progs: Programs::new()?, chars: CharProgram::new()?, sky: crate::render::sky::Sky::new()? })
+        Ok(Self {
+            progs: Programs::new()?,
+            chars: CharProgram::new()?,
+            sky: crate::render::sky::Sky::new()?,
+            dancer: None,
+        })
     }
 }
 

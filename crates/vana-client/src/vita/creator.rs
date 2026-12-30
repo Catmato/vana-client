@@ -639,6 +639,12 @@ impl Creator {
         }
     }
 
+    /// The look the 3-D preview shows: race, face, hair, and whether the dancer is up (race .. name steps; the
+    /// nation step and after show the zone alone, FUN_10246f10(.., 0)).
+    pub fn look(&self) -> (usize, usize, usize, bool) {
+        (self.race, self.face, self.hair, self.step < NATION)
+    }
+
     /// The portrait (under everything: drawn into the Hud's first pass).
     pub fn draw_portrait(&mut self, hud: &mut Hud) {
         if self.step <= NAME {

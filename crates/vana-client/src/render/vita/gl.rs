@@ -21,6 +21,10 @@ pub const GL_COLOR_BUFFER_BIT: GLbitfield = 0x4000;
 
 pub const GL_TRIANGLES: GLenum = 0x0004;
 pub const GL_LEQUAL: GLenum = 0x0203;
+pub const GL_LESS: GLenum = 0x0201;
+pub const GL_SRC_COLOR: GLenum = 0x0300;
+pub const GL_DST_ALPHA: GLenum = 0x0304;
+pub const GL_TEXTURE0: GLenum = 0x84C0;
 pub const GL_ZERO: GLenum = 0;
 pub const GL_ONE: GLenum = 1;
 pub const GL_DST_COLOR: GLenum = 0x0306;
@@ -195,4 +199,6 @@ unsafe extern "C" {
     pub fn glDrawElements(mode: GLenum, count: GLsizei, kind: GLenum, offset: *const c_void);
     pub fn glDrawArrays(mode: GLenum, first: GLint, count: GLsizei);
     pub fn glBlendEquation(mode: GLenum);
+    pub fn glActiveTexture(texture: GLenum);
+    pub fn glColorMask(r: GLboolean, g: GLboolean, b: GLboolean, a: GLboolean);
 }
