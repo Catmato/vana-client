@@ -35,6 +35,7 @@ mod menu;
 mod lobby;
 mod lobby_ui;
 mod dancer3d;
+mod flyover3d;
 mod select3d;
 mod remote;
 mod script;

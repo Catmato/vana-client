@@ -1,0 +1,308 @@
+//! The title screen's 3-D backdrop, as the desktop's client/flyover.rs: one random field movie (mov1..mov8 of file
+//! 23's "loop") played behind the login form and the title menu, with its camera paths, fades, clock, weather and
+//! environment ops; the next movie of the pass follows. Not on the Vita yet: the zones' effects (and their sounds),
+//! op 0x0e's blur, and op 0x10's crossfade (a plain cut here).
+
+use super::select3d::{self, Gl};
+use crate::client::ground::Ground;
+use crate::dat::title::{Op, TITLE_FILE, Title, fov_y, hour_of, sample, up_of};
+use crate::dat::weather::{Env, ZoneWeather};
+use crate::dat::zone::{self, Keys, ZoneScene};
+use crate::dat::{DatIndex, chunks};
+use crate::render;
+use crate::render::zone::ZoneGpu;
+use anyhow::{Context, Result};
+use glam::Vec3;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
+
+/// A parsed movie: its ops, camera paths and zone; loaded off the main thread.
+pub struct Data {
+    title: Title,
+    ops: Vec<Op>,
+    scene: ZoneScene,
+    /// The zone's collision, for the camera list under the movie camera.
+    ground: Ground,
+    weather: Option<ZoneWeather>,
+    /// The title DAT's 0x2f blocks that op 0x7e applies.
+    envs: Vec<(String, Env)>,
+    /// The rest of this pass of "loop", played next.
+    rest: Vec<String>,
+    zone: u32,
+    name: String,
+}
+
+impl Data {
+    /// The next movie of "loop": `queue`'s first, or a new pass's (`enabled`: the content bits op 0xaf tests).
+    pub fn load_next(index: &DatIndex, keys: &Keys, queue: Vec<String>, enabled: u32) -> Result<Self> {
+        let mut q = queue;
+        if q.is_empty() {
+            let title = Title::parse(&index.read(TITLE_FILE)?)?;
+            let mut seed = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(1, |d| d.as_nanos() as u64 | 1);
+            q = title.playlist(enabled, |n| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed % n.max(1) as u64) as u32
+            });
+        }
+        anyhow::ensure!(!q.is_empty(), "loop plays no movie");
+        let movie = q.remove(0);
+        let t = std::time::Instant::now();
+        let file = index.read(TITLE_FILE)?;
+        let title = Title::parse(&file)?;
+        let envs = chunks(&file)?
+            .into_iter()
+            .filter(|c| c.kind == 0x2f)
+            .filter_map(|c| Env::parse(c.data).map(|e| (c.name(), e)))
+            .collect();
+        let ops = title.scheduler(&movie)?.to_vec();
+        let zone_of = |ops: &[Op]| ops.iter().find_map(|o| if let Op::Zone(z) = o { Some(*z) } else { None });
+        let zone = zone_of(&ops)
+            .or_else(|| title.scheduler("main").ok().and_then(zone_of))
+            .with_context(|| format!("{movie} loads no zone"))?;
+        let zone_file = index.read(zone::file_id(zone))?;
+        let mut scene = zone::load_scene(keys, &zone_file)?;
+        let weather = ZoneWeather::parse(&zone_file).ok();
+        drop(zone_file);
+        let ground = match scene.collision.take() {
+            Some(c) => Ground::from_collision_owned(c, &scene.light_keys),
+            None => Ground::build(&scene),
+        };
+        log::info!(
+            "title flyover {movie}: zone {zone}, {} ops, loaded in {:.2?}; {}",
+            ops.len(),
+            t.elapsed(),
+            super::heap_line()
+        );
+        Ok(Self { title, ops, scene, ground, weather, envs, rest: q, zone, name: movie })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Shot {
+    path: usize,
+    start: f32,
+    ticks: f32,
+}
+
+pub struct Movie {
+    data: Data,
+    zone: Option<ZoneGpu>,
+    /// Movie clock in ticks (1/60 s), when the next op runs, and the op cursor.
+    tick: f32,
+    next_at: f32,
+    cursor: usize,
+    shot: Option<Shot>,
+    /// Colour multiply (1.0 per channel = unchanged): from, to, start tick, length.
+    fade: ([f32; 3], [f32; 3], f32, f32),
+    /// Lighting state: clock (minutes), weather tag, and an op 0x7e override.
+    minute: f32,
+    weather: String,
+    env: Option<Env>,
+    cam_list: u32,
+    pub done: bool,
+}
+
+impl Movie {
+    pub fn new(data: Data) -> Self {
+        Self {
+            data,
+            zone: None,
+            tick: 0.0,
+            next_at: 0.0,
+            cursor: 0,
+            shot: None,
+            fade: ([0.0; 3], [0.0; 3], 0.0, 0.0),
+            // The lobby clock starts at 12:30 (FUN_1023b3f0).
+            minute: 12.5 * 60.0,
+            weather: "suny".into(),
+            env: None,
+            cam_list: 0,
+            done: false,
+        }
+    }
+
+    /// The rest of this pass, for the next movie.
+    pub fn rest(&self) -> Vec<String> {
+        self.data.rest.clone()
+    }
+
+    /// Runs the ops due by now (each op waits its `wait` ticks before the next one starts).
+    pub fn advance(&mut self, dt: f32) {
+        self.tick += dt * 60.0;
+        while !self.done && self.tick >= self.next_at {
+            let Some(op) = self.data.ops.get(self.cursor).cloned() else {
+                self.done = true;
+                break;
+            };
+            self.cursor += 1;
+            let now = self.next_at;
+            match op {
+                Op::Camera { path, wait, ticks } => {
+                    if let Some(i) = self.data.title.paths.iter().position(|p| p.name == path) {
+                        self.shot = Some(Shot { path: i, start: now, ticks: ticks.max(1) as f32 });
+                    }
+                    self.next_at = now + wait as f32;
+                }
+                Op::Fade { rgba, wait, ticks } => {
+                    let to = [rgba[0], rgba[1], rgba[2]].map(|c| c as f32 / 128.0);
+                    self.fade = (self.fade_colour(), to, now, ticks as f32);
+                    self.next_at = now + wait as f32;
+                }
+                Op::Blur { wait, .. } | Op::Crossfade { wait, .. } => self.next_at = now + wait as f32,
+                Op::Time(t) => self.minute = hour_of(t) * 60.0,
+                Op::Env(name) => self.env = self.data.envs.iter().find(|e| e.0 == name).map(|e| e.1),
+                Op::Weather { tag, .. } => {
+                    self.weather = tag;
+                    self.env = None;
+                }
+                Op::Other(0) if self.cursor > 1 => self.done = true,
+                _ => {}
+            }
+        }
+    }
+
+    fn fade_colour(&self) -> [f32; 3] {
+        let (from, to, start, len) = self.fade;
+        let t = if len <= 0.0 { 1.0 } else { ((self.tick - start) / len).clamp(0.0, 1.0) };
+        [0, 1, 2].map(|i| from[i] + (to[i] - from[i]) * t)
+    }
+
+    /// How dark the fade makes the scene now (0 = not at all): drawn as black over it.
+    pub fn dim(&self) -> f32 {
+        let f = self.fade_colour();
+        (1.0 - (f[0] + f[1] + f[2]) / 3.0).clamp(0.0, 1.0)
+    }
+
+    /// The current camera on its path: eye, target, up, fov_y.
+    fn camera(&self) -> Option<(Vec3, Vec3, Vec3, f32)> {
+        let s = self.shot?;
+        let path = &self.data.title.paths[s.path];
+        if path.keys.is_empty() {
+            return None;
+        }
+        let k = sample(path, (self.tick - s.start) / s.ticks);
+        Some((k.eye, k.target, up_of(k.eye, k.target, k.roll), fov_y(k.focal)))
+    }
+
+    fn atmos(&self) -> crate::render::zone::Atmos {
+        let env = self.env.or_else(|| self.data.weather.as_ref().and_then(|w| w.at(&self.weather, self.minute)));
+        select3d::atmos_of(Env::scene(env, None), self.data.zone, self.minute)
+    }
+
+    /// The clear colour for render::begin_frame (black before the first camera).
+    pub fn clear(&self) -> [f32; 3] {
+        if self.shot.is_none() { [0.0; 3] } else { self.atmos().clear }
+    }
+
+    /// The zone through the movie camera, after render::begin_frame. False: nothing drawn (no camera yet).
+    pub fn draw(&mut self, gl: &mut Gl) -> bool {
+        let Some((eye, target, up, fov)) = self.camera() else { return false };
+        if self.zone.is_none() {
+            let t = std::time::Instant::now();
+            self.zone = Some(ZoneGpu::upload(&self.data.scene));
+            self.data.scene.meshes = Vec::new();
+            self.data.scene.textures = Vec::new();
+            self.data.scene.placements = Vec::new();
+            log::info!("title flyover {}: on the GPU in {:.2?}; {}", self.data.name, t.elapsed(), super::heap_line());
+        }
+        let atmos = self.atmos();
+        let far = if atmos.reach > 0.0 { atmos.reach } else { 1000.0 };
+        let aspect = render::W as f32 / render::H as f32;
+        let proj = glam::camera::rh::proj::opengl::perspective(fov, aspect, render::NEAR, far);
+        let vp = proj * glam::camera::rh::view::look_at_mat4(eye, target, up);
+        if let Some(rings) = &atmos.sky {
+            gl.sky.draw(&vp, eye, far * 0.9, rings);
+        }
+        // The lobby probes under its camera each frame and puts that camera list in force (FUN_101829c0 /
+        // FUN_1017a960), as the world does: a zone placing a detailed mesh and a stand-in at one spot draws both
+        // without it.
+        let under = self.data.ground.camera_list(eye);
+        if under != 0 {
+            self.cam_list = under;
+        }
+        let none = |_: u32, _: usize| None;
+        if let Some(z) = &self.zone {
+            z.draw(&gl.progs, &vp, eye, None, self.cam_list, &none, &atmos, &HashMap::new(), None, &HashMap::new());
+        }
+        true
+    }
+}
+
+/// The movie playing, the next one loading, and the queue of this pass.
+pub struct Flyover {
+    movie: Option<Movie>,
+    loading: Option<Receiver<Result<Data>>>,
+    failed: bool,
+    index: Arc<DatIndex>,
+    keys: Arc<Keys>,
+    enabled: u32,
+}
+
+impl Flyover {
+    pub fn new(index: Arc<DatIndex>, keys: Arc<Keys>, enabled: u32) -> Self {
+        Self { movie: None, loading: None, failed: false, index, keys, enabled }
+    }
+
+    fn load(&mut self, queue: Vec<String>) {
+        let (tx, rx) = channel();
+        let (index, keys, enabled) = (self.index.clone(), self.keys.clone(), self.enabled);
+        let spawned = std::thread::Builder::new().name("title-flyover".into()).stack_size(256 << 10).spawn(move || {
+            super::sys::pin("title-flyover", 0b110);
+            let _ = tx.send(Data::load_next(&index, &keys, queue, enabled));
+        });
+        match spawned {
+            Ok(_) => self.loading = Some(rx),
+            Err(e) => {
+                log::warn!("title flyover: no thread: {e}");
+                self.failed = true;
+            }
+        }
+    }
+
+    /// While shown: the movie runs; a finished one makes way for the next (loaded on a thread).
+    pub fn advance(&mut self, dt: f32) {
+        if let Some(rx) = &self.loading {
+            match rx.try_recv() {
+                Ok(Ok(d)) => {
+                    self.loading = None;
+                    self.movie = Some(Movie::new(d));
+                }
+                Ok(Err(e)) => {
+                    self.loading = None;
+                    log::warn!("title flyover: {e:#}");
+                    self.failed = true;
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.loading = None;
+                    self.failed = true;
+                }
+            }
+        }
+        if let Some(m) = &mut self.movie {
+            m.advance(dt);
+        }
+        if self.movie.as_ref().is_some_and(|m| m.done) {
+            // The old zone goes before the next one loads.
+            let rest = self.movie.take().map(|m| m.rest()).unwrap_or_default();
+            self.load(rest);
+        } else if self.movie.is_none() && self.loading.is_none() && !self.failed {
+            self.load(Vec::new());
+        }
+    }
+
+    pub fn clear(&self) -> [f32; 3] {
+        self.movie.as_ref().map_or([0.0; 3], |m| m.clear())
+    }
+
+    /// The zone (after begin_frame); the fade's darkness to lay over it, or None when nothing was drawn.
+    pub fn draw(&mut self, gl: &mut Gl) -> Option<f32> {
+        let m = self.movie.as_mut()?;
+        m.draw(gl).then(|| m.dim())
+    }
+}

@@ -73,7 +73,11 @@ fn ambient_rs(a: Vec3) -> [f32; 3] {
 /// A zone's light, fog and draw distance at `minute` in `tag` weather, with no easing (vita/world.rs update_atmos).
 pub fn atmos_at(file: &[u8], zone: u32, tag: &str, minute: f32) -> Atmos {
     let env = ZoneWeather::parse(file).ok().and_then(|w| w.at(tag, minute));
-    let env = weather::Env::scene(env, None);
+    atmos_of(weather::Env::scene(env, None), zone, minute)
+}
+
+/// An environment's light, fog and draw distance at `minute` (Clipping at retail's 25).
+pub fn atmos_of(env: weather::Env, zone: u32, minute: f32) -> Atmos {
     let (d, k) = weather::clipping(env.draw_dist, weather::clipping_factor(25), zone as u16);
     let l = Lighting::from_env_k(&env, minute, k);
     let clear = l.sky.map_or(l.clear, |(rings, _)| rings[0]);

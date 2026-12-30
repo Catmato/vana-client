@@ -217,6 +217,8 @@ pub fn run(
     log::info!("lobby: art loaded in {:.2?}; {}", t.elapsed(), super::heap_line());
     let mut audio = crate::audio::Audio::open(game.to_path_buf(), None, 0.5, 0.9);
     let installed = crate::dat::installed(game);
+    // The title flyover (vita/flyover3d.rs) behind the login form and the title menu.
+    let mut flyover = super::flyover3d::Flyover::new(index.clone(), keys.clone(), installed);
 
     // vita.txt's values fill the form, else the config's (the last login); a remembered password fills in.
     if !s.host.is_empty() {
@@ -392,6 +394,10 @@ pub fn run(
             None => {}
         }
         let show_creator = st.screen == Screen::Create && creator3d.as_ref().is_some_and(|c| c.ready());
+        let show_fly = matches!(st.screen, Screen::Login | Screen::Title);
+        if show_fly {
+            flyover.advance(dt);
+        }
         if let Some(sc) = scene.as_mut().filter(|_| show_scene) {
             if st.cursor != scene_cursor {
                 sc.cursor_moved(st.cursor);
@@ -407,9 +413,21 @@ pub fn run(
         let clear = match (&creator3d, &scene) {
             (Some(c), _) if show_creator => c.clear(),
             (_, Some(s)) if show_scene => s.clear(),
+            _ if show_fly => flyover.clear(),
             _ => [0.0; 3],
         };
         crate::render::begin_frame(clear);
+        if show_fly && gl3d.is_none() {
+            gl3d = super::select3d::Gl::new().map_err(|e| log::warn!("title flyover: GL programs: {e:#}")).ok();
+        }
+        // The movie's fade: black over the scene, under the lobby art.
+        let mut fade = Quads::new();
+        if let Some(g) = gl3d.as_mut().filter(|_| show_fly)
+            && let Some(dim) = flyover.draw(g)
+            && dim > 0.0
+        {
+            fade.rect(0.0, 0.0, W, H, [0.0, 0.0, 0.0, dim]);
+        }
         if show_creator && gl3d.is_none() {
             gl3d = super::select3d::Gl::new().map_err(|e| log::warn!("creator scene: GL programs: {e:#}")).ok();
         }
@@ -431,6 +449,9 @@ pub fn run(
         if let Some(c) = st.creator.as_mut().filter(|_| st.screen == Screen::Create && creator3d.is_none()) {
             c.draw_portrait(&mut hud);
             hud.draw();
+        }
+        if !fade.is_empty() {
+            ui2d.draw(&art.ui, &fade);
         }
         draw(&mut q, &mut top, &mut hud, &st, cfg, &art, installed);
         ui2d.draw(&art.ui, &q);
