@@ -19,6 +19,23 @@ unsafe extern "C" {
         flags: i32,
     ) -> i32;
     fn sceNetResolverDestroy(rid: i32) -> i32;
+    fn sceNetCtlInetGetInfo(code: i32, info: *mut [u8; 0x100]) -> i32;
+}
+
+/// The console's DNS servers (Settings > Network), for a lookup that failed: a console set to a dead DNS server
+/// (often done to block system updates) answers every name with a timeout.
+fn dns_servers() -> String {
+    let get = |code| {
+        let mut info = [0u8; 0x100];
+        let r = unsafe { sceNetCtlInetGetInfo(code, &mut info) };
+        if r < 0 {
+            return format!("(0x{:08x})", r as u32);
+        }
+        let n = info.iter().position(|&b| b == 0).unwrap_or(16).min(16);
+        String::from_utf8_lossy(&info[..n]).into_owned()
+    };
+    // SCE_NETCTL_INFO_GET_PRIMARY_DNS / SECONDARY_DNS.
+    format!("{} and {}", get(18), get(19))
 }
 
 static CACHE: Mutex<Option<HashMap<String, Ipv4Addr>>> = Mutex::new(None);
@@ -47,7 +64,21 @@ pub fn resolve(host: &str) -> io::Result<Ipv4Addr> {
     let r = unsafe { sceNetResolverStartNtoa(rid, name.as_ptr(), &mut addr, 0, 0, 0) };
     unsafe { sceNetResolverDestroy(rid) };
     if r < 0 {
-        return Err(io::Error::new(io::ErrorKind::NotFound, format!("{host}: no address found (0x{:08x})", r as u32)));
+        let servers = dns_servers();
+        log::warn!(
+            "dns: {host}: no answer (0x{:08x}) in {} ms; DNS servers {servers}",
+            r as u32,
+            started.elapsed().as_millis()
+        );
+        let why = if r as u32 & 0xff == 0xe2 {
+            format!(": the DNS servers ({servers}) did not answer")
+        } else {
+            String::new()
+        };
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("{host}: no address found (0x{:08x}){why}", r as u32),
+        ));
     }
     // s_addr is in network order: its bytes in memory are the address's.
     let a = Ipv4Addr::from(addr.to_ne_bytes());

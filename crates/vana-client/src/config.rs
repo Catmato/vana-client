@@ -21,6 +21,10 @@ pub fn data_dir() -> PathBuf {
 
 /// The PlayOnline Viewer's files, kept as its update leaves them (never run): its patch.ver gates a PlayOnline log-in.
 pub fn viewer_dir() -> PathBuf {
+    // The Vita has no data dir of the system's: beside the app's other files.
+    #[cfg(target_os = "vita")]
+    return PathBuf::from(crate::vita::ROOT).join("PlayOnlineViewer");
+    #[cfg(not(target_os = "vita"))]
     data_dir().join("PlayOnlineViewer")
 }
 

@@ -45,7 +45,9 @@ const FIELDS: usize = 4;
 const CHECK: usize = FIELDS;
 const TRUST: usize = FIELDS + 1;
 const FIRST: usize = FIELDS + 2;
-const ACTIONS: [&str; 3] = ["Log in", "Create account", "Exit"];
+const ACTIONS: [&str; 4] = ["Log in", "Create account", "Update", "Exit"];
+/// The form's Exit button (the last).
+const EXIT: usize = FIRST + ACTIONS.len() - 1;
 const LABELS: [&str; FIELDS] = ["Server", "Account", "Password", "One-time code"];
 const CAPTION: &str = "Remember password";
 const TRUST_CAPTION: &str = "Trust this console";
@@ -186,14 +188,29 @@ struct Snap {
     name: String,
 }
 
-/// The lobby until a character is entered (Some) or Exit is picked (None).
+/// How the lobby ended.
+pub enum Outcome {
+    /// A character entered the world.
+    Enter(Entered),
+    /// Update picked: the game files may change, so the lobby's data is read again afterwards (vita/update.rs).
+    Update,
+    Exit,
+}
+
+/// What the form's input asks for.
+enum Leave {
+    Exit,
+    Update,
+}
+
+/// The lobby until a character is entered, Update is picked or Exit is.
 pub fn run(
     game: &Path,
     index: &Arc<DatIndex>,
     s: &Settings,
     cfg: &mut Config,
     remote: Option<&Rc<super::remote::Server>>,
-) -> Result<Option<Entered>> {
+) -> Result<Outcome> {
     crate::render::SCENE_SCALE.store(100, std::sync::atomic::Ordering::Relaxed);
     crate::render::clear_frame([0.0; 3]);
     let ffximain = std::fs::read(crate::dat::ffximain(game)).context("reading FFXiMain.dll")?;
@@ -278,7 +295,7 @@ pub fn run(
     loop {
         // Jobs' answers.
         if let Some(entered) = poll_job(&mut st, cfg, &art, game)? {
-            return Ok(Some(entered));
+            return Ok(Outcome::Enter(entered));
         }
         let mut pad = super::sys::pad_read();
         let mut shots = Vec::new();
@@ -301,7 +318,7 @@ pub fn run(
                             st.ime_answer = Some(text);
                         }
                     }
-                    Cmd::Quit => return Ok(None),
+                    Cmd::Quit => return Ok(Outcome::Exit),
                     _ => {}
                 }
             }
@@ -328,10 +345,16 @@ pub fn run(
                     sounds.push(Se::Select);
                 }
             }
-        } else if let Some(quit) = input(&mut st, cfg, game, &art, pressed, pad.buttons, &mut sounds) {
-            if quit {
-                return Ok(None);
+        } else if let Some(leave) = input(&mut st, cfg, game, &art, pressed, pad.buttons, &mut sounds) {
+            if let Some(a) = audio.as_mut() {
+                for s in sounds.drain(..) {
+                    a.ui(s);
+                }
             }
+            return Ok(match leave {
+                Leave::Exit => Outcome::Exit,
+                Leave::Update => Outcome::Update,
+            });
         }
         if let Some(a) = audio.as_mut() {
             for s in sounds {
@@ -523,7 +546,7 @@ fn use_saved(cfg: &mut Config, st: &mut State, l: &crate::config::SavedLogin) {
     st.otp.clear();
 }
 
-/// The pad on the screen up; Some(true) to leave the app (Exit).
+/// The pad on the screen up; Some when the form asks to leave the lobby (Exit, Update).
 fn input(
     st: &mut State,
     cfg: &mut Config,
@@ -532,7 +555,7 @@ fn input(
     pressed: u32,
     held: u32,
     sounds: &mut Vec<Se>,
-) -> Option<bool> {
+) -> Option<Leave> {
     let p = |b: u32| pressed & b != 0;
     if st.busy() {
         return None;
@@ -567,7 +590,7 @@ fn input(
             if p(button::RIGHT) {
                 match st.focus {
                     f if f == FIELDS - 1 => st.focus = TRUST,
-                    f if f >= FIRST && f < FIRST + 2 => st.focus += 1,
+                    f if f >= FIRST && f < EXIT => st.focus += 1,
                     0 | 1 => pick_saved(cfg, st, 1, sounds),
                     _ => {}
                 }
@@ -581,13 +604,13 @@ fn input(
                 }
             }
             if p(button::CIRCLE) {
-                st.focus = FIRST + 2;
+                st.focus = EXIT;
                 sounds.push(Se::Cursor);
             }
             if st.focus != was {
                 sounds.push(Se::Cursor);
             }
-            let enabled = [filled, filled, true];
+            let enabled = [filled, filled, true, true];
             if p(button::START) {
                 if filled {
                     sounds.push(Se::Select);
@@ -622,7 +645,8 @@ fn input(
                             match k {
                                 0 => login(st, cfg, game, false),
                                 1 => login(st, cfg, game, true),
-                                _ => return Some(true),
+                                2 => return Some(Leave::Update),
+                                _ => return Some(Leave::Exit),
                             }
                         }
                     }
@@ -1218,7 +1242,7 @@ struct Form {
     fields: [[f32; 4]; FIELDS],
     check: [f32; 4],
     trust: [f32; 4],
-    buttons: [[f32; 4]; 3],
+    buttons: [[f32; 4]; ACTIONS.len()],
 }
 
 fn form(hud: &Hud, otp_hint: &str) -> Form {
@@ -1228,7 +1252,12 @@ fn form(hud: &Hud, otp_hint: &str) -> Form {
     let check_w = hud.say_width(&format!("\u{25a1} {CAPTION}")) + 4.0;
     let trust_w = hud.say_width(&format!("\u{25a1} {TRUST_CAPTION}")) + 4.0;
     let code_w = hud.say_width("00000000").max(hud.say_width(otp_hint)) + 12.0;
-    let ww = 380.0f32.max(148.0 + check_w + 16.0).max(148.0 + code_w + 16.0 + trust_w + 16.0);
+    let widths = ACTIONS.map(|a| (art::label_width(a) + 14.0).max(88.0).round());
+    let gaps = 24.0 * (ACTIONS.len() - 1) as f32;
+    let ww = 380.0f32
+        .max(148.0 + check_w + 16.0)
+        .max(148.0 + code_w + 16.0 + trust_w + 16.0)
+        .max(widths.iter().sum::<f32>() + gaps + 32.0);
     let (wx, wy) = (((W - ww) / 2.0).round(), (H * 0.65 - base_h / 2.0).max(H * 0.52).round());
     let row = |i: usize| wy + 14.0 + i as f32 * pitch;
     let fields = std::array::from_fn(|i| {
@@ -1238,9 +1267,8 @@ fn form(hud: &Hud, otp_hint: &str) -> Form {
     let check = [wx + 148.0, row(n), check_w, 18.0];
     let trust = [wx + 148.0 + code_w + 16.0, row(n - 1), trust_w, 18.0];
     let ay = row(n + 1) + 6.0;
-    let widths = ACTIONS.map(|a| (art::label_width(a) + 14.0).max(88.0).round());
-    let mut bx = (wx + (ww - widths.iter().sum::<f32>() - 48.0) / 2.0).round();
-    let buttons = [0, 1, 2].map(|k| {
+    let mut bx = (wx + (ww - widths.iter().sum::<f32>() - gaps) / 2.0).round();
+    let buttons = std::array::from_fn(|k| {
         let r = [bx, ay, widths[k], 16.0];
         bx += widths[k] + 24.0;
         r
@@ -1293,9 +1321,9 @@ fn draw(q: &mut Quads, top: &mut Quads, hud: &mut Hud, st: &State, cfg: &Config,
             let colour = if st.busy() { GREY } else { WHITE };
             hud.say(&boxed(cfg.remember_password, CAPTION), f.check[0], f.check[1] + 1.0, colour);
             hud.say(&boxed(cfg.trust_computer, TRUST_CAPTION), f.trust[0], f.trust[1] + 1.0, colour);
-            let enabled = [filled, filled, true];
+            let enabled = [filled, filled, true, true];
             let mut hand = None;
-            for k in 0..3 {
+            for k in 0..ACTIONS.len() {
                 let on = st.focus == FIRST + k && !st.busy();
                 art::captioned(q, art, f.buttons[k], ACTIONS[k], on, enabled[k] && !st.busy());
                 if on {
@@ -1539,6 +1567,7 @@ fn login_help(st: &State, cfg: &Config, filled: bool) -> &'static str {
         f if f >= FIRST && f < FIRST + 2 && !filled => "Enter the server, account name and password first.",
         f if f == FIRST => "Log in with this account. (START logs in from anywhere on the form.)",
         f if f == FIRST + 1 => "Create a new account on this server with the account name and password above.",
+        f if f == FIRST + 2 => "Update the game files and the PlayOnline Viewer's from Square Enix's servers.",
         _ => "Exit the game.",
     }
 }

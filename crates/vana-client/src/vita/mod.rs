@@ -46,6 +46,7 @@ mod remote;
 mod script;
 mod settings;
 mod setup;
+mod update;
 mod ships;
 mod spots;
 pub(crate) mod sys;
@@ -332,7 +333,17 @@ pub fn main() {
                 );
                 lobby::run(&game, &index, &settings, &mut cfg, server.as_ref())?
             };
-            let Some(entered) = entered else { return Ok(()) };
+            let entered = match entered {
+                lobby::Outcome::Enter(e) => e,
+                lobby::Outcome::Exit => return Ok(()),
+                // The files may change: the lobby reads them afresh after it.
+                lobby::Outcome::Update => {
+                    if !update::run(&game, server.as_ref())? {
+                        return Ok(());
+                    }
+                    continue;
+                }
+            };
             log::info!("world: starting; {}", heap_line());
             match world::run(&game, &settings, entered, server.clone()) {
                 Ok(true) => log::info!("logged out: back to the lobby; {}", heap_line()),

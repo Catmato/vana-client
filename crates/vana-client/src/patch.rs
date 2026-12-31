@@ -185,6 +185,14 @@ pub struct Session {
 /// A download connection idle this long gets a version frame before the next file (FUN_10021f15: 60000 ms).
 const KEEP_ALIVE: Duration = Duration::from_secs(60);
 
+/// A connection by name: the Vita's std lookup knows no names (vita/dns.rs, through net::tcp).
+fn connect(host: &str, port: u16) -> std::io::Result<TcpStream> {
+    #[cfg(target_os = "vita")]
+    return crate::net::tcp(host, port);
+    #[cfg(not(target_os = "vita"))]
+    TcpStream::connect((host, port))
+}
+
 impl Session {
     pub fn connect() -> Result<Self> {
         Self::connect_to(None, None)
@@ -199,11 +207,10 @@ impl Session {
     /// [`Session::connect_to`] for any service.
     pub fn open(service: Service, host: Option<&str>, applied: Option<&str>) -> Result<Self> {
         let port = service.port;
-        let named = host.and_then(|h| TcpStream::connect((h, port)).ok());
+        let named = host.and_then(|h| connect(h, port).ok());
         let s = match named {
             Some(s) => s,
-            None => TcpStream::connect((service.host, port))
-                .with_context(|| format!("connecting to {}:{port}", service.host))?,
+            None => connect(service.host, port).with_context(|| format!("connecting to {}:{port}", service.host))?,
         };
         s.set_read_timeout(Some(Duration::from_secs(120)))?;
         s.set_write_timeout(Some(Duration::from_secs(120)))?;
@@ -497,7 +504,7 @@ fn writable(root: &Path, p: &str) -> Result<PathBuf> {
         let m = match std::fs::symlink_metadata(&at) {
             Ok(m) => m,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
-            Err(e) => return Err(e).with_context(|| at.display().to_string()),
+            Err(e) => return Err(e).with_context(|| format!("looking at {}", at.display())),
         };
         // On Windows a junction counts (a name-surrogate reparse tag); a OneDrive folder does not.
         if m.file_type().is_symlink() {
@@ -715,7 +722,21 @@ fn sig_of_path(p: &Path) -> Result<Option<Sig>> {
     if !p.is_file() {
         return Ok(None);
     }
-    Ok(Some(Sig::of(&std::fs::read(p).with_context(|| p.display().to_string())?)))
+    // Read in pieces: a whole movie file (316 MB) would not fit the Vita's heap. Same signature as Sig::of.
+    let mut f = std::fs::File::open(p).with_context(|| p.display().to_string())?;
+    let (mut len, mut sum, mut md5) = (0u64, 0i32, Md5::new());
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = f.read(&mut buf).with_context(|| p.display().to_string())?;
+        if n == 0 {
+            break;
+        }
+        sum = buf[..n].iter().fold(sum, |s, &b| s.wrapping_add(b as i8 as i32));
+        md5.update(&buf[..n]);
+        len += n as u64;
+    }
+    let h = md5.finalize();
+    Ok(Some(Sig { len, sum, md5: i32::from_le_bytes([h[0], h[1], h[2], h[3]]) }))
 }
 
 /// The game's version here: the newest stamp of the manifest last applied (our stamp file), or the folder's patch.ver
@@ -909,7 +930,9 @@ fn plan_for(service: Service, root: &Path, code: bool, server: ServerVersion) ->
     let next = std::sync::atomic::AtomicUsize::new(0);
     let found: std::sync::Mutex<Vec<(usize, Action, u64)>> = Default::default();
     let stale: std::sync::Mutex<Vec<PathBuf>> = Default::default();
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
+    // The Vita: two (its cores are shared with the screen, and the card is the limit).
+    let threads =
+        if cfg!(target_os = "vita") { 2 } else { std::thread::available_parallelism().map_or(4, |n| n.get()).min(16) };
     std::thread::scope(|s| -> Result<()> {
         let workers: Vec<_> = (0..threads)
             .map(|_| {
@@ -943,8 +966,8 @@ fn stage(path: &Path, data: &[u8]) -> Result<()> {
         std::fs::create_dir_all(d)?;
     }
     let tmp = PathBuf::from(format!("{}.tmp", path.display()));
-    std::fs::write(&tmp, data)?;
-    std::fs::rename(&tmp, staged(path))?;
+    std::fs::write(&tmp, data).with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, staged(path)).with_context(|| format!("renaming {}", tmp.display()))?;
     Ok(())
 }
 
@@ -1038,7 +1061,7 @@ pub fn apply(root: &Path, plan: &Plan, connections: usize, progress: &(dyn Fn(us
                             let b = bytes.fetch_add(n, std::sync::atomic::Ordering::Relaxed) + n;
                             progress(f, b);
                         }
-                        Err(e) => return *failed.lock().unwrap() = Some(e),
+                        Err(err) => return *failed.lock().unwrap() = Some(err.context(e.path.clone())),
                     }
                 }
             });

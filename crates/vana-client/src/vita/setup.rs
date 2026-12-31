@@ -23,7 +23,7 @@ const ADDRESS_FILE: &str = "install_address.txt";
 
 /// The built-in font as the HUD's: each glyph drawn 2x into the 16 px cell of its index (ASCII - 0x20), as the game
 /// font's atlas lays them out.
-fn builtin_font() -> Font {
+pub(super) fn builtin_font() -> Font {
     let (w, h) = (COLUMNS as u32 * CELL, ROWS as u32 * CELL);
     // Only the first rows of cells hold glyphs; the atlas keeps the game font's grid so layout_line's uv work.
     let mut rgba = vec![0u8; (w * h * 4) as usize];
@@ -123,7 +123,7 @@ fn short(s: &str, n: usize) -> String {
 }
 
 /// Lines of at most `n` characters, split at spaces.
-fn wrap(s: &str, n: usize) -> Vec<String> {
+pub(super) fn wrap(s: &str, n: usize) -> Vec<String> {
     let mut out = Vec::new();
     for para in s.split('\n') {
         let mut line = String::new();
@@ -146,7 +146,7 @@ fn wrap(s: &str, n: usize) -> Vec<String> {
     out
 }
 
-fn gb(b: u64) -> String {
+pub(super) fn gb(b: u64) -> String {
     format!("{:.2} GB", b as f64 / 1e9)
 }
 
