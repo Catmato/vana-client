@@ -60,6 +60,10 @@ const VERSION_BLOCK: usize = 0x40;
 /// Our record of the last manifest applied (not the Viewer's patch.cfg: code files may stay behind).
 pub const STAMP_FILE: &str = "vana-update.cfg";
 
+/// Set to abandon a check in progress: file reads stop with an error (the Vita's update screen sets it; nothing on
+/// the desktop does).
+pub static STOP_CHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 mod kind {
     pub const HELLO: u32 = 1;
     pub const MANIFEST: u32 = 2;
@@ -248,7 +252,13 @@ impl Session {
         }
         let mut f = vec![0u8; total];
         f[..4].copy_from_slice(&head);
-        self.s.read_exact(&mut f[4..])?;
+        // In pieces, so a stopped check (STOP_CHECK) leaves a long reply (the manifest) part way.
+        for piece in f[4..].chunks_mut(64 << 10) {
+            if STOP_CHECK.load(std::sync::atomic::Ordering::Relaxed) {
+                bail!("the check was stopped");
+            }
+            self.s.read_exact(piece)?;
+        }
         let (k, _) = open(&f)?;
         match k {
             k if k == want => Ok(f),
@@ -727,6 +737,9 @@ fn sig_of_path(p: &Path) -> Result<Option<Sig>> {
     let (mut len, mut sum, mut md5) = (0u64, 0i32, Md5::new());
     let mut buf = vec![0u8; 1 << 20];
     loop {
+        if STOP_CHECK.load(std::sync::atomic::Ordering::Relaxed) {
+            bail!("the check was stopped");
+        }
         let n = f.read(&mut buf).with_context(|| p.display().to_string())?;
         if n == 0 {
             break;

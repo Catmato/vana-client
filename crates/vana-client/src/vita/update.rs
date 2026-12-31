@@ -5,7 +5,8 @@
 //! patch.rs's connections, staged beside each file and moved into place at the end (a stopped run keeps its staged
 //! files: the next check finds them). Drawn with setup.rs's built-in font, so a broken update can still be redone.
 //!
-//! Pad: up / down choose, CROSS picks, CIRCLE goes back (not while files are written: patch.rs has no stop).
+//! Pad: up / down choose, CROSS picks, CIRCLE goes back, also from a running check (patch::STOP_CHECK); not while
+//! files are written (patch.rs's apply has no stop).
 //! The remote control sees `update.state()`.
 
 use super::sys::button;
@@ -89,6 +90,9 @@ fn check(game: PathBuf, p: Arc<Progress>) -> (Part, Part) {
     let t = Instant::now();
     let g = part(patch::behind(&game), &|s| patch::plan_against(&game, s));
     log::info!("update: game files checked in {:.1?}: {}", t.elapsed(), g.line("game"));
+    if patch::STOP_CHECK.load(Ordering::Relaxed) {
+        return (g, Part::Failed("the check was stopped".into()));
+    }
     set("Checking the PlayOnline Viewer's files");
     let root = crate::config::viewer_dir();
     let t = Instant::now();
@@ -176,7 +180,14 @@ pub fn run(game: &Path, remote: Option<&Rc<super::remote::Server>>) -> Result<bo
         let (g, p) = (game.to_path_buf(), progress.clone());
         std::thread::Builder::new().name("update".into()).spawn(move || {
             super::sys::pin("update", 0b110);
-            let _ = tx.send(check(g, p));
+            // A check stopped with CIRCLE may still be ending (a network wait): this one starts after it.
+            while patch::STOP_CHECK.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            let r = check(g, p);
+            // Cleared by the check that ends, stopped or not: none is left running with it set.
+            patch::STOP_CHECK.store(false, Ordering::Relaxed);
+            let _ = tx.send(r);
         })?;
         Screen::Checking(rx)
     };
@@ -258,6 +269,13 @@ pub fn run(game: &Path, remote: Option<&Rc<super::remote::Server>>) -> Result<bo
             Screen::Checking(rx) => {
                 if let Ok((game, viewer)) = rx.try_recv() {
                     next = Some(Screen::Ready { game, viewer });
+                } else if pressed & button::CIRCLE != 0 {
+                    // The reads stop within one 1 MiB piece; a wait on the network may last longer: the thread then
+                    // ends on its own. Nothing was written: the next check starts from the first file.
+                    patch::STOP_CHECK.store(true, Ordering::Relaxed);
+                    let done = rx.recv_timeout(Duration::from_secs(5)).is_ok();
+                    log::info!("update: check stopped ({})", if done { "ended" } else { "still ending" });
+                    return Ok(true);
                 }
             }
             Screen::Ready { game: g, viewer: v } => {
@@ -334,7 +352,7 @@ pub fn run(game: &Path, remote: Option<&Rc<super::remote::Server>>) -> Result<bo
                 }
                 y += 16.0;
                 line(&mut hud, &elapsed(started), grey, &mut y);
-                hud.say("Please wait...", 40.0, 500.0, grey);
+                hud.say("Please wait...  (CIRCLE stops the check)", 40.0, 500.0, grey);
             }
             Screen::Ready { game, viewer } => {
                 for (part, what) in [(game, "Game files"), (viewer, "PlayOnline Viewer")] {
