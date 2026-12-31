@@ -10,12 +10,14 @@ to NPCs and enter towns' interiors, with music, sound and most effects.
 - **A PS Vita or PS TV with custom firmware** (HENkaku / Ensō or h-encore) and **VitaShell**.
 - **`libshacccg.suprx`** in `ur0:data/`. vitaGL, the graphics library the client uses, compiles its shaders with
   it at start. Extract it from your own console with [ShaRKF00D](https://github.com/Rinnegatamante/ShaRKF00D);
-  most homebrew made with vitaGL needs the same file, so you may have it already.
-- **About 14 GB free** on `ux0:` for the game files (a memory card, SD2Vita, or USB storage on a PS TV).
-- **The game's files from a PC install of FINAL FANTASY XI** (Windows; the `FINAL FANTASY XI` folder, with
-  `VTABLE.DAT`, the `ROM` folders and the `sound` folders). The client contains no game data.
-- **An account on an LSB server** and a character already made on it. The Vita client has no character creation:
-  make the character with the desktop client first.
+  most homebrew made with vitaGL needs the same file, so you may have it already. Without it the client stops at
+  start with a message naming the file.
+- **About 15 GB free** on `ux0:` (a memory card, SD2Vita, or USB storage on a PS TV): the game is 14.4 GB once
+  installed, the PlayOnline Viewer's files another 0.3 GB.
+- **A network connection.** The client installs the game's files itself (see below). The client contains no game
+  data.
+- **An account on an LSB server.** You can make one from the login screen if the server allows it, and make
+  characters from the title menu.
 - A DualShock controller on a PS TV is recommended: L2, R2, L3 and R3 exist only there (see Controls).
 
 ## Installing
@@ -23,32 +25,60 @@ to NPCs and enter towns' interiors, with music, sound and most effects.
 1. Download `vana-client-vita-buildNNN.vpk` from this fork's
    [releases page](https://github.com/Catmato/vana-client/releases) and install it with VitaShell (copy it to the
    console, open it, confirm). The app's title id is `VANACLI01`.
-2. Copy the whole `FINAL FANTASY XI` folder from the PC to `ux0:data/vana-client/FINAL FANTASY XI` (VitaShell's
-   FTP server or a USB connection; it is ~13.6 GB, so FTP takes several hours). The client looks for
-   `ux0:data/vana-client/FINAL FANTASY XI/VTABLE.DAT`.
-3. Create `ux0:data/vana-client/vita.txt` with your server and login, one `key=value` a line:
+2. Put `libshacccg.suprx` in `ur0:data/` if it is not there yet (above).
+3. Start vana-client from the LiveArea. With no game on the memory card it opens the install screen, which offers:
+   - **Download from Square Enix's servers**: the full installer's five volumes, the same files the desktop
+     client's installer downloads (about 7.4 GB).
+   - **Download from my own server...**: an address you type (the system keyboard), for a copy you host yourself,
+     e.g. on a PC on your network. It must end in `FFXISetup.exe` (an extracted installer folder, with its
+     `FINAL_FANTASY_XI` folder beside it) or in `.exe` / `.rar` (the full installer's volumes: give the first,
+     e.g. `FFXIFullSetup_US.part1.exe`, with the others beside it). The address is
+     remembered for next time.
 
-   ```text
-   host=your.server.address
-   user=your_account
-   password=your_password
-   character=YourCharacter
-   ```
+   The files are unpacked straight onto the memory card as they arrive; nothing is kept but the game. Expect
+   **several hours**: storage speed is the limit (about 1 MB/s on a PS TV with USB storage). CIRCLE stops the
+   install; starting the app again offers to resume where it stopped. The client keeps the console awake while
+   it installs.
 
-   The password is kept in plain text on the memory card: delete the line, or the file, if others use the console.
-   `character` is optional (default: the first on the account). Other keys, all optional:
+   Already have the files? Copy the whole `FINAL FANTASY XI` folder from a PC install to
+   `ux0:data/vana-client/FINAL FANTASY XI` instead (VitaShell's FTP server or USB; ~14 GB). The client looks for
+   `ux0:data/vana-client/FINAL FANTASY XI/VTABLE.DAT` and skips the install screen when it is there.
+4. **Update the game.** On the login screen, pick **Update**. It checks the game's files and the PlayOnline
+   Viewer's against Square Enix's patch servers, lists what is behind, and **Update now** fetches it. The first
+   check after an install reads every file once (about 70 minutes on a PS TV); later checks only look at files
+   newer than the version last applied. CIRCLE stops a check. A stopped or failed update keeps the files it
+   already fetched, and the next one carries on from there.
+5. **Log in.** Fill in the server's address, your account and password (CROSS on a field opens the keyboard; LEFT
+   / RIGHT on Server and Account go through those used before), then **Log in** (START logs in from anywhere on the
+   form). **Create account** makes a new account on the server with those details. "Remember password" keeps the
+   password on the memory card, sealed, for next time. Then pick a character, or make one (Create Character).
 
-   | Key | Default | Meaning |
-   |---|---|---|
-   | `auth_port` | 54231 | The server's login port |
-   | `far` | 200 | Draw distance limit |
-   | `fov` | 50 | Field of view, degrees |
-   | `vsync` | 1 | 0 lets the frame rate run unsynced |
-   | `invert_y` | 1 | Right stick up looks up (0: the opposite) |
+If the console's DNS servers do not answer (some custom-firmware setups point them at a server that blocks system
+updates), the client asks 1.1.1.1, then 8.8.8.8, for the patch servers' and download servers' addresses itself.
+System updates stay blocked: the client resolves names only for its own connections.
 
-   For other server ports or another client version string, copy the desktop client's `config.json` beside it
-   (`ux0:data/vana-client/config.json`); its server ports and version are read from there.
-4. Start vana-client from the LiveArea.
+### Optional files
+
+All in `ux0:data/vana-client/`:
+
+- `settings.txt`: the Config menu's settings, written by the client (plain `name = value` lines, with notes, to
+  edit off the console). `settings.bak1.txt` / `settings.bak2.txt` keep the last two good copies.
+- `vita.txt`: values that fill the login form at start, one `key=value` a line. Other keys set what the menus do
+  not:
+
+  | Key | Default | Meaning |
+  |---|---|---|
+  | `host`, `user` | | Server address and account for the form |
+  | `password` | | Kept in plain text: prefer "Remember password" |
+  | `character` | | The character to pick |
+  | `auth_port` | 54231 | The server's login port |
+  | `far` | 200 | Draw distance limit |
+  | `fov` | 50 | Field of view, degrees |
+  | `vsync` | 1 | 0 lets the frame rate run unsynced |
+  | `invert_y` | 1 | Right stick up looks up (0: the opposite) |
+
+- `config.json`: the desktop client's config file, for other server ports or another client version string (its
+  server ports and version are read from there). The client keeps its own logins in it too.
 
 ## Controls
 
@@ -78,8 +108,8 @@ A USB keyboard does not type on a PS TV.
 
 ## Not there yet
 
-Macros (the Macro Palette), View House, Region Info, the Help Desk and character creation. Partly done: the map
-(no markers, Wide Scan or other maps), linkshells (no member list, naming or setting the message), the bazaar
+Macros (the Macro Palette), View House, Region Info, the Help Desk, and the title menu's Config. Partly done: the
+map (no markers, Wide Scan or other maps), linkshells (no member list, naming or setting the message), the bazaar
 (setting prices only, not buying from others), search (area and name only). Long zone loads (a few seconds, up to
 ~12 in the biggest zones) freeze the screen while they run.
 
@@ -98,7 +128,9 @@ to an issue on this fork. Logs never contain your password.
 
 On Linux or WSL (Ubuntu 22.04 tested):
 
-1. Install [VitaSDK](https://vitasdk.org/) and, with `vdpm`, vitaGL and its dependencies.
+1. Install [VitaSDK](https://vitasdk.org/) and, with `vdpm`, vitaGL and its dependencies. (`vita/build.sh` builds
+   its own copy of vitaGL, with its vertex layout cache, and Lua 5.4 the first time; the SDK's packages provide the
+   rest.)
 2. Install a nightly Rust toolchain with `rust-src` (`rustup toolchain install nightly --component rust-src`) and
    `cargo install --locked cargo-vita`.
 3. From the repository: `VANA_BUILD=123 bash crates/vana-client/vita/build.sh` (`VANA_BUILD` is the number the app
