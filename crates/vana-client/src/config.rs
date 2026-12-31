@@ -21,9 +21,10 @@ pub fn data_dir() -> PathBuf {
 
 /// The PlayOnline Viewer's files, kept as its update leaves them (never run): its patch.ver gates a PlayOnline log-in.
 pub fn viewer_dir() -> PathBuf {
-    // The Vita has no data dir of the system's: beside the app's other files.
+    // The Vita has no data dir of the system's: beside the app's folder, not in it. The Vita opens no path of more
+    // than 10 names after the device (EINVAL), and the Viewer's deepest files take 8 (viewer/data/pml/help/...).
     #[cfg(target_os = "vita")]
-    return PathBuf::from(crate::vita::ROOT).join("PlayOnlineViewer");
+    return PathBuf::from("ux0:data/vana-viewer");
     #[cfg(not(target_os = "vita"))]
     data_dir().join("PlayOnlineViewer")
 }

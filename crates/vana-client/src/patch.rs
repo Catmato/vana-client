@@ -732,6 +732,23 @@ fn sig_of_path(p: &Path) -> Result<Option<Sig>> {
     if !p.is_file() {
         return Ok(None);
     }
+    // The Vita's card (a USB stick on a PS TV) once answered "no such file" for a file it holds, in the middle of a
+    // 70-minute check (console run 424): a failed read is tried again there before the check gives up.
+    #[cfg(target_os = "vita")]
+    for _ in 0..2 {
+        match sig_read(p) {
+            Err(e) if !STOP_CHECK.load(std::sync::atomic::Ordering::Relaxed) => {
+                log::warn!("update: {e:#}; reading it again");
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            r => return r,
+        }
+    }
+    sig_read(p)
+}
+
+/// The signature of the file at `p`, read whole.
+fn sig_read(p: &Path) -> Result<Option<Sig>> {
     // Read in pieces: a whole movie file (316 MB) would not fit the Vita's heap. Same signature as Sig::of.
     let mut f = std::fs::File::open(p).with_context(|| p.display().to_string())?;
     let (mut len, mut sum, mut md5) = (0u64, 0i32, Md5::new());
@@ -935,10 +952,27 @@ fn check(root: &Path, e: &Entry, applied: Option<&str>, lags: bool) -> Result<((
     Ok((decide(e, have, applied.is_some()), stale))
 }
 
+/// The Vita opens no path of more than 10 names after the device (sceIoOpen / sceIoGetstat give EINVAL): a file
+/// that deep under `root` is refused before anything is fetched, not partway through the update.
+#[cfg(target_os = "vita")]
+fn vita_depth(root: &Path, entries: &[Entry]) -> Result<()> {
+    const MOST: usize = 10;
+    let r = root.to_string_lossy();
+    let base = r.split_once(':').map_or(&*r, |x| x.1).split('/').filter(|n| !n.is_empty()).count();
+    match entries.iter().find(|e| base + e.path.split(['/', '\\']).count() > MOST) {
+        Some(e) => {
+            bail!("{} under {r} is deeper than the Vita can open ({MOST} folder and file names at most)", e.path)
+        }
+        None => Ok(()),
+    }
+}
+
 fn plan_for(service: Service, root: &Path, code: bool, server: ServerVersion) -> Result<Plan> {
     let applied = server.asked.as_deref();
     let manifest = Session::open(service, server.host.as_deref(), applied)?.manifest()?;
     let entries = parse_manifest(&String::from_utf8_lossy(&manifest))?;
+    #[cfg(target_os = "vita")]
+    vita_depth(root, &entries)?;
     let lags = !service.code && code && code_lags(root);
     let next = std::sync::atomic::AtomicUsize::new(0);
     let found: std::sync::Mutex<Vec<(usize, Action, u64)>> = Default::default();
