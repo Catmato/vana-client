@@ -28,7 +28,7 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const W: f32 = crate::render::W as f32;
 const H: f32 = crate::render::H as f32;
@@ -292,9 +292,23 @@ pub fn run(
     });
     let mut pad_was = super::sys::pad_read().buttons;
     let mut select_was = false;
+    // The world entry, held until the lobby's own loads (title movie, select scene) are done: see Flyover::busy.
+    let mut entering: Option<(Entered, Instant)> = None;
     loop {
         // Jobs' answers.
         if let Some(entered) = poll_job(&mut st, cfg, &art, game)? {
+            log::info!(
+                "lobby: world entry ready; title movie loading {}, select scene loading {}",
+                flyover.busy(),
+                scene_load.is_some()
+            );
+            entering = Some((entered, Instant::now()));
+        }
+        if let Some((_, since)) = &entering
+            && (!flyover.busy() && scene_load.is_none() || since.elapsed() > Duration::from_secs(60))
+        {
+            let (entered, since) = entering.take().expect("held");
+            log::info!("lobby: entering after waiting {} ms for the lobby's loads", since.elapsed().as_millis());
             return Ok(Outcome::Enter(entered));
         }
         let mut pad = super::sys::pad_read();

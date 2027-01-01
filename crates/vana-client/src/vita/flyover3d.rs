@@ -306,11 +306,13 @@ pub struct Flyover {
     /// The effects' GL side (made on the first draw; cleared between movies), and the time since the last draw.
     fx_gl: Option<crate::render::effects::EffectsGl>,
     dt: f32,
+    /// Entering the world: no further movie is loaded (World entry waits for `busy` to clear).
+    stopped: bool,
 }
 
 impl Flyover {
     pub fn new(index: Arc<DatIndex>, keys: Arc<Keys>, enabled: u32) -> Self {
-        Self { movie: None, loading: None, failed: false, index, keys, enabled, fx_gl: None, dt: 0.0 }
+        Self { movie: None, loading: None, failed: false, index, keys, enabled, fx_gl: None, dt: 0.0, stopped: false }
     }
 
     fn load(&mut self, queue: Vec<String>) {
@@ -327,6 +329,19 @@ impl Flyover {
                 self.failed = true;
             }
         }
+    }
+
+    /// Entering the world: no more movies load; true while one is still being read (its result is dropped when it
+    /// comes). The world waits for this: reads on several threads at once from the USB stick (ux0 on a PS TV) were
+    /// the common factor of a whole-system hang (run 445), so the lobby's loads end before the world's start.
+    pub fn busy(&mut self) -> bool {
+        self.stopped = true;
+        if let Some(rx) = &self.loading
+            && !matches!(rx.try_recv(), Err(TryRecvError::Empty))
+        {
+            self.loading = None;
+        }
+        self.loading.is_some()
     }
 
     /// While shown: the movie runs; a finished one makes way for the next (loaded on a thread).
@@ -359,8 +374,10 @@ impl Flyover {
             if let Some(g) = &mut self.fx_gl {
                 g.clear();
             }
-            self.load(rest);
-        } else if self.movie.is_none() && self.loading.is_none() && !self.failed {
+            if !self.stopped {
+                self.load(rest);
+            }
+        } else if self.movie.is_none() && self.loading.is_none() && !self.failed && !self.stopped {
             self.load(Vec::new());
         }
     }

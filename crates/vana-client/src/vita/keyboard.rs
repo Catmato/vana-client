@@ -3,8 +3,9 @@
 //! '/' opens it as on the PC (FUN_101ab630 / FUN_101aa930); Enter sends it, Esc closes it, Up / Down walk the lines
 //! sent before. Without a keyboard nothing here does anything: the pad and the on-screen keyboard as before.
 
+use super::sys::button;
 use super::usbkbd;
-use crate::client::input::{Frame, Input};
+use crate::client::input::{Frame, Input, mode};
 use std::time::Instant;
 
 /// The longest typed line (the chat line's limit, as the on-screen keyboard's).
@@ -18,6 +19,33 @@ pub struct Keyboard {
     pub line: Option<Line>,
     /// A key went down this frame (a keyboard is in use: the log line once).
     seen: bool,
+    /// Walking (key function 0x45), toggled.
+    pub walk: bool,
+}
+
+/// A target key (FUN_101587f0's F-keys: client/mod.rs's target keys).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum TargetKey {
+    Me,
+    /// A party slot (1..5: F2..F6; 6 / 12: F11 / F12, the other parties' first members).
+    Slot(usize),
+    /// F8; with `only` (Ctrl+F8) enemies alone, else monsters first.
+    Enemy,
+    Player,
+    NpcOrMonster,
+}
+
+/// What the key functions ask for this frame, beside the chat line.
+#[derive(Default)]
+pub struct Acts {
+    /// Pad buttons the keys hold this frame (sys::button bits): the menus' and the field's own handling, so a key
+    /// does what its retail function does through the same code as the pad.
+    pub buttons: u32,
+    pub target: Option<TargetKey>,
+    /// Num*: /heal.
+    pub heal: bool,
+    /// Num7 (0x1c): autorun toggled (the world decides what that does: World::autorun_frame).
+    pub autorun: bool,
 }
 
 #[derive(Default)]
@@ -42,7 +70,7 @@ impl Keyboard {
     pub fn new(ffximain: &[u8]) -> Keyboard {
         let mut input = Input::default();
         input.load(ffximain);
-        Keyboard { kb: usbkbd::Keyboard::default(), clock: Instant::now(), input, line: None, seen: false }
+        Keyboard { kb: usbkbd::Keyboard::default(), clock: Instant::now(), input, line: None, seen: false, walk: false }
     }
 
     /// Once a frame: the keyboard's events, then retail's key state for the frame. `history`: the lines sent, newest
@@ -137,9 +165,61 @@ impl Keyboard {
         out
     }
 
+    /// The frame's key functions (after `frame`; not while typing). `window`: a menu, the action menu or an event's
+    /// choice has the keys. Retail's bindings decide the keys (Input's tables from FFXiMain): in a window the arrows
+    /// (0x00..0x03), Enter (0x0e) and Esc (0x0f); in the field Enter (0x91: talk / the action menu), Esc (0x92: the
+    /// target), Tab / Num0 (0x84 / 0x97: cycle), the F-keys, zoom (0x4f / 0x50), first person (0x10), Num- (0x18:
+    /// the main menu), Num* (0x44: /heal), Num7 (0x1c: autorun), Num/ (0x45: walk / run).
+    pub fn acts(&mut self, window: bool) -> Acts {
+        let mut a = Acts::default();
+        if self.line.is_some() {
+            return a;
+        }
+        let i = &mut self.input;
+        let hold = |id: usize, b: u32, i: &mut Input| if i.test(id, mode::HELD) { b } else { 0 };
+        if window {
+            for (id, b) in [(0x00, button::UP), (0x01, button::DOWN), (0x02, button::RIGHT), (0x03, button::LEFT)] {
+                a.buttons |= hold(id, b, i);
+            }
+            a.buttons |= hold(0x0e, button::CROSS, i);
+            a.buttons |= hold(0x0f, button::CIRCLE, i);
+        } else {
+            a.buttons |= hold(0x91, button::CROSS, i);
+            a.buttons |= hold(0x92, button::CIRCLE, i);
+            a.buttons |= hold(0x84, button::RIGHT, i);
+            a.buttons |= hold(0x97, button::LEFT, i);
+            a.buttons |= hold(0x4f, button::UP, i);
+            a.buttons |= hold(0x50, button::DOWN, i);
+            a.buttons |= hold(0x10, button::L3, i);
+            let press = |id: usize, i: &mut Input| i.test(id, mode::PRESS);
+            a.target = if press(0x46, i) || press(0x4c, i) {
+                Some(TargetKey::Me)
+            } else if press(0x4d, i) || press(0xab, i) {
+                Some(TargetKey::Enemy)
+            } else if press(0x4e, i) {
+                Some(TargetKey::Player)
+            } else if press(0x52, i) || press(0xac, i) {
+                Some(TargetKey::NpcOrMonster)
+            } else {
+                [(0x47, 1), (0x48, 2), (0x49, 3), (0x4a, 4), (0x4b, 5), (0x53, 6), (0x54, 12)]
+                    .into_iter()
+                    .find(|(k, _)| press(*k, i))
+                    .map(|(_, s)| TargetKey::Slot(s))
+            };
+            a.heal = press(0x44, i);
+            a.autorun = press(0x1c, i);
+            if press(0x45, i) {
+                self.walk = !self.walk;
+                log::info!("keys: {}", if self.walk { "walking" } else { "running" });
+            }
+        }
+        a.buttons |= hold(0x18, button::START, &mut self.input);
+        a
+    }
+
     /// Movement (left) and camera (right) from the keys, where the pad's sticks are idle: numpad / arrows and the
     /// compact keyboard's W / A / S / D and I / J / K / L (Input::axis, down and right positive as the sticks).
-    pub fn sticks(&self, left: &mut [f32; 2], right: &mut [f32; 2]) {
+    pub fn sticks(&mut self, left: &mut [f32; 2], right: &mut [f32; 2]) {
         let idle = |s: &[f32; 2]| s[0] == 0.0 && s[1] == 0.0;
         if idle(left) {
             *left = [self.input.axis(4), self.input.axis(5)];

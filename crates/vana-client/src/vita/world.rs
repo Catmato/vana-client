@@ -2998,6 +2998,9 @@ pub fn run(
         act_ms: Vec::new(),
         cfg,
         keyboard,
+        key_target: None,
+        autorun: false,
+        autorun_dir: Vec3::ZERO,
         log: Log::default(),
         target: None,
         pad_was: 0,
@@ -3809,6 +3812,11 @@ struct World {
     cfg: crate::gamecfg::Values,
     /// The USB keyboard (vita/keyboard.rs): retail's key layer and the typed chat line.
     keyboard: super::keyboard::Keyboard,
+    /// This frame's target key (F1..F12), for press (which has the view for "nearest").
+    key_target: Option<super::keyboard::TargetKey>,
+    /// Autorun (World::autorun_frame) and its world-space way (zero until the first move).
+    autorun: bool,
+    autorun_dir: Vec3,
     log: Log,
     /// The target's entity id.
     target: Option<u32>,
@@ -4158,6 +4166,7 @@ impl World {
                 self.held_vitals.clear();
                 self.sub_plays.clear();
                 log::info!("zone dropped ({sets} battle sets freed); {}", super::heap_line());
+                (self.autorun, self.autorun_dir) = (false, Vec3::ZERO);
             }
             NetEvent::Entity(u) => {
                 if u.king && u.kind == EntityKind::Npc {
@@ -6651,12 +6660,95 @@ impl World {
 
     /// The USB keyboard's frame (vita/keyboard.rs): its keys into retail's key layer, its movement / camera keys into
     /// the pad's sticks where they are idle, and the typed chat line.
+    /// Autorun (key function 0x1c; client/mod.rs's port of FUN_10151910 / FUN_100a6240): the key toggles it; the
+    /// first move while it is on becomes its way (a world-space vector), so pressed standing still it ends at once
+    /// and does nothing. Running on, sideways input steers it 2 degrees a tick, input against it ends it (free
+    /// camera: within 23.6 degrees of straight back; first person dot < -0.5; locked on dot < 0.3), and an event,
+    /// being KO'd or held, resting / seated and the like, no speed (Bind), logging out and a zone change end it.
+    /// Locked on, it closes in on the target. The stick is replaced by the run's way for move_me.
+    fn autorun_frame(&mut self, pad: &mut Pad, toggle: bool, dt: f32) {
+        if toggle && self.event.is_none() {
+            self.autorun = !self.autorun;
+            self.autorun_dir = Vec3::ZERO;
+        }
+        if !self.autorun {
+            return;
+        }
+        let (status, speed) = self.me.as_ref().map_or((0, 0), |m| (m.motion.status, m.motion.speed));
+        let ends = self.event.is_some()
+            || self.ko()
+            || self.effect_held()
+            || self.logout_at.is_some()
+            || speed == 0
+            || matches!(status, 6 | 7 | 0x21 | 0x26..=0x2c | 0x2f | 0x30 | 0x32..=0x35 | 0x38..=0x53);
+        let f = Vec3::new(self.cam.yaw.cos(), 0.0, self.cam.yaw.sin());
+        let right = f.cross(Vec3::NEG_Y);
+        let [x, y] = if pad.left[0].hypot(pad.left[1]) >= 0.05 { pad.left } else { [0.0, 0.0] };
+        let step = f * -y + right * x;
+        let locked = self.lock.is_some();
+        if !ends && self.autorun_dir != Vec3::ZERO && step != Vec3::ZERO {
+            let (i, r) = (step.normalize(), self.autorun_dir);
+            let dot = i.dot(r);
+            let against = if self.first_person {
+                dot < -0.5
+            } else if locked {
+                dot < 0.3
+            } else {
+                dot < 0.0 && i.cross(r).y.abs() < 0.4
+            };
+            if against {
+                self.autorun = false;
+                self.autorun_dir = Vec3::ZERO;
+                pad.left = [0.0, 0.0];
+                log::info!("keys: autorun ended by input against it");
+                return;
+            }
+        }
+        if self.autorun_dir == Vec3::ZERO && step != Vec3::ZERO {
+            self.autorun_dir = step.normalize();
+            log::info!("keys: autorun on");
+        }
+        if ends || self.autorun_dir == Vec3::ZERO {
+            self.autorun = false;
+            self.autorun_dir = Vec3::ZERO;
+            return;
+        }
+        if locked {
+            pad.left = [0.0, -1.0];
+            return;
+        }
+        if x != 0.0 {
+            let d = self.autorun_dir;
+            let a = d.x.atan2(d.z) + 2.0 * x * dt * 60.0 * 0.017452778;
+            self.autorun_dir = Vec3::new(a.sin(), 0.0, a.cos());
+        }
+        let d = self.autorun_dir;
+        pad.left = [d.dot(right), -d.dot(f)];
+    }
+
     fn keyboard_frame(&mut self, pad: &mut Pad, dt: f32) {
         let can_open = self.ime.is_none() && self.logout_at.is_none();
-        let window = self.menu.is_some() || self.actmenu.is_some();
+        let window = self.menu.is_some()
+            || self.actmenu.is_some()
+            || self.mogdoor.is_some()
+            || self.money.is_some()
+            || self.event.as_ref().is_some_and(|e| e.choice().is_some());
         let k = self.keyboard.frame(dt, &self.cfg, &self.history, can_open, window);
-        if self.keyboard.line.is_none() {
-            self.keyboard.sticks(&mut pad.left, &mut pad.right);
+        // While typing the movement keys give nothing (Input: typing), but autorun runs on, as retail's.
+        self.keyboard.sticks(&mut pad.left, &mut pad.right);
+        let acts = self.keyboard.acts(window);
+        self.autorun_frame(pad, acts.autorun, dt);
+        // Walking: a third of full speed (move_me's tier 1 / 3; retail caps a walk there).
+        if self.keyboard.walk {
+            let m = pad.left[0].hypot(pad.left[1]);
+            if m > 0.5 {
+                pad.left = [pad.left[0] * 0.5 / m, pad.left[1] * 0.5 / m];
+            }
+        }
+        pad.buttons |= acts.buttons;
+        self.key_target = acts.target;
+        if acts.heal && self.event.is_none() {
+            self.send_line("/heal");
         }
         let sound = if k.send.is_some() {
             Some(crate::audio::Ui::Select)
@@ -8871,6 +8963,9 @@ impl World {
                 self.cycle_target(vp, eye, -1);
             }
         }
+        if let Some(k) = self.key_target.take() {
+            self.target_key(k, vp, eye);
+        }
         if tap(button::CIRCLE) && self.target.is_some() {
             self.set_target(None);
         }
@@ -10145,6 +10240,26 @@ impl World {
             None => c[0],
         };
         self.set_target(Some(next));
+    }
+
+    /// A target key (vita/keyboard.rs TargetKey; client/mod.rs's F-keys): ourselves, a party slot, or the nearest
+    /// candidate in view of a kind (candidates are nearest first).
+    fn target_key(&mut self, k: super::keyboard::TargetKey, vp: &Mat4, eye: Vec3) {
+        use super::keyboard::TargetKey as T;
+        let id = match k {
+            T::Me => Some(self.my_id()),
+            T::Slot(s) => self.party.party().nth(s).map(|m| m.id),
+            kind => self.candidates(vp, eye).into_iter().find(|id| {
+                self.actors.get(id).is_some_and(|a| match kind {
+                    T::Enemy => a.mob && a.hpp > 0,
+                    T::Player => a.kind == EntityKind::Player,
+                    _ => a.kind != EntityKind::Player,
+                })
+            }),
+        };
+        if id.is_some() {
+            self.set_target(id);
+        }
     }
 
     /// A scripted run's `target <name>`: the nearest actor of that name, whatever the view; "none" clears.
