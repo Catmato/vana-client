@@ -38,7 +38,18 @@ pub struct Data {
 
 impl Data {
     /// The next movie of "loop": `queue`'s first, or a new pass's (`enabled`: the content bits op 0xaf tests).
-    pub fn load_next(index: &DatIndex, keys: &Keys, queue: Vec<String>, enabled: u32) -> Result<Self> {
+    /// `stop`: the lobby has moved on (checked between the reads: the one under way finishes).
+    pub fn load_next(
+        index: &DatIndex,
+        keys: &Keys,
+        queue: Vec<String>,
+        enabled: u32,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<Self> {
+        let go = || -> Result<()> {
+            anyhow::ensure!(!stop.load(std::sync::atomic::Ordering::Relaxed), "abandoned");
+            Ok(())
+        };
         let mut q = queue;
         if q.is_empty() {
             let title = Title::parse(&index.read(TITLE_FILE)?)?;
@@ -62,13 +73,17 @@ impl Data {
             .filter(|c| c.kind == 0x2f)
             .filter_map(|c| Env::parse(c.data).map(|e| (c.name(), e)))
             .collect();
+        go()?;
         let ops = title.scheduler(&movie)?.to_vec();
         let zone_of = |ops: &[Op]| ops.iter().find_map(|o| if let Op::Zone(z) = o { Some(*z) } else { None });
         let zone = zone_of(&ops)
             .or_else(|| title.scheduler("main").ok().and_then(zone_of))
             .with_context(|| format!("{movie} loads no zone"))?;
+        go()?;
         let zone_file = index.read(zone::file_id(zone))?;
+        go()?;
         let mut scene = zone::load_scene(keys, &zone_file)?;
+        go()?;
         let weather = ZoneWeather::parse(&zone_file).ok();
         let lib = crate::fx::lib::Library::load;
         let fx = index
@@ -76,6 +91,7 @@ impl Data {
             .and_then(|g| Ok((lib(0, g)?, lib(zone::file_id(zone), zone_file)?)))
             .map_err(|e| log::warn!("title flyover {movie}: effects: {e:#}"))
             .ok();
+        go()?;
         let ground = match scene.collision.take() {
             Some(c) => Ground::from_collision_owned(c, &scene.light_keys),
             None => Ground::build(&scene),
@@ -308,19 +324,37 @@ pub struct Flyover {
     dt: f32,
     /// Entering the world: no further movie is loaded (World entry waits for `busy` to clear).
     stopped: bool,
+    /// Set to abandon the load under way (`pause`).
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Off the title screens: no movie loads until `resume`.
+    paused: bool,
 }
 
 impl Flyover {
     pub fn new(index: Arc<DatIndex>, keys: Arc<Keys>, enabled: u32) -> Self {
-        Self { movie: None, loading: None, failed: false, index, keys, enabled, fx_gl: None, dt: 0.0, stopped: false }
+        Self {
+            movie: None,
+            loading: None,
+            failed: false,
+            index,
+            keys,
+            enabled,
+            fx_gl: None,
+            dt: 0.0,
+            stopped: false,
+            stop: Default::default(),
+            paused: false,
+        }
     }
 
     fn load(&mut self, queue: Vec<String>) {
         let (tx, rx) = channel();
         let (index, keys, enabled) = (self.index.clone(), self.keys.clone(), self.enabled);
+        self.stop = Default::default();
+        let stop = self.stop.clone();
         let spawned = std::thread::Builder::new().name("title-flyover".into()).stack_size(256 << 10).spawn(move || {
             super::sys::pin("title-flyover", 0b110);
-            let _ = tx.send(Data::load_next(&index, &keys, queue, enabled));
+            let _ = tx.send(Data::load_next(&index, &keys, queue, enabled, &stop));
         });
         match spawned {
             Ok(_) => self.loading = Some(rx),
@@ -342,6 +376,38 @@ impl Flyover {
             self.loading = None;
         }
         self.loading.is_some()
+    }
+
+    /// Off the title screens (user's idea after runs 450 / 453: two scene loads at once hung the system): the movie
+    /// load under way is abandoned at its next step and no other starts until `resume`.
+    pub fn pause(&mut self) {
+        if !self.paused {
+            self.paused = true;
+            if self.loading.is_some() {
+                log::info!("title flyover: load abandoned (left the title screen)");
+            }
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    pub fn resume(&mut self) {
+        self.paused = false;
+    }
+
+    /// A movie's load thread still running (an abandoned one until it returns).
+    pub fn loading(&mut self) -> bool {
+        if let Some(rx) = &self.loading {
+            match rx.try_recv() {
+                Err(TryRecvError::Empty) => return true,
+                Ok(Err(_)) | Err(TryRecvError::Disconnected) if self.paused => self.loading = None,
+                Ok(Ok(d)) if !self.paused => {
+                    self.loading = None;
+                    self.movie = Some(Movie::new(d, &self.index, &self.keys));
+                }
+                _ => self.loading = None,
+            }
+        }
+        false
     }
 
     /// While shown: the movie runs; a finished one makes way for the next (loaded on a thread).
@@ -374,10 +440,10 @@ impl Flyover {
             if let Some(g) = &mut self.fx_gl {
                 g.clear();
             }
-            if !self.stopped {
+            if !self.stopped && !self.paused {
                 self.load(rest);
             }
-        } else if self.movie.is_none() && self.loading.is_none() && !self.failed && !self.stopped {
+        } else if self.movie.is_none() && self.loading.is_none() && !self.failed && !self.stopped && !self.paused {
             self.load(Vec::new());
         }
     }

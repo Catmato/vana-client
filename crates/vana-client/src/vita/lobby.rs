@@ -383,7 +383,19 @@ pub fn run(
         let dt = last_frame.elapsed().as_secs_f32().min(0.25);
         last_frame = Instant::now();
         let selecting = st.screen == Screen::Select && !st.chars.is_empty();
-        if selecting {
+        // One scene load at a time (runs 450 / 453: the title movie's and the select scene's reads at once, with the
+        // lobby's login, hung the whole system): leaving the title screens abandons the movie's load, logging in
+        // abandons the select scene's, and the select scene starts only once the movie's thread has returned.
+        let show_fly = matches!(st.screen, Screen::Login | Screen::Title);
+        if show_fly {
+            flyover.resume();
+        } else {
+            flyover.pause();
+        }
+        if let Some(l) = scene_load.as_ref().filter(|_| !selecting || st.busy()) {
+            l.abandon();
+        }
+        if selecting && !st.busy() && !flyover.loading() {
             let (looks, key) = super::select3d::looks(&st.chars, &st.entries);
             if key != scene_key && scene_load.as_ref().is_none_or(|l| l.key != key) {
                 log::info!("select scene: loading for {} characters", looks.iter().flatten().count());
@@ -396,10 +408,15 @@ pub fn run(
                 Ok(data) => {
                     scene = Some(super::select3d::Scene::new(data, st.cursor));
                     scene_cursor = st.cursor;
+                    scene_key = key;
                 }
-                Err(e) => log::warn!("select scene: {e:#}"),
+                // Loaded again when the list is shown next.
+                Err(e) if e.to_string() == "abandoned" => {}
+                Err(e) => {
+                    log::warn!("select scene: {e:#}");
+                    scene_key = key;
+                }
             }
-            scene_key = key;
         }
         let show_scene = selecting && scene.is_some();
         // The creator's preview follows its look; R1 cycles the views (FUN_10243450).
@@ -434,7 +451,6 @@ pub fn run(
             None => {}
         }
         let show_creator = st.screen == Screen::Create && creator3d.as_ref().is_some_and(|c| c.ready());
-        let show_fly = matches!(st.screen, Screen::Login | Screen::Title);
         if show_fly {
             flyover.advance(dt);
         }

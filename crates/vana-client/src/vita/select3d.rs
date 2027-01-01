@@ -102,16 +102,28 @@ pub fn atmos_of(env: weather::Env, zone: u32, minute: f32) -> Atmos {
 
 impl Data {
     /// `looks[i]`: the character in list slot i and its size, if any.
-    pub fn load(index: &DatIndex, keys: &Keys, looks: &[Option<(Look, u8)>]) -> Result<Self> {
+    /// `stop`: the lobby has moved on (checked between the reads).
+    pub fn load(
+        index: &DatIndex,
+        keys: &Keys,
+        looks: &[Option<(Look, u8)>],
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<Self> {
+        let go = || -> Result<()> {
+            anyhow::ensure!(!stop.load(std::sync::atomic::Ordering::Relaxed), "abandoned");
+            Ok(())
+        };
         let t = std::time::Instant::now();
         let file = index.read(zone::file_id(ZONE))?;
+        go()?;
         let mut scene = zone::load_scene(keys, &file)?;
+        go()?;
         let atmos = atmos_at(&file, ZONE, "suny", MINUTE);
         drop(file);
         let models: Vec<Option<(Model, u8)>> = looks
             .iter()
             .map(|l| {
-                l.as_ref().and_then(|(look, size)| {
+                l.as_ref().filter(|_| !stop.load(std::sync::atomic::Ordering::Relaxed)).and_then(|(look, size)| {
                     crate::dat::npc::load_npc(index, &NpcLook::Equipped(look.clone()))
                         .map_err(|e| log::warn!("select model: {e:#}"))
                         .ok()
@@ -122,6 +134,7 @@ impl Data {
                 })
             })
             .collect();
+        go()?;
         // FUN_10238580: the centre and (4, 0, 0) turned by pi/8 per slot, each dropped onto the ground.
         let ground = Ground::build(&scene);
         let centre = Vec3::new(0.0, ground.settle(0.0, 0.0, -1.0).unwrap_or(0.0), 0.0);
@@ -377,19 +390,29 @@ impl Scene {
 pub struct Loader {
     pub key: String,
     rx: Receiver<Result<Data>>,
+    stop: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Loader {
     pub fn start(index: Arc<DatIndex>, keys: Arc<Keys>, looks: Vec<Option<(Look, u8)>>, key: String) -> Self {
         let (tx, rx) = channel();
+        let stop: Arc<std::sync::atomic::AtomicBool> = Default::default();
+        let halt = stop.clone();
         let spawned = std::thread::Builder::new().name("select-scene".into()).stack_size(256 << 10).spawn(move || {
             super::sys::pin("select-scene", 0b110);
-            let _ = tx.send(Data::load(&index, &keys, &looks));
+            let _ = tx.send(Data::load(&index, &keys, &looks, &halt));
         });
         if let Err(e) = spawned {
             log::warn!("select scene: no thread: {e}");
         }
-        Self { key, rx }
+        Self { key, rx, stop }
+    }
+
+    /// Abandons the load at its next step (poll then gives Err "abandoned").
+    pub fn abandon(&self) {
+        if !self.stop.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            log::info!("select scene: load abandoned");
+        }
     }
 
     /// The data once loaded (Some(Err) on a failure).

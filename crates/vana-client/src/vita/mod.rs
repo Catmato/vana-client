@@ -203,10 +203,40 @@ impl log::Log for Logger {
 }
 
 /// Every run its own log, logs/run_NNN.txt, the next number free: a run never writes over an earlier one.
+/// The next run number: one past `logs/last_run.txt`'s when that file is free (two lookups), else one past the
+/// highest `run_NNN.txt` of one listing. Each lookup in a folder of thousands of logs and shots costs a scan of it
+/// on the USB stick, and after a restart nothing is cached: testing run_001.txt, run_002.txt... one by one took
+/// ~3.5 minutes at run 449 (4,197 files).
+fn next_run(logs: &Path) -> u32 {
+    let counter = logs.join("last_run.txt");
+    let free = |n: u32| !logs.join(format!("run_{n:03}.txt")).exists();
+    let run = std::fs::read_to_string(&counter)
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .map(|n| n + 1)
+        .filter(|&n| free(n))
+        .unwrap_or_else(|| {
+            let top = std::fs::read_dir(logs)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| {
+                    let name = e.file_name();
+                    let name = name.to_str()?;
+                    name.strip_prefix("run_")?.strip_suffix(".txt")?.parse::<u32>().ok()
+                })
+                .max()
+                .unwrap_or(0);
+            top + 1
+        });
+    let _ = std::fs::write(&counter, run.to_string());
+    run
+}
+
 fn start_log(root: &Path) -> u32 {
     let logs = root.join("logs");
     let _ = std::fs::create_dir_all(&logs);
-    let run = (1..10000u32).find(|n| !logs.join(format!("run_{n:03}.txt")).exists()).unwrap_or(0);
+    let run = next_run(&logs);
     let file =
         std::fs::OpenOptions::new().create_new(true).write(true).open(logs.join(format!("run_{run:03}.txt"))).ok();
     let (tx, rx) = std::sync::mpsc::channel::<LogMsg>();
