@@ -104,6 +104,9 @@ pub enum Page {
     ConfigGraphics,
     ConfigUi,
     ConfigSound,
+    /// Config's retail pages (vita/retailcfg.rs PAGES index) and the Vita's own settings (Graphics / UI / Sound).
+    Retail(u8),
+    ConfigVita,
     /// Items (the inventory), Equipment (the 16 slots), what can go in one slot, Key Items: rows built by the world.
     Items,
     Equipment,
@@ -323,6 +326,11 @@ pub enum Item {
     Shutdown,
     /// A row of retail's menu not on the Vita yet (greyed; picking it says so).
     NotYet(&'static str),
+    /// Config's retail rows (vita/retailcfg.rs): set an id to a value; a slider (LEFT / RIGHT); a greyed option
+    /// (label, why).
+    Cfg(u16, u32),
+    CfgSlide(u16),
+    NotVita(&'static str, &'static str),
     /// A line of a panel (Status), not a choice.
     Line,
     /// Use the item in (container, index).
@@ -390,6 +398,7 @@ pub fn usable(item: &Item) -> bool {
     !matches!(
         item,
         Item::NotYet(_)
+            | Item::NotVita(..)
             | Item::Line
             | Item::LsNo(..)
             | Item::LsWhy(_)
@@ -408,17 +417,13 @@ pub fn usable(item: &Item) -> bool {
 /// Every Config row (the debug menu's list).
 fn setting_rows(c: &Ctx, v: &mut Vec<(String, Item)>) {
     graphics_rows(c, v);
-    ui_rows(v);
+    ui_rows(c, v);
     sound_rows(c, v);
 }
 
 /// Config > Graphics: weather effects, near effects, scene resolution.
 fn graphics_rows(c: &Ctx, v: &mut Vec<(String, Item)>) {
-    let lvl = (c.weather_fx as usize).min(WEATHER_LEVELS.len() - 1);
-    v.push((
-        format!("Weather effects: {}", level_name(lvl as u8, c.weather_auto)),
-        Item::WeatherFx(((lvl + WEATHER_LEVELS.len() - 1) % WEATHER_LEVELS.len()) as u8),
-    ));
+    weather_rows(c, v);
     let near = crate::render::effects::NEAR_LAYER.load(std::sync::atomic::Ordering::Relaxed);
     v.push((
         format!("Near effects at quarter resolution: {}", if near { "On" } else { "Off" }),
@@ -436,15 +441,34 @@ fn graphics_rows(c: &Ctx, v: &mut Vec<(String, Item)>) {
     ));
 }
 
-/// Config > UI: damage numbers, party member icons, Auto-sort, Sort type.
-fn ui_rows(v: &mut Vec<(String, Item)>) {
+/// The weather effects row (Graphics; retail's Misc. weather 0x3b).
+pub fn weather_rows(c: &Ctx, v: &mut Vec<(String, Item)>) {
+    let lvl = (c.weather_fx as usize).min(WEATHER_LEVELS.len() - 1);
+    v.push((
+        format!("Weather effects: {}", level_name(lvl as u8, c.weather_auto)),
+        Item::WeatherFx(((lvl + WEATHER_LEVELS.len() - 1) % WEATHER_LEVELS.len()) as u8),
+    ));
+}
+
+/// The damage numbers row (UI; retail's Misc. damage display 0x13).
+pub fn damage_rows(_: &Ctx, v: &mut Vec<(String, Item)>) {
     let dmg = crate::render::effects::DAMAGE_NUMBERS.load(std::sync::atomic::Ordering::Relaxed);
     v.push((format!("Damage numbers: {}", if dmg { "On" } else { "Off" }), Item::DamageNumbers(!dmg)));
+}
+
+/// Config > UI: damage numbers, party member icons, Auto-sort, Sort type.
+fn ui_rows(c: &Ctx, v: &mut Vec<(String, Item)>) {
+    damage_rows(c, v);
     let icons = PARTY_ICONS.load(std::sync::atomic::Ordering::Relaxed);
     v.push((
         format!("Party member icons: {}", PARTY_ICON_NAMES[icons as usize % 4]),
         Item::PartyIcons((icons + 1) % 4),
     ));
+    sort_rows(c, v);
+}
+
+/// Auto-sort and Sort type (UI; retail's Gameplay 0x9a / 0xca).
+pub fn sort_rows(_: &Ctx, v: &mut Vec<(String, Item)>) {
     let auto = AUTO_SORT.load(std::sync::atomic::Ordering::Relaxed);
     v.push((format!("Auto-sort: {}", if auto { "On" } else { "Off" }), Item::AutoSort(!auto)));
     let ty = SORT_TYPE.load(std::sync::atomic::Ordering::Relaxed);
@@ -458,12 +482,17 @@ pub static AUTO_SORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 pub static SORT_TYPE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 pub const SORT_TYPE_NAMES: [&str; 2] = ["By category", "Same items together"];
 
-/// Config > Sound: the volumes (when there is sound output) and the tell's notification sound.
-fn sound_rows(c: &Ctx, v: &mut Vec<(String, Item)>) {
+/// The volume rows, when there is sound output (Sound; retail's Gameplay 9 / 10).
+pub fn sound_volume_rows(c: &Ctx, v: &mut Vec<(String, Item)>) {
     if let Some((m, e)) = c.volumes {
         v.push((slider("Music volume", m, c.muted.0), Item::Volume(true)));
         v.push((slider("Sound effects volume", e, c.muted.1), Item::Volume(false)));
     }
+}
+
+/// Config > Sound: the volumes (when there is sound output) and the tell's notification sound.
+fn sound_rows(c: &Ctx, v: &mut Vec<(String, Item)>) {
+    sound_volume_rows(c, v);
     v.push((
         format!("/tell notification sound: {}", if c.tell_sound { "On" } else { "Off" }),
         Item::TellSound(!c.tell_sound),
@@ -845,6 +874,8 @@ pub struct Ctx<'a> {
     pub script_running: Option<&'a str>,
     /// The remote control is listening (remote.txt was there).
     pub remote: bool,
+    /// Retail's option store (Config's retail pages).
+    pub game: &'a crate::gamecfg::Values,
 }
 
 impl Page {
@@ -923,6 +954,8 @@ impl Menu {
             Page::ConfigGraphics => "Graphics",
             Page::ConfigUi => "UI",
             Page::ConfigSound => "Sound",
+            Page::Retail(i) => super::retailcfg::PAGES.get(i as usize).map_or("Config", |p| p.0),
+            Page::ConfigVita => "PS Vita settings",
             Page::Emotes => "Emotes",
             Page::JobEmotes => "Job Emotes",
             Page::Items => "Items",
@@ -1057,11 +1090,15 @@ impl Menu {
             | Page::ItemSub(..)
             | Page::DropAsk(..)
             | Page::EquipPick(..) => Vec::new(),
-            Page::Config => vec![
-                ("Graphics".into(), Item::Page(Page::ConfigGraphics)),
-                ("UI".into(), Item::Page(Page::ConfigUi)),
-                ("Sound".into(), Item::Page(Page::ConfigSound)),
-            ],
+            Page::Config => {
+                let mut v: Vec<(String, Item)> = super::retailcfg::PAGES
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| (p.0.to_string(), Item::Page(Page::Retail(i as u8))))
+                    .collect();
+                v.push(("PS Vita settings".into(), Item::Page(Page::ConfigVita)));
+                v
+            }
             Page::ConfigGraphics => {
                 let mut v = Vec::new();
                 graphics_rows(c, &mut v);
@@ -1069,9 +1106,19 @@ impl Menu {
             }
             Page::ConfigUi => {
                 let mut v = Vec::new();
-                ui_rows(&mut v);
+                ui_rows(c, &mut v);
                 v
             }
+            Page::Retail(i) => {
+                let mut v = Vec::new();
+                super::retailcfg::rows(i as usize, c, &mut v);
+                v
+            }
+            Page::ConfigVita => vec![
+                ("Graphics".into(), Item::Page(Page::ConfigGraphics)),
+                ("UI".into(), Item::Page(Page::ConfigUi)),
+                ("Sound".into(), Item::Page(Page::ConfigSound)),
+            ],
             Page::ConfigSound => {
                 let mut v = Vec::new();
                 sound_rows(c, &mut v);

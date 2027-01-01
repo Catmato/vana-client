@@ -3019,6 +3019,8 @@ pub fn run(
         event_prefetch: None,
         event_mem: Default::default(),
         settings_dirty: false,
+        gamecfg: super::gamecfg_store::load(),
+        cfg_dirty: false,
         tell_sound: true,
         emote_motion: false,
         muted: (false, false),
@@ -3597,6 +3599,9 @@ struct World {
     dead_plate: [u8; 4],
     /// A Config row was changed: settings.txt is written when its menu page closes.
     settings_dirty: bool,
+    /// Retail's saved options (vita/gamecfg_store.rs) and whether World.cfg changed since the last save.
+    gamecfg: crate::gamecfg::GameConfig,
+    cfg_dirty: bool,
     /// Config > Sound: a received tell plays its tone (retail's config 0x47).
     tell_sound: bool,
     /// Music and sound effects muted (volumes kept).
@@ -4042,6 +4047,9 @@ impl World {
                     log::info!("Mog House: map {:#x}, floor {}, exit bit {}", r.map, r.floor + 1, r.exit_bit);
                 }
                 self.myroom = myroom;
+                if self.my_name != *name {
+                    self.load_cfg(&name);
+                }
                 self.my_name = name.clone();
                 self.my_race = (look[0] >> 8) as u8;
                 self.banner_at = Some(Instant::now());
@@ -5325,6 +5333,7 @@ impl World {
             scripts: &self.script_list,
             script_running: self.script.as_ref().map(|h| h.name.as_str()),
             remote: self.remote.is_some(),
+            game: &self.cfg,
         })
     }
 
@@ -5421,6 +5430,23 @@ impl World {
                 .sum();
             if step != 0 {
                 self.trade_count_step(inv, step);
+                return;
+            }
+        }
+        // A highlighted retail slider (Config's retail pages): LEFT / RIGHT one step.
+        if let Some(m) = &self.menu
+            && let Some((_, Item::CfgSlide(id))) = rows.get(m.cursor)
+            && let Some((lo, hi, step)) = super::retailcfg::slider(*id)
+        {
+            let d: i32 = [(button::LEFT, -step), (button::RIGHT, step)]
+                .iter()
+                .filter(|(b, _)| tap(*b) || repeat & *b != 0)
+                .map(|b| b.1)
+                .sum();
+            if d != 0 {
+                let id = *id;
+                let v = (self.cfg.get_i(id) + d).clamp(lo, hi);
+                self.set_cfg(id, v as u32);
                 return;
             }
         }
@@ -5541,6 +5567,18 @@ impl World {
             Item::NotYet(name) => {
                 self.refused = true;
                 self.print(&format!("{name} is not on the Vita yet."), [0x80, 0x80, 0x80, 0x80]);
+            }
+            Item::NotVita(label, why) => {
+                self.refused = true;
+                self.print(&format!("{label}: {why}."), [0x80, 0x80, 0x80, 0x80]);
+            }
+            // The menu stays open (the row shows the new value).
+            Item::Cfg(id, v) => self.set_cfg(id, v),
+            Item::CfgSlide(id) => {
+                if let Some((lo, hi, step)) = super::retailcfg::slider(id) {
+                    let now = self.cfg.get_i(id);
+                    self.set_cfg(id, if now >= hi { lo } else { (now + step).min(hi) } as u32);
+                }
             }
             Item::Cats(magic) => {
                 let Some(k) = self.known() else { return };
@@ -5867,6 +5905,42 @@ impl World {
     }
 
     /// settings.txt written after a Config change, once its menu page has closed (user, 2026-12-28).
+    /// A retail option set (Config's retail pages); logged, saved when its page closes. Ids the Vita reads where it
+    /// uses them (keyboard 0x42, clipping 0x3e, footsteps 0x3f, area name 0xc0, party icons 0xc2, icon timers 0xc3,
+    /// camera senses 0x8b..0x8e) need nothing more.
+    fn set_cfg(&mut self, id: u16, v: u32) {
+        if self.cfg.set(id, v) {
+            self.cfg_dirty = true;
+            log::info!("config {id:#04x} = {}", self.cfg.get_i(id));
+        }
+    }
+
+    /// Writes retail's options (vita/gamecfg_store.rs), this character's under their name.
+    fn save_cfg(&mut self) {
+        self.cfg_dirty = false;
+        let name = (!self.my_name.is_empty()).then_some(self.my_name.as_str());
+        self.gamecfg.store(name, &self.cfg);
+        match super::gamecfg_store::save(&self.gamecfg) {
+            Ok(()) => log::info!("retail config saved"),
+            Err(e) => {
+                log::warn!("retail config not saved: {e}");
+                self.print(&format!("The Config settings could not be saved ({e})."), [0x80, 0x80, 0x80, 0x80]);
+            }
+        }
+    }
+
+    /// Our name known (the zone-in): retail's options for this character. A character with none saved yet starts
+    /// with the camera's up / down from vita.txt's invert_y (retail's defaults are invert_y 1).
+    fn load_cfg(&mut self, name: &str) {
+        let first = !self.gamecfg.characters.contains_key(name);
+        self.cfg = self.gamecfg.for_character(Some(name));
+        if first && !self.invert_y {
+            self.cfg.set(0x8c, 0);
+            self.cfg.set(0x8e, 1);
+        }
+        log::info!("retail config for this character{}", if first { ": none saved yet, defaults" } else { "" });
+    }
+
     fn save_settings(&mut self) {
         self.settings_dirty = false;
         let s = self.settings();
@@ -7681,7 +7755,10 @@ impl World {
     fn member_icons(&self, hud: &mut Hud, id: u32, right: f32, top: f32) {
         use super::menu::{PARTY_ICONS, PARTY_ICONS_DEBUFFS_FIRST, PARTY_ICONS_DEBUFFS_ONLY, PARTY_ICONS_OFF};
         let mode = PARTY_ICONS.load(std::sync::atomic::Ordering::Relaxed);
-        let Some(row) = self.party_buffs.get(&id).filter(|_| mode != PARTY_ICONS_OFF) else { return };
+        // Config > Misc. 3's party status icons (retail 0xc2) off hides them as the Vita's own Off does.
+        let Some(row) = self.party_buffs.get(&id).filter(|_| mode != PARTY_ICONS_OFF && self.cfg.get(0xc2) != 0) else {
+            return;
+        };
         let mut list: Vec<u16> = row.iter().copied().filter(|&i| i != 0xffff).collect();
         match mode {
             PARTY_ICONS_DEBUFFS_FIRST => list.sort_by_key(|i| !DEBUFFS.contains(i)),
@@ -7976,14 +8053,19 @@ impl World {
 
     /// Right stick: x turns, y raises / lowers; D-pad up / down zoom.
     fn turn_camera(&mut self, pad: &Pad, dt: f32) {
-        let y = if self.invert_y { -pad.right[1] } else { pad.right[1] };
+        // Config > Mouse/Cam. (retail 0x8b / 0x8c third person, 0x8d / 0x8e first person): a value other than
+        // retail's default turns that axis round from the Vita's own sense (right turns right, up lowers the camera).
+        let (ix, iy) = if self.first_person { (0x8d, 0x8e) } else { (0x8b, 0x8c) };
+        let flip = |id: u16| self.cfg.get(id) != crate::gamecfg::def(id).map_or(0, |d| d.default);
+        let x = if flip(ix) { -pad.right[0] } else { pad.right[0] };
+        let y = if flip(iy) { pad.right[1] } else { -pad.right[1] };
         if self.lock.is_some() {
             // The target gone, changed or no longer drawn: the lock ends.
             let t = self.lock.as_ref().map(|l| l.target);
             if self.target != t || t.and_then(|t| self.actors.get(&t)).is_none_or(|a| a.server_hidden) {
                 self.set_lock(false);
             } else {
-                self.step_lock(-pad.right[0] * 2.5 * dt, -y * 4.0 * dt, dt);
+                self.step_lock(-x * 2.5 * dt, -y * 4.0 * dt, dt);
                 return;
             }
         }
@@ -7992,13 +8074,13 @@ impl World {
             // every 2 ticks, back to straight ahead when let go; moves go the way we look.
             let k = 1.0 - 0.75f32.powf(dt * 30.0);
             self.fp_look.0 += (y * 1.413675 - self.fp_look.0) * k;
-            self.fp_look.1 += (-pad.right[0] * 1.8849 - self.fp_look.1) * k;
+            self.fp_look.1 += (-x * 1.8849 - self.fp_look.1) * k;
             if let Some(me) = &self.me {
                 self.cam.yaw = -me.face + self.fp_look.1;
             }
             return;
         }
-        self.cam.yaw -= pad.right[0] * 2.5 * dt;
+        self.cam.yaw -= x * 2.5 * dt;
         self.cam.pitch = (self.cam.pitch + y * 1.5 * dt).clamp(-0.5, 1.3);
         // The D-pad moves a choice's or a menu's cursor instead.
         if self.event.as_ref().is_some_and(|e| e.choice().is_some())
@@ -8729,6 +8811,10 @@ impl World {
     /// surface's step effect (`w?00` walking, `0?00` running) from that folder at the foot. Not here yet: footprints
     /// (no decals drawn), the wading ripple, event op 0x61 and Sneak silencing.
     fn footsteps(&mut self, at: Vec<Foot>) {
+        // Config > Misc. 2's footstep effects (retail 0x3f: 0 on).
+        if self.cfg.get(0x3f) != 0 {
+            return;
+        }
         let my_id = self.my_id();
         let actors = &self.actors;
         self.feet.retain(|id, _| *id == my_id || actors.contains_key(id));
@@ -8865,12 +8951,14 @@ impl World {
         self.journal_update();
         self.synth_update();
         self.sort_tick();
-        if self.settings_dirty
-            && !self.menu.as_ref().is_some_and(|m| {
-                matches!(m.page, Page::ConfigGraphics | Page::ConfigUi | Page::ConfigSound | Page::Debug)
-            })
-        {
+        let on_config = self.menu.as_ref().is_some_and(|m| {
+            matches!(m.page, Page::ConfigGraphics | Page::ConfigUi | Page::ConfigSound | Page::Debug | Page::Retail(_))
+        });
+        if self.settings_dirty && !on_config {
             self.save_settings();
+        }
+        if self.cfg_dirty && !on_config {
+            self.save_cfg();
         }
         if self.menu.is_some() {
             // Held LEFT / RIGHT / L / R repeat (the volume sliders): VOL_DELAY after the press, then every VOL_EVERY.
@@ -11348,7 +11436,8 @@ impl World {
         if let Some(z) = zone.filter(|_| !cut) {
             let name = format!("{} ({})", self.area(z.id), z.id);
             let w = hud.say_width(&name);
-            match self.banner_at.map(|t| t.elapsed()).filter(|e| *e < BANNER) {
+            // Config > Misc. 3's area name display (retail 0xc0): off, no banner.
+            match self.banner_at.map(|t| t.elapsed()).filter(|e| *e < BANNER && self.cfg.get(0xc0) != 0) {
                 Some(e) => {
                     let fade = ((BANNER - e).as_secs_f32()).min(1.0);
                     let a = |v: f32| (v * fade) as u8;
@@ -11573,7 +11662,8 @@ impl World {
             if !hud.icon(id, x, y, 24.0, alpha) {
                 hud.rect(x, y, 24.0, 24.0, [80, 80, 80, 200]);
             }
-            if let Some(l) = left {
+            // Config > Misc. 3's status icon timers (retail 0xc3).
+            if let Some(l) = left.filter(|_| self.cfg.get(0xc3) != 0) {
                 let t = match l.max(0) {
                     l if l < 60 => format!("{l}"),
                     l if l < 3600 => format!("{}m", l / 60),
@@ -11647,7 +11737,7 @@ impl World {
         };
         let mixed = z.weather.as_ref().and_then(mix);
         let env = dat::weather::Env::scene(mixed, None);
-        let x = dat::weather::clipping_factor(25);
+        let x = dat::weather::clipping_factor(self.cfg.get(0x3e));
         let (d, k) = dat::weather::clipping(env.draw_dist, x, z.id);
         // The light's direction and colour eased toward the env's (FUN_10187720 once a 2-tick retail frame, as
         // client/mod.rs), so the 6:00 / 18:00 sun-moon switch turns instead of jumping.
