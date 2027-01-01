@@ -3021,6 +3021,10 @@ pub fn run(
         settings_dirty: false,
         gamecfg: super::gamecfg_store::load(),
         cfg_dirty: false,
+        focus: 0,
+        focus_cursor: 0,
+        focus_was: 0,
+        focus_big: false,
         chat_prefix: "/say ".into(),
         chat_prev: "/say ".into(),
         tell_sound: true,
@@ -3604,6 +3608,15 @@ struct World {
     /// Retail's saved options (vita/gamecfg_store.rs) and whether World.cfg changed since the last save.
     gamecfg: crate::gamecfg::GameConfig,
     cfg_dirty: bool,
+    /// The keyboard's focus (Num+, client/mod.rs log_focus): 0 none, 1 the chat log (held large; arrows scroll),
+    /// 2 our status icons (arrows pick one, Enter cancels it if it can be, Esc leaves).
+    focus: u8,
+    /// The status icon picked while `focus` is 2.
+    focus_cursor: usize,
+    /// The keys' buttons held last frame while focused (their presses only act).
+    focus_was: u32,
+    /// The log's size before the focus held it large.
+    focus_big: bool,
     /// The chat mode's prefix for a line typed without one (client/textcmd.rs set_chat_mode: "/say ", "/party ",
     /// "/tell Name "...), set by /chatmode; a shout goes back to `chat_prev` after one line (FUN_101adb80).
     chat_prefix: String,
@@ -6812,7 +6825,8 @@ impl World {
             || self.actmenu.is_some()
             || self.mogdoor.is_some()
             || self.money.is_some()
-            || self.event.as_ref().is_some_and(|e| e.choice().is_some());
+            || self.event.as_ref().is_some_and(|e| e.choice().is_some())
+            || self.focus != 0;
         let k = self.keyboard.frame(dt, &self.cfg, &self.history, can_open, window);
         // While typing the movement keys give nothing (Input: typing), but autorun runs on, as retail's.
         self.keyboard.sticks(&mut pad.left, &mut pad.right);
@@ -6825,7 +6839,22 @@ impl World {
                 pad.left = [pad.left[0] * 0.5 / m, pad.left[1] * 0.5 / m];
             }
         }
-        pad.buttons |= acts.buttons;
+        if acts.focus && self.event.is_none() {
+            self.focus_cycle();
+        }
+        let mut buttons = acts.buttons;
+        if self.focus != 0 {
+            // The focused element takes the arrows, Enter and Esc; the rest (the pad too) act as before.
+            let keys =
+                buttons & (button::UP | button::DOWN | button::LEFT | button::RIGHT | button::CROSS | button::CIRCLE);
+            let pressed = keys & !self.focus_was;
+            self.focus_was = keys;
+            buttons &= !keys;
+            self.focus_keys(pressed);
+        } else {
+            self.focus_was = 0;
+        }
+        pad.buttons |= buttons;
         self.key_target = acts.target;
         if acts.heal && self.event.is_none() {
             self.send_line("/heal");
@@ -6844,6 +6873,91 @@ impl World {
         }
         if let Some(line) = k.send {
             self.send_line(&line);
+        }
+    }
+
+    /// Num+ (client/mod.rs log_cycle, FUN_10151550): SE 0013 and the next of none / chat log / status icons; the
+    /// icons only while we have some.
+    fn focus_cycle(&mut self) {
+        let was = self.focus;
+        self.focus = (self.focus + 1) % 3;
+        if self.focus == 2 && self.status_icons().is_empty() {
+            self.focus = 0;
+        }
+        if was == 1 {
+            self.log.big = self.focus_big;
+            self.log.scroll = 0;
+        }
+        if self.focus == 1 {
+            self.focus_big = self.log.big;
+            self.log.big = true;
+        }
+        self.focus_cursor = 0;
+        self.ui_se(crate::audio::Ui::Close);
+    }
+
+    /// A focused element's keys (client/buffs.rs key; logwindo's messages): the log scrolls (Up / Down a line,
+    /// Left / Right three); the icons move the cursor (13 a row, as drawn), Enter cancels a cancellable effect
+    /// (c2s 0x0F1, the icon goes at once); Esc leaves either.
+    fn focus_keys(&mut self, pressed: u32) {
+        use crate::audio::Ui as Se;
+        if pressed & button::CIRCLE != 0 {
+            if self.focus == 1 {
+                self.log.big = self.focus_big;
+                self.log.scroll = 0;
+            }
+            self.focus = 0;
+            return self.ui_se(Se::Cancel);
+        }
+        if self.focus == 1 {
+            for (b, n) in [(button::UP, 1), (button::DOWN, -1), (button::LEFT, 3), (button::RIGHT, -3)] {
+                if pressed & b != 0 {
+                    self.log.scroll_by(n);
+                }
+            }
+            return;
+        }
+        let list = self.status_icons();
+        if list.is_empty() {
+            self.focus = 0;
+            return;
+        }
+        const ROW: usize = 13;
+        let n = list.len();
+        let at = self.focus_cursor.min(n - 1);
+        let mut to = at;
+        if pressed & button::LEFT != 0 {
+            to = (at + n - 1) % n;
+        } else if pressed & button::RIGHT != 0 {
+            to = (at + 1) % n;
+        } else if pressed & button::UP != 0 && at >= ROW {
+            to = at - ROW;
+        } else if pressed & button::DOWN != 0 && at + ROW < n {
+            to = at + ROW;
+        }
+        if to != at {
+            self.ui_se(Se::Cursor);
+        }
+        self.focus_cursor = to;
+        if pressed & button::CROSS != 0 {
+            let id = list[to].0;
+            let can = self.status_file.as_deref().and_then(|f| dat::statusinfo::flags(f, id)).is_some_and(|f| f.0);
+            if can {
+                let _ = self.net.commands.send(NetCommand::CancelStatus(id));
+                if let Some(b) = self.buffs.iter_mut().find(|b| **b == id) {
+                    *b = 0xffff;
+                }
+                log::info!("status {id} cancelled");
+                self.ui_se(Se::Select);
+            } else {
+                self.ui_se(Se::Error);
+            }
+        }
+    }
+
+    fn ui_se(&mut self, s: crate::audio::Ui) {
+        if let Some(a) = self.audio.as_mut() {
+            a.ui(s);
         }
     }
 
@@ -7035,16 +7149,16 @@ impl World {
         if text.is_empty() {
             return;
         }
+        // Echoed as the server's own lines of that kind read (client/chatline.rs): format and log colour by mode
+        // ("[2]<name>" for linkshell 2, the area for a yell).
+        let zone_id = self.zone.as_ref().map_or(0, |z| z.id);
+        let zone = if kind == 0x1a { self.area(zone_id) } else { String::new() };
         let me = self.my_name.clone();
-        let (line, colour) = match kind {
-            1 => (format!("{me} : {text}"), [0x80, 0x60, 0x40, 0x80]),
-            4 => (format!("({me}) {text}"), [0x80, 0x80, 0x40, 0x80]),
-            5 => (format!("<{me}> {text}"), [0x40, 0x80, 0x40, 0x80]),
-            _ => (format!("{me} : {text}"), [0x80; 4]),
+        let Some((line, mode)) = crate::client::chatline::chat_line(kind, 0, zone_id, &me, text, &zone, false) else {
+            return;
         };
-        if kind == 4 {
-            self.chat_call(&line, 5);
-        }
+        let colour = self.battle.as_ref().map_or([0x80; 4], |bt| bt.colour_in(mode, &self.cfg));
+        self.chat_call(&line, mode);
         self.print(&line, colour);
         let _ = self.net.commands.send(NetCommand::Chat { kind, text: text.to_string() });
     }
@@ -11703,6 +11817,14 @@ impl World {
             if !hud.icon(id, x, y, 24.0, alpha) {
                 hud.rect(x, y, 24.0, 24.0, [80, 80, 80, 200]);
             }
+            // The keyboard's focus on the icons (Num+): a frame round the picked one.
+            if self.focus == 2 && k == self.focus_cursor.min(list.len() - 1) {
+                let c = [255, 230, 140, 255];
+                hud.rect(x - 2.0, y - 2.0, 28.0, 2.0, c);
+                hud.rect(x - 2.0, y + 24.0, 28.0, 2.0, c);
+                hud.rect(x - 2.0, y, 2.0, 24.0, c);
+                hud.rect(x + 24.0, y, 2.0, 24.0, c);
+            }
             // Config > Misc. 3's status icon timers (retail 0xc3).
             if let Some(l) = left.filter(|_| self.cfg.get(0xc3) != 0) {
                 let t = match l.max(0) {
@@ -11712,6 +11834,22 @@ impl World {
                 };
                 let w = hud.say_width(&t);
                 hud.say(&t, (x + 12.0 - w / 2.0).round(), y + 25.0, WHITE);
+            }
+        }
+        // The picked icon's name and description (client/buffs.rs bars: retail's title / help bars), under the icons.
+        if self.focus == 2
+            && let Some(&(id, _)) = list.get(self.focus_cursor.min(list.len().saturating_sub(1)))
+        {
+            let name = self.battle.as_ref().map(|bt| bt.status_title(id)).unwrap_or_default();
+            let desc = self.status_file.as_deref().and_then(|f| dat::statusinfo::entry(f, id)).map(|e| e.desc);
+            let w = 13.0 * 34.0 - 10.0;
+            let mut lines = vec![name];
+            lines.extend(super::chat::wrap(&hud, &desc.unwrap_or_default(), w - 12.0));
+            let y = 36.0 + list.len().div_ceil(13) as f32 * 40.0 + 4.0;
+            let h = lines.len() as f32 * 16.0 + 8.0;
+            hud.panel(8.0, y, w, h, 1.0);
+            for (i, l) in lines.iter().enumerate() {
+                hud.say(l, 14.0, y + 4.0 + i as f32 * 16.0, if i == 0 { [255, 230, 140, 255] } else { WHITE });
             }
         }
         // The FPS counter (user request), top right.

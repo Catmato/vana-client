@@ -48,6 +48,8 @@ pub struct Acts {
     pub heal: bool,
     /// Num7 (0x1c): autorun toggled (the world decides what that does: World::autorun_frame).
     pub autorun: bool,
+    /// Num+ (0x78, also Ctrl / Alt + F): the focus steps none -> chat log -> status icons (client/mod.rs log_cycle).
+    pub focus: bool,
 }
 
 #[derive(Default)]
@@ -238,6 +240,7 @@ impl Keyboard {
             }
         }
         a.buttons |= hold(0x18, button::START, &mut self.input);
+        a.focus = self.input.test(0x78, mode::PRESS);
         a
     }
 

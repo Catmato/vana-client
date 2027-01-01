@@ -164,6 +164,7 @@ pub fn run(root: &Path, remote: Option<&Rc<super::remote::Server>>) -> Result<bo
         super::script::Host::remote(move |lua| api(lua, snap))
     });
     let mut pad_was = super::sys::pad_read().buttons;
+    let mut pad_keys = super::usbkbd::PadKeys::default();
     let mut last_awake = Instant::now();
     let mut last_rate_log = Instant::now();
     log::info!(
@@ -180,6 +181,7 @@ pub fn run(root: &Path, remote: Option<&Rc<super::remote::Server>>) -> Result<bo
         cursor = cursor.min(choices.len() - 1);
 
         let mut pad = super::sys::pad_read();
+        pad.buttons |= pad_keys.buttons();
         if let (Some(srv), Some(h)) = (remote, host.as_mut()) {
             for r in srv.poll() {
                 match r {

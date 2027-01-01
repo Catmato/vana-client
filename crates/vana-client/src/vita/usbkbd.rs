@@ -108,6 +108,40 @@ impl Keyboard {
     }
 }
 
+/// The keyboard as pad buttons for the screens before the world (title, login, select, setup, update): arrows the
+/// D-pad, Enter CROSS, Esc CIRCLE, held while the key is.
+#[derive(Default)]
+pub struct PadKeys {
+    kb: Keyboard,
+    held: u32,
+    start: Option<std::time::Instant>,
+}
+
+impl PadKeys {
+    /// The buttons the keyboard holds now (OR them into the pad's).
+    pub fn buttons(&mut self) -> u32 {
+        use super::sys::button;
+        let now = self.start.get_or_insert_with(std::time::Instant::now).elapsed().as_micros() as u64;
+        while let Some(e) = self.kb.next_event(now) {
+            let b = match e.usage {
+                0x52 => button::UP,
+                0x51 => button::DOWN,
+                0x50 => button::LEFT,
+                0x4F => button::RIGHT,
+                0x28 | 0x58 => button::CROSS,
+                0x29 => button::CIRCLE,
+                _ => 0,
+            };
+            if e.down {
+                self.held |= b;
+            } else {
+                self.held &= !b;
+            }
+        }
+        self.held
+    }
+}
+
 /// What a key types on a US keyboard; None with Ctrl, Alt or GUI (a shortcut).
 pub fn text(usage: u8, mods: u8, locks: u8) -> Option<char> {
     let shift = mods & SHIFT != 0;

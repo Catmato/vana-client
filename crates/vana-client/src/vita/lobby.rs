@@ -292,6 +292,8 @@ pub fn run(
     });
     let mut pad_was = super::sys::pad_read().buttons;
     let mut select_was = false;
+    // The USB keyboard (PS TV) drives the lobby as the pad.
+    let mut pad_keys = super::usbkbd::PadKeys::default();
     // The world entry, held until the lobby's own loads (title movie, select scene) are done: see Flyover::busy.
     let mut entering: Option<(Entered, Instant)> = None;
     loop {
@@ -312,6 +314,7 @@ pub fn run(
             return Ok(Outcome::Enter(entered));
         }
         let mut pad = super::sys::pad_read();
+        pad.buttons |= pad_keys.buttons();
         let mut shots = Vec::new();
         if let (Some(srv), Some(h)) = (remote, host.as_mut()) {
             for r in srv.poll() {
