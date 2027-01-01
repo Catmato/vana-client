@@ -2747,6 +2747,7 @@ pub fn run(
     let index = Arc::new(DatIndex::open(game).with_context(|| format!("the game files at {}", game.display()))?);
     let ffximain = std::fs::read(dat::ffximain(game))?;
     let keys = Keys::from_ffximain(&ffximain)?;
+    let keyboard = super::keyboard::Keyboard::new(&ffximain);
     // The status icons (dat/statusinfo.rs): 640 entries, about 4 MiB, kept for the icons as they are wanted.
     let status_file = dat::msg::current_slot_file(&ffximain, 1, 0x3a).and_then(|f| index.read(f).ok());
     if status_file.is_none() {
@@ -2996,6 +2997,7 @@ pub fn run(
         fx_waiting: Vec::new(),
         act_ms: Vec::new(),
         cfg,
+        keyboard,
         log: Log::default(),
         target: None,
         pad_was: 0,
@@ -3113,7 +3115,8 @@ pub fn run(
             continue;
         }
         let mut shot_now: Vec<u32> = Vec::new();
-        let pad = w.run_script(pad, &mut script, &mut script_out, &mut shot_now);
+        let mut pad = w.run_script(pad, &mut script, &mut script_out, &mut shot_now);
+        w.keyboard_frame(&mut pad, dt);
         w.move_me(&pad, dt);
         let t = Instant::now();
         w.update_sub_area();
@@ -3804,6 +3807,8 @@ struct World {
     act_ms: Vec<(&'static str, f32)>,
     /// The game's settings, at their defaults (the log colours).
     cfg: crate::gamecfg::Values,
+    /// The USB keyboard (vita/keyboard.rs): retail's key layer and the typed chat line.
+    keyboard: super::keyboard::Keyboard,
     log: Log,
     /// The target's entity id.
     target: Option<u32>,
@@ -6642,6 +6647,32 @@ impl World {
         let mut body = crate::client::net::action_body(me.id, me.index, 0x0D);
         body[8..12].copy_from_slice(&(!yes as u32).to_le_bytes());
         let _ = self.net.commands.send(NetCommand::Packet { id: 0x01A, body });
+    }
+
+    /// The USB keyboard's frame (vita/keyboard.rs): its keys into retail's key layer, its movement / camera keys into
+    /// the pad's sticks where they are idle, and the typed chat line.
+    fn keyboard_frame(&mut self, pad: &mut Pad, dt: f32) {
+        let can_open = self.ime.is_none() && self.logout_at.is_none();
+        let window = self.menu.is_some() || self.actmenu.is_some();
+        let k = self.keyboard.frame(dt, &self.cfg, &self.history, can_open, window);
+        if self.keyboard.line.is_none() {
+            self.keyboard.sticks(&mut pad.left, &mut pad.right);
+        }
+        let sound = if k.send.is_some() {
+            Some(crate::audio::Ui::Select)
+        } else if k.closed {
+            Some(crate::audio::Ui::Cancel)
+        } else {
+            None
+        };
+        if let Some(s) = sound
+            && let Some(a) = self.audio.as_mut()
+        {
+            a.ui(s);
+        }
+        if let Some(line) = k.send {
+            self.send_line(&line);
+        }
     }
 
     /// The keyboard's line, once it is closed.
@@ -11344,8 +11375,22 @@ impl World {
                 }
             }
         }
-        // The chat log, bottom left beside the panel (across the screen in a cutscene).
-        self.log.draw(&mut hud, 8.0, sh - 8.0, if cut { sw - 16.0 } else { px - 16.0 });
+        // The chat log, bottom left beside the panel (across the screen in a cutscene); the typed line under it.
+        let log_w = if cut { sw - 16.0 } else { px - 16.0 };
+        let mut log_bottom = sh - 8.0;
+        if let Some(line) = &self.keyboard.line {
+            let h = super::chat::LINE_H + 8.0;
+            hud.panel(8.0, sh - 8.0 - h, log_w, h, 1.0);
+            let shown = format!("{}_", line.text);
+            // The end of a long line shows (what is being typed).
+            let mut from = 0;
+            while from < shown.len() && hud.say_width(&shown[from..]) > log_w - 12.0 {
+                from += shown[from..].chars().next().map_or(1, char::len_utf8);
+            }
+            hud.say(&shown[from..], 14.0, sh - 8.0 - h + 4.0, WHITE);
+            log_bottom -= h + 4.0;
+        }
+        self.log.draw(&mut hud, 8.0, log_bottom, log_w);
         if !cut {
             hud.panel(px, py, pw, ph, 1.0);
             // Coloured while we lead, as the leaders in the lists above (a party of us alone: white).

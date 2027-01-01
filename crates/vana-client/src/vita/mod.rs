@@ -46,7 +46,9 @@ mod remote;
 mod script;
 mod settings;
 mod setup;
+mod keyboard;
 mod update;
+mod usbkbd;
 mod ships;
 mod spots;
 pub(crate) mod sys;
@@ -314,6 +316,16 @@ pub fn main() {
     sys::clocks_up();
     crate::render::warm_up();
     sys::pad_init();
+    // The USB keyboard plugin (PS TV; vita/usbkbd): shipped in the VPK, loaded unless already there (it stays until
+    // the console restarts). Without it the game runs on the pad alone.
+    match usbkbd::load(c"ux0:app/VANACLI01/usbkbd.skprx") {
+        Ok(()) => log::info!(
+            "usb keyboard: plugin {} running, a keyboard {}",
+            usbkbd::version().map_or("?".into(), |v| format!("{}.{}", v / 10, v % 10)),
+            if usbkbd::seen() { "seen" } else { "not seen yet" }
+        ),
+        Err(e) => log::info!("usb keyboard: plugin not loaded ({:#010x}): the pad only", e as u32),
+    }
     // The remote control (remote.txt): one listener for the lobby and the world in turn.
     let server = remote::Server::start().map(std::rc::Rc::new);
     let result = (|| -> anyhow::Result<()> {

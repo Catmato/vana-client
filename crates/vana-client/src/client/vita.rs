@@ -10,6 +10,7 @@ pub mod chatline;
 pub mod gm;
 pub mod ground;
 #[allow(dead_code)]
+pub mod input;
 pub mod iteminfo;
 // The quest and mission store and its rules (the Vita's Missions / Quests rows).
 pub mod journal;

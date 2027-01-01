@@ -10,6 +10,7 @@ license = "MIT"
 title_id = "VANACLI01"
 title_name = "vana-client"
 vita_make_fself_flags = []
+assets = "vita/static"
 
 [lints.clippy]
 # Long argument lists and nested types are accepted here (functions opted out one by one before).

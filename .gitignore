@@ -2,3 +2,5 @@
 /CLAUDE.md
 __pycache__/
 .idea/
+# The Vita VPK assets folder: vita/build.sh copies the built usbkbd.skprx there
+crates/vana-client/vita/static/

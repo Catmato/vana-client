@@ -35,6 +35,7 @@ fn vita() {
         "SceSysmodule_stub",
         "SceSysmem_stub",
         "SceIme_stub",
+        "SceHid_stub",
         "c",
         "m",
     ];

@@ -104,7 +104,10 @@ accounts only), forced weather and time of day (this client only), volumes and t
 
 Typing: the system keyboard, from the debug menu's "Type a line". Lines starting with `/` are commands (`/say`,
 `/party`, `/tell`, `/ma "Cure" <me>`, emotes...), `!` lines are the server's GM commands, anything else is said.
-A USB keyboard does not type on a PS TV.
+A USB keyboard on a PS TV (a plain wired one, plugged into the console or a hub; the app loads its driver,
+usbkbd, at start): Space or `/` opens the chat line, Enter sends it, Esc closes it, Up / Down go back through the
+lines sent before. W / A / S / D or the numpad move, the arrows or I / J / K / L turn the camera. Retail's other
+keys (targeting, menus, macros) are still to come.
 
 ## Not there yet
 

@@ -2,6 +2,7 @@
 //! 0x103619f0 with its context masks 0x103612e8, and the compact keyboard's virtual pad (FUN_1011fbc0). The tables
 //! come from FFXiMain; Key Assignment rewrites them as FUN_10195590 / FUN_10195940 / FUN_10195910 do.
 
+#[cfg(not(target_os = "vita"))]
 use winit::keyboard::KeyCode;
 
 /// Key function ids 0x00..0xba (0xb7..0xba test a second pad word, inferred: the gamepad).
@@ -336,6 +337,7 @@ impl Input {
         self.assigned = Some(now);
     }
 
+    #[cfg(not(target_os = "vita"))]
     /// A key from the window. `logical` tells NumLock: a numpad digit types a digit only with it on.
     pub fn key(&mut self, code: KeyCode, pressed: bool, logical: &winit::keyboard::Key) {
         let Some(k) = dik(code) else { return };
@@ -343,6 +345,12 @@ impl Input {
             self.numlock = matches!(logical, winit::keyboard::Key::Character(_));
         }
         self.set(k, pressed);
+    }
+
+    /// NumLock's state from a keyboard that reports it (the Vita's USB keyboard).
+    #[cfg(target_os = "vita")]
+    pub fn set_numlock(&mut self, on: bool) {
+        self.numlock = on;
     }
 
     /// A key going down or up by DIK code (the window, and test drives act:down / act:up).
@@ -363,6 +371,7 @@ impl Input {
         self.tapped[k as usize] = true;
     }
 
+    #[cfg(not(target_os = "vita"))]
     /// A drive's egui key event: the key and its modifiers count as tapped this frame.
     pub fn drive_event(&mut self, e: &egui::Event) {
         if let egui::Event::Key { key, pressed: true, modifiers, .. } = e
@@ -696,6 +705,7 @@ impl Input {
     }
 }
 
+#[cfg(not(target_os = "vita"))]
 /// The DirectInput code of a key.
 pub fn dik(code: KeyCode) -> Option<u8> {
     use KeyCode as K;
@@ -810,6 +820,7 @@ pub fn dik(code: KeyCode) -> Option<u8> {
     })
 }
 
+#[cfg(not(target_os = "vita"))]
 /// The DirectInput code of an egui key (test drives; egui does not tell the numpad apart).
 fn egui_dik(key: egui::Key) -> Option<u8> {
     use egui::Key as E;

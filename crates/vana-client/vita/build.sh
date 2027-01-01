@@ -81,6 +81,14 @@ elif [ -z "$VANA_VITAGL_DIR" ]; then
     unset VANA_VITAGL_DIR
 fi
 
+# The USB keyboard plugin (vita/usbkbd, C, CMake + VitaSDK): built each time (a second or two) beside the target
+# dir and copied into vita/static, the VPK's assets folder (Cargo.toml), as ux0:app/VANACLI01/usbkbd.skprx.
+usbkbd_build=$(dirname "$CARGO_TARGET_DIR")/usbkbd-build
+mkdir -p "$usbkbd_build" "$here/static"
+cmake -S "$here/usbkbd" -B "$usbkbd_build" > "$usbkbd_build.log" 2>&1 || { cat "$usbkbd_build.log" >&2; exit 1; }
+make -C "$usbkbd_build" >> "$usbkbd_build.log" 2>&1 || { cat "$usbkbd_build.log" >&2; exit 1; }
+cp "$usbkbd_build/usbkbd.skprx" "$here/static/usbkbd.skprx"
+
 cp "$workspace/Cargo.lock" "$CARGO_TARGET_DIR.Cargo.lock"
 trap 'cp "$CARGO_TARGET_DIR.Cargo.lock" "$workspace/Cargo.lock"' EXIT
 cd "$crate"
