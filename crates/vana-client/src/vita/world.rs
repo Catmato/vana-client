@@ -11736,10 +11736,24 @@ impl World {
             let h = super::chat::LINE_H + 8.0;
             hud.panel(8.0, sh - 8.0 - h, log_w, h, 1.0);
             // The line's mode first (client/chatctrl.rs line_mode: its own prefix, else the chat mode).
-            let (tag, colour) = line_mode(&line.text, &self.chat_prefix);
+            // Coloured as that mode's lines in the log (the log mode client/chatline.rs gives the kind; a tell as
+            // our own tell's echo, mode 4).
+            let (tag, kind) = line_mode(&line.text, &self.chat_prefix);
+            let colour = match (kind, &self.battle) {
+                (None, _) => [0x60, 0x60, 0x60, 0x80],
+                (Some(k), Some(bt)) => {
+                    let mode = if k == 3 {
+                        Some(4)
+                    } else {
+                        crate::client::chatline::chat_line(k, 0, 0, "", "", "", false).map(|(_, m)| m)
+                    };
+                    mode.map_or([0x80; 4], |m| bt.colour_in(m, &self.cfg))
+                }
+                (Some(_), None) => [0x80; 4],
+            };
             let tag = format!("[{tag}] ");
             let tag_w = hud.say_width(&tag);
-            hud.say(&tag, 14.0, sh - 8.0 - h + 4.0, colour);
+            hud.text_bgra(&dat::font::encode_sjis(&tag), 14.0, sh - 8.0 - h + 4.0, colour);
             let shown = format!("{}_", line.text);
             // The end of a long line shows (what is being typed).
             let mut from = 0;
@@ -12223,36 +12237,37 @@ impl World {
 }
 
 /// The typed line's chat mode for its label (client/chatctrl.rs line_mode): a mode prefix of its own, any other
-/// command, or else the chat mode's `prefix`; with a colour near the log's for that mode.
-fn line_mode(line: &str, prefix: &str) -> (String, [u8; 4]) {
-    const MODES: [(&str, &str, [u8; 4]); 14] = [
-        ("/say ", "Say", [255, 255, 255, 255]),
-        ("/s ", "Say", [255, 255, 255, 255]),
-        ("/shout ", "Shout", [255, 160, 120, 255]),
-        ("/sh ", "Shout", [255, 160, 120, 255]),
-        ("/party ", "Party", [120, 220, 255, 255]),
-        ("/p ", "Party", [120, 220, 255, 255]),
-        ("/linkshell ", "Linkshell", [160, 255, 160, 255]),
-        ("/l ", "Linkshell", [160, 255, 160, 255]),
-        ("/linkshell2 ", "Linkshell 2", [160, 255, 160, 255]),
-        ("/l2 ", "Linkshell 2", [160, 255, 160, 255]),
-        ("/yell ", "Yell", [255, 200, 120, 255]),
-        ("/y ", "Yell", [255, 200, 120, 255]),
-        ("/tell ", "Tell", [255, 160, 255, 255]),
-        ("/t ", "Tell", [255, 160, 255, 255]),
+/// command (kind None), or else the chat mode's `prefix`; with the chat kind it sends as (c2s 0x0B5; 3 a tell).
+fn line_mode(line: &str, prefix: &str) -> (String, Option<u8>) {
+    const MODES: [(&str, &str, u8); 14] = [
+        ("/say ", "Say", 0),
+        ("/s ", "Say", 0),
+        ("/shout ", "Shout", 1),
+        ("/sh ", "Shout", 1),
+        ("/party ", "Party", 4),
+        ("/p ", "Party", 4),
+        ("/linkshell ", "Linkshell", 5),
+        ("/l ", "Linkshell", 5),
+        ("/linkshell2 ", "Linkshell 2", 0x1b),
+        ("/l2 ", "Linkshell 2", 0x1b),
+        ("/yell ", "Yell", 0x1a),
+        ("/y ", "Yell", 0x1a),
+        ("/tell ", "Tell", 3),
+        ("/t ", "Tell", 3),
     ];
     let of = |l: &str| MODES.iter().find(|(p, _, _)| l.starts_with(p));
+    let tell = |p: &str, rest: &str| {
+        let to = rest[p.len()..].split(' ').next().unwrap_or("").trim();
+        if to.is_empty() { "Tell".to_string() } else { format!("Tell {to}") }
+    };
     match of(line) {
-        Some(&(p, name, c)) if name == "Tell" => {
-            let to = line[p.len()..].split(' ').next().unwrap_or("");
-            (if to.is_empty() { name.to_string() } else { format!("Tell {to}") }, c)
-        }
-        Some(&(_, name, c)) => (name.to_string(), c),
-        None if line.starts_with('/') => ("Command".to_string(), [200, 200, 200, 255]),
+        Some(&(p, "Tell", k)) => (tell(p, line), Some(k)),
+        Some(&(_, name, k)) => (name.to_string(), Some(k)),
+        None if line.starts_with('/') => ("Command".to_string(), None),
         None => match of(prefix) {
-            Some(&(p, "Tell", c)) => (format!("Tell {}", prefix[p.len()..].trim()), c),
-            Some(&(_, name, c)) => (name.to_string(), c),
-            None => ("Say".to_string(), [255, 255, 255, 255]),
+            Some(&(p, "Tell", k)) => (tell(p, prefix), Some(k)),
+            Some(&(_, name, k)) => (name.to_string(), Some(k)),
+            None => ("Say".to_string(), Some(0)),
         },
     }
 }
