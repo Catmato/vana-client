@@ -37,6 +37,8 @@ use Row::*;
 const ON_OFF_0: &[(&str, u32)] = &[("On", 0), ("Off", 1)];
 const ON_OFF_1: &[(&str, u32)] = &[("On", 1), ("Off", 0)];
 const INVERT: &[(&str, u32)] = &[("Normal", 0), ("Inverted", 1)];
+/// The third-person camera's up / down reads the other way round: retail's default 1 is "Normal" (user's check).
+const INVERT_UD: &[(&str, u32)] = &[("Inverted", 0), ("Normal", 1)];
 const NO_MOUSE: On = NoFit("no mouse on the Vita");
 const PICTURE: On = NoFit("the system sets the picture");
 
@@ -114,7 +116,7 @@ pub const PAGES: &[(&str, &[Row])] = &[
             Choice("Mouse control", 0x90, &[("Type 1", 0), ("Type 2", 1)], NO_MOUSE),
             Choice("Screen edge panning", 0x8f, &[("Off", 0), ("On", 1)], NO_MOUSE),
             Choice("Chase camera", 0x91, &[("Off", 0), ("On", 1)], Later),
-            Choice("Camera up / down", 0x8c, INVERT, Vita),
+            Choice("Camera up / down", 0x8c, INVERT_UD, Vita),
             Choice("Camera left / right", 0x8b, INVERT, Vita),
             Choice("First-person up / down", 0x8e, INVERT, Vita),
             Choice("First-person left / right", 0x8d, INVERT, Vita),

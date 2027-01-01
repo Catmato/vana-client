@@ -3021,6 +3021,8 @@ pub fn run(
         settings_dirty: false,
         gamecfg: super::gamecfg_store::load(),
         cfg_dirty: false,
+        chat_prefix: "/say ".into(),
+        chat_prev: "/say ".into(),
         tell_sound: true,
         emote_motion: false,
         muted: (false, false),
@@ -3602,6 +3604,10 @@ struct World {
     /// Retail's saved options (vita/gamecfg_store.rs) and whether World.cfg changed since the last save.
     gamecfg: crate::gamecfg::GameConfig,
     cfg_dirty: bool,
+    /// The chat mode's prefix for a line typed without one (client/textcmd.rs set_chat_mode: "/say ", "/party ",
+    /// "/tell Name "...), set by /chatmode; a shout goes back to `chat_prev` after one line (FUN_101adb80).
+    chat_prefix: String,
+    chat_prev: String,
     /// Config > Sound: a received tell plays its tone (retail's config 0x47).
     tell_sound: bool,
     /// Music and sound effects muted (volumes kept).
@@ -6887,8 +6893,12 @@ impl World {
             return;
         }
         let Some(cmd) = line.strip_prefix('/') else {
-            self.say(0, line);
-            return;
+            // A line without a command goes out in the chat mode (client/textcmd.rs: chat_prefix + line).
+            let moded = format!("{}{line}", self.chat_prefix);
+            if self.chat_prefix == "/shout " {
+                self.chat_prefix = self.chat_prev.clone();
+            }
+            return self.send_line_rest(&moded);
         };
         let (verb, rest) = cmd.split_once(' ').map_or((cmd, ""), |(v, r)| (v, r.trim()));
         match verb.to_ascii_lowercase().as_str() {
@@ -6897,6 +6907,7 @@ impl World {
             "sh" | "shout" => self.say(1, rest),
             "p" | "party" => self.say(4, rest),
             "l" | "linkshell" => self.say(5, rest),
+            "l2" | "linkshell2" => self.say(0x1b, rest),
             "y" | "yell" => self.say(0x1a, rest),
             "t" | "tell" => match rest.split_once(' ') {
                 Some((to, text)) if !text.trim().is_empty() => {
@@ -6905,6 +6916,7 @@ impl World {
                 }
                 _ => self.print("/tell <name> <message>", grey),
             },
+            "chatmode" => self.chat_mode(rest),
             "heal" => {
                 let _ = self.net.commands.send(NetCommand::Heal(0));
             }
@@ -6928,7 +6940,7 @@ impl World {
             v if self.emotes.contains_key(v) => self.emote(self.emotes[v], rest),
             _ => self.print(
                 &format!(
-                    "/{verb}: not known here (/say /shout /party /linkshell /yell /tell /heal /attack /check /ma /ja /ws /pet /dismount /logout, emotes)"
+                    "/{verb}: not known here (/say /shout /party /linkshell /linkshell2 /yell /tell /chatmode /heal /attack /check /ma /ja /ws /pet /dismount /logout, emotes)"
                 ),
                 grey,
             ),
@@ -6991,6 +7003,31 @@ impl World {
         log::info!("emote {number} (mode {mode}, param {param}) at {target:#x}");
         let body = crate::client::wire::emote_body(target, index, number, mode, param);
         let _ = self.net.commands.send(NetCommand::Packet { id: 0x05D, body });
+    }
+
+    /// /chatmode (client/textcmd.rs chat_mode, the modes the Vita can send): no word prints the mode; say,
+    /// shout, party, linkshell, yell, or tell with a name set it. Shout is for one line (set_chat_mode keeps the mode
+    /// before it).
+    fn chat_mode(&mut self, rest: &str) {
+        let mut words = rest.split_whitespace();
+        let prefix = match words.next().map(str::to_ascii_lowercase).as_deref() {
+            None => return self.print(&format!("(chatmode : {})", self.chat_prefix), [0x80, 0x80, 0x80, 0x80]),
+            Some("say" | "s") => "/say ".to_string(),
+            Some("shout" | "sh") => "/shout ".to_string(),
+            Some("party" | "p") => "/party ".to_string(),
+            Some("linkshell" | "l") => "/linkshell ".to_string(),
+            Some("linkshell2" | "l2") => "/linkshell2 ".to_string(),
+            Some("yell" | "y") => "/yell ".to_string(),
+            Some("tell" | "t") => match words.next() {
+                Some(name) => format!("/tell {name} "),
+                None => return self.print("/chatmode tell <name>", [0x80, 0x80, 0x80, 0x80]),
+            },
+            Some(w) => return self.print(&format!("/chatmode {w}: not on the Vita"), [0x80, 0x80, 0x80, 0x80]),
+        };
+        if self.chat_prefix != "/shout " {
+            self.chat_prev = self.chat_prefix.clone();
+        }
+        self.chat_prefix = prefix;
     }
 
     /// c2s 0x0B5 of `kind`, echoed to our log as the server does not send our own lines back.
@@ -8951,9 +8988,8 @@ impl World {
         self.journal_update();
         self.synth_update();
         self.sort_tick();
-        let on_config = self.menu.as_ref().is_some_and(|m| {
-            matches!(m.page, Page::ConfigGraphics | Page::ConfigUi | Page::ConfigSound | Page::Debug | Page::Retail(_))
-        });
+        let on_config =
+            self.menu.as_ref().is_some_and(|m| matches!(m.page, Page::ConfigVita | Page::Debug | Page::Retail(_)));
         if self.settings_dirty && !on_config {
             self.save_settings();
         }
@@ -11585,13 +11621,18 @@ impl World {
         if let Some(line) = &self.keyboard.line {
             let h = super::chat::LINE_H + 8.0;
             hud.panel(8.0, sh - 8.0 - h, log_w, h, 1.0);
+            // The line's mode first (client/chatctrl.rs line_mode: its own prefix, else the chat mode).
+            let (tag, colour) = line_mode(&line.text, &self.chat_prefix);
+            let tag = format!("[{tag}] ");
+            let tag_w = hud.say_width(&tag);
+            hud.say(&tag, 14.0, sh - 8.0 - h + 4.0, colour);
             let shown = format!("{}_", line.text);
             // The end of a long line shows (what is being typed).
             let mut from = 0;
-            while from < shown.len() && hud.say_width(&shown[from..]) > log_w - 12.0 {
+            while from < shown.len() && hud.say_width(&shown[from..]) > log_w - 12.0 - tag_w {
                 from += shown[from..].chars().next().map_or(1, char::len_utf8);
             }
-            hud.say(&shown[from..], 14.0, sh - 8.0 - h + 4.0, WHITE);
+            hud.say(&shown[from..], 14.0 + tag_w, sh - 8.0 - h + 4.0, WHITE);
             log_bottom -= h + 4.0;
         }
         self.log.draw(&mut hud, 8.0, log_bottom, log_w);
@@ -12040,5 +12081,40 @@ impl World {
         self.input_parts = Default::default();
         self.zone_parts = Default::default();
         self.pose_skipped = 0;
+    }
+}
+
+/// The typed line's chat mode for its label (client/chatctrl.rs line_mode): a mode prefix of its own, any other
+/// command, or else the chat mode's `prefix`; with a colour near the log's for that mode.
+fn line_mode(line: &str, prefix: &str) -> (String, [u8; 4]) {
+    const MODES: [(&str, &str, [u8; 4]); 14] = [
+        ("/say ", "Say", [255, 255, 255, 255]),
+        ("/s ", "Say", [255, 255, 255, 255]),
+        ("/shout ", "Shout", [255, 160, 120, 255]),
+        ("/sh ", "Shout", [255, 160, 120, 255]),
+        ("/party ", "Party", [120, 220, 255, 255]),
+        ("/p ", "Party", [120, 220, 255, 255]),
+        ("/linkshell ", "Linkshell", [160, 255, 160, 255]),
+        ("/l ", "Linkshell", [160, 255, 160, 255]),
+        ("/linkshell2 ", "Linkshell 2", [160, 255, 160, 255]),
+        ("/l2 ", "Linkshell 2", [160, 255, 160, 255]),
+        ("/yell ", "Yell", [255, 200, 120, 255]),
+        ("/y ", "Yell", [255, 200, 120, 255]),
+        ("/tell ", "Tell", [255, 160, 255, 255]),
+        ("/t ", "Tell", [255, 160, 255, 255]),
+    ];
+    let of = |l: &str| MODES.iter().find(|(p, _, _)| l.starts_with(p));
+    match of(line) {
+        Some(&(p, name, c)) if name == "Tell" => {
+            let to = line[p.len()..].split(' ').next().unwrap_or("");
+            (if to.is_empty() { name.to_string() } else { format!("Tell {to}") }, c)
+        }
+        Some(&(_, name, c)) => (name.to_string(), c),
+        None if line.starts_with('/') => ("Command".to_string(), [200, 200, 200, 255]),
+        None => match of(prefix) {
+            Some(&(p, "Tell", c)) => (format!("Tell {}", prefix[p.len()..].trim()), c),
+            Some(&(_, name, c)) => (name.to_string(), c),
+            None => ("Say".to_string(), [255, 255, 255, 255]),
+        },
     }
 }

@@ -21,6 +21,8 @@ pub struct Keyboard {
     seen: bool,
     /// Walking (key function 0x45), toggled.
     pub walk: bool,
+    /// Left / right Shift held (usages 0xE1 / 0xE5): Shift + arrows turn the camera, not a menu's cursor.
+    shift: [bool; 2],
 }
 
 /// A target key (FUN_101587f0's F-keys: client/mod.rs's target keys).
@@ -70,7 +72,15 @@ impl Keyboard {
     pub fn new(ffximain: &[u8]) -> Keyboard {
         let mut input = Input::default();
         input.load(ffximain);
-        Keyboard { kb: usbkbd::Keyboard::default(), clock: Instant::now(), input, line: None, seen: false, walk: false }
+        Keyboard {
+            kb: usbkbd::Keyboard::default(),
+            clock: Instant::now(),
+            input,
+            line: None,
+            seen: false,
+            walk: false,
+            shift: [false; 2],
+        }
     }
 
     /// Once a frame: the keyboard's events, then retail's key state for the frame. `history`: the lines sent, newest
@@ -92,6 +102,11 @@ impl Keyboard {
                 log::info!("usb keyboard: first key");
             }
             self.input.set_numlock(e.locks & usbkbd::NUM_LOCK != 0);
+            match e.usage {
+                0xE1 => self.shift[0] = e.down,
+                0xE5 => self.shift[1] = e.down,
+                _ => {}
+            }
             if let Some(line) = &mut self.line {
                 // Modifiers still reach the key layer (their releases too).
                 if (0xE0..=0xE7).contains(&e.usage)
@@ -129,16 +144,21 @@ impl Keyboard {
                 }
                 continue;
             }
-            // Space or '/' (not the numpad's, not with Ctrl / Alt) opens the chat line; '/' is typed into it.
+            // Space or '/' (not the numpad's, not with Ctrl / Alt) opens the chat line; '/' is typed into it. On the
+            // Full keyboard (config 0x42 = 0) a letter, main-row digit or punctuation key opens it too and is typed
+            // (client/mod.rs: FUN_101aa930 / FUN_101ac1b0, typed_key).
+            let typed = game.get(0x42) == 0 && matches!(e.usage, 0x04..=0x27 | 0x2D..=0x38 | 0x64) && e.text.is_some();
             let opens = e.down
                 && !e.repeat
                 && can_open
                 && e.mods & (usbkbd::CTRL | usbkbd::ALT) == 0
-                && matches!(e.usage, 0x2C | 0x38);
+                && (matches!(e.usage, 0x2C | 0x38) || typed);
             if opens {
                 let mut line = Line::default();
                 if e.usage == 0x38 {
                     line.text.push('/');
+                } else if let Some(c) = e.text.filter(|_| typed) {
+                    line.text.push(c);
                 }
                 self.line = Some(line);
                 // The keys held for the game let go: the character would walk on.
@@ -177,10 +197,14 @@ impl Keyboard {
         }
         let i = &mut self.input;
         let hold = |id: usize, b: u32, i: &mut Input| if i.test(id, mode::HELD) { b } else { 0 };
-        if window {
+        // Shift + arrows turn the camera in a window (Input::axis); the cursor leaves them alone.
+        let arrows = !(self.shift[0] || self.shift[1]);
+        if window && arrows {
             for (id, b) in [(0x00, button::UP), (0x01, button::DOWN), (0x02, button::RIGHT), (0x03, button::LEFT)] {
                 a.buttons |= hold(id, b, i);
             }
+        }
+        if window {
             a.buttons |= hold(0x0e, button::CROSS, i);
             a.buttons |= hold(0x0f, button::CIRCLE, i);
         } else {
