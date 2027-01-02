@@ -36,18 +36,28 @@ to NPCs and enter towns' interiors, with music, sound and most effects.
      remembered for next time.
 
    The files are unpacked straight onto the memory card as they arrive; nothing is kept but the game. Expect
-   **several hours**: storage speed is the limit (about 1 MB/s on a PS TV with USB storage). CIRCLE stops the
-   install; starting the app again offers to resume where it stopped. The client keeps the console awake while
-   it installs.
+   **several hours**: storage speed is the limit (a full install took about 3.6 hours on a PS TV with a USB
+   stick). CIRCLE stops the install; starting the app again offers to resume where it stopped. The client keeps
+   the console awake while it installs, and checks every file it wrote before it finishes.
 
    Already have the files? Copy the whole `FINAL FANTASY XI` folder from a PC install to
    `ux0:data/vana-client/FINAL FANTASY XI` instead (VitaShell's FTP server or USB; ~14 GB). The client looks for
    `ux0:data/vana-client/FINAL FANTASY XI/VTABLE.DAT` and skips the install screen when it is there.
 4. **Update the game.** On the login screen, pick **Update**. It checks the game's files and the PlayOnline
-   Viewer's against Square Enix's patch servers, lists what is behind, and **Update now** fetches it. The first
-   check after an install reads every file once (about 70 minutes on a PS TV); later checks only look at files
-   newer than the version last applied. CIRCLE stops a check. A stopped or failed update keeps the files it
-   already fetched, and the next one carries on from there.
+   Viewer's against Square Enix's patch servers, lists what is behind, and **Update now** fetches it. The screen
+   shows how many files it has checked and the one it is reading.
+   - After the client's own install the check is quick (well under a minute): the install recorded every file's
+     signature, so only files changed since then are read. A game copied from a PC has no such record, so its
+     first check reads every file once (about 65 minutes on a PS TV with a USB stick). Later checks only look at
+     what changed since the version last applied.
+   - **Check Files** reads every file again, whatever was recorded: use it if the memory card may be damaged or
+     you changed files by hand.
+   - Fetching is slow: Square Enix's patch servers send roughly 80 KB/s to the console. A fresh install's first
+     update (about 520 MB of game files and 274 MB of PlayOnline Viewer files) took about 3 hours on a PS TV.
+     The Viewer's files are only needed for a PlayOnline log-in, not for an LSB server.
+   - CIRCLE stops a check. A stopped or failed update keeps the files it already fetched, and the next one
+     carries on from there. A connection that fails is tried again three times (after 5, 15 and 30 s) before
+     the update stops with an error.
 5. **Log in.** Fill in the server's address, your account and password (CROSS on a field opens the keyboard; LEFT
    / RIGHT on Server and Account go through those used before), then **Log in** (START logs in from anywhere on the
    form). **Create account** makes a new account on the server with those details. "Remember password" keeps the
