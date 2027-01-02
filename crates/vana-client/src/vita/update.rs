@@ -65,8 +65,8 @@ enum Screen {
     Failed(String),
 }
 
-/// The choice that reads every file again (a card suspected of damage, files changed by hand).
-const CHECK_ALL: &str = "Check every file";
+/// The choice that reads every file again (a card suspected of damage, files changed by hand); retail's name.
+const CHECK_ALL: &str = "Check Files";
 
 fn check(game: PathBuf, p: Arc<Progress>) -> (Part, Part) {
     let part = |r: Result<Option<patch::ServerVersion>>, plan: &dyn Fn(patch::ServerVersion) -> Result<Plan>| match r {
@@ -184,7 +184,7 @@ pub fn run(game: &Path, remote: Option<&Rc<super::remote::Server>>) -> Result<bo
     let mut hud = Hud::new(super::setup::builtin_font())?;
     let progress = Arc::new(Progress::default());
     let started = Instant::now();
-    // `all`: "Check every file" (patch::READ_ALL: no applied version, no install record).
+    // `all`: "Check Files" (patch::READ_ALL: no applied version, no install record).
     let start = |all: bool| -> Result<Screen> {
         let (tx, rx) = channel();
         let (g, p) = (game.to_path_buf(), progress.clone());

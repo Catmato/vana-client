@@ -67,7 +67,7 @@ pub static STOP_CHECK: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 /// A check in progress, for a progress line (the Vita's update screen reads it): manifest files checked, how many
 /// the manifest lists, and the one being read last.
 /// Set for a check that reads every file: no applied version asked with, no install record trusted (the Vita's
-/// "Check every file").
+/// "Check Files").
 pub static READ_ALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// The installer's record of what it wrote (not retail): each file's signature, so the first check after an install
