@@ -239,9 +239,8 @@ pub enum Item {
     SortType(u8),
     /// Opens the keyboard.
     Type,
-    /// Config > Mouse/Cam.: the stick camera's (up / down when true, else left / right) sense to change to
-    /// (true: Inverted).
-    StickCam(bool, bool),
+    /// Config > Mouse/Cam.: a stick camera sense (menu::STICK index) to change to (true: Inverted).
+    StickCam(u8, bool),
     /// Config > Sound: the /tell notification sound on / off.
     TellSound(bool),
     /// Emotes: the Motion box (motion only).
@@ -473,22 +472,44 @@ pub fn sort_rows(_: &Ctx, v: &mut Vec<(String, Item)>) {
     v.push((format!("Sort type: {}", SORT_TYPE_NAMES[ty as usize % 2]), Item::SortType((ty + 1) % 2)));
 }
 
-/// Config "Auto-sort" (retail 0x9a): the inventory sorts itself when it fills a slot (vita/itemsort.rs). Off by
-/// default.
-/// The third-person stick camera's senses (settings.txt; world.rs turn_camera): up / down Inverted (the default:
-/// up raises the view, vita.txt's invert_y 1) and left / right Normal.
-pub static STICK_UD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-pub static STICK_LR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The right stick's camera senses (settings.txt; world.rs turn_camera), true = Inverted: [third-person up / down,
+/// left / right, first-person up / down, left / right]. Defaults: up / down Inverted (up raises the view, vita.txt's
+/// invert_y 1), left / right Normal (user, 2027-01-02: the stick's behaviour before it had rows of its own).
+pub static STICK: [std::sync::atomic::AtomicBool; 4] = [
+    std::sync::atomic::AtomicBool::new(true),
+    std::sync::atomic::AtomicBool::new(false),
+    std::sync::atomic::AtomicBool::new(true),
+    std::sync::atomic::AtomicBool::new(false),
+];
+pub const STICK_ROWS: [&str; 4] = [
+    "Stick camera up / down",
+    "Stick camera left / right",
+    "Stick first-person up / down",
+    "Stick first-person left / right",
+];
 
-/// Config > Mouse/Cam.: the right stick's third-person camera rows (retail's pair above them is the keyboard's).
-pub fn stick_cam_rows(_: &Ctx, v: &mut Vec<(String, Item)>) {
-    let name = |inv: bool| if inv { "Inverted" } else { "Normal" };
-    let ud = STICK_UD.load(std::sync::atomic::Ordering::Relaxed);
-    let lr = STICK_LR.load(std::sync::atomic::Ordering::Relaxed);
-    v.push((format!("Stick camera up / down: {}", name(ud)), Item::StickCam(true, !ud)));
-    v.push((format!("Stick camera left / right: {}", name(lr)), Item::StickCam(false, !lr)));
+/// Config > Mouse/Cam.: the right stick's rows for third person (`first` false) or first person (retail's pair
+/// above each is the keyboard's).
+fn stick_rows(first: bool, v: &mut Vec<(String, Item)>) {
+    for i in if first { 2..4 } else { 0..2 } {
+        let inv = STICK[i].load(std::sync::atomic::Ordering::Relaxed);
+        v.push((
+            format!("{}: {}", STICK_ROWS[i], if inv { "Inverted" } else { "Normal" }),
+            Item::StickCam(i as u8, !inv),
+        ));
+    }
 }
 
+pub fn stick_cam_rows(_: &Ctx, v: &mut Vec<(String, Item)>) {
+    stick_rows(false, v)
+}
+
+pub fn stick_fp_rows(_: &Ctx, v: &mut Vec<(String, Item)>) {
+    stick_rows(true, v)
+}
+
+/// Config "Auto-sort" (retail 0x9a): the inventory sorts itself when it fills a slot (vita/itemsort.rs). Off by
+/// default.
 pub static AUTO_SORT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Config "Sort type" (retail 0xca): 0 by category (the item record's key, then id), 1 identical items together.
 pub static SORT_TYPE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);

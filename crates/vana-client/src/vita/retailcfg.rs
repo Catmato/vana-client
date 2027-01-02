@@ -120,8 +120,9 @@ pub const PAGES: &[(&str, &[Row])] = &[
             Choice("Keyboard camera up / down", 0x8c, INVERT_UD, Vita),
             Choice("Keyboard camera left / right", 0x8b, INVERT, Vita),
             Own(super::menu::stick_cam_rows),
-            Choice("First-person up / down", 0x8e, INVERT, Vita),
-            Choice("First-person left / right", 0x8d, INVERT, Vita),
+            Choice("Keyboard first-person up / down", 0x8e, INVERT, Vita),
+            Choice("Keyboard first-person left / right", 0x8d, INVERT, Vita),
+            Own(super::menu::stick_fp_rows),
         ],
     ),
     (

@@ -3052,7 +3052,9 @@ pub fn run(
         item_view: Default::default(),
     };
     // The Config menu's settings from settings.txt (vita/settings.rs; made with these defaults when missing).
-    super::menu::STICK_UD.store(w.invert_y, std::sync::atomic::Ordering::Relaxed);
+    for i in [0, 2] {
+        super::menu::STICK[i].store(w.invert_y, std::sync::atomic::Ordering::Relaxed);
+    }
     let (kept, notes) = super::settings::at_start(w.settings());
     w.apply_settings(&kept);
     for n in notes {
@@ -5774,13 +5776,11 @@ impl World {
             Item::Time(h) => {
                 self.set_time(h);
             }
-            Item::StickCam(ud, inverted) => {
+            Item::StickCam(i, inverted) => {
+                let i = (i as usize).min(3);
                 self.settings_dirty = true;
-                let s = if ud { &super::menu::STICK_UD } else { &super::menu::STICK_LR };
-                s.store(inverted, std::sync::atomic::Ordering::Relaxed);
-                let (axis, sense) =
-                    (if ud { "up / down" } else { "left / right" }, if inverted { "inverted" } else { "normal" });
-                log::info!("stick camera {axis} {sense}");
+                super::menu::STICK[i].store(inverted, std::sync::atomic::Ordering::Relaxed);
+                log::info!("{}: {}", super::menu::STICK_ROWS[i], if inverted { "inverted" } else { "normal" });
             }
             Item::TellSound(on) => {
                 self.settings_dirty = true;
@@ -5892,8 +5892,7 @@ impl World {
             tell_sound: self.tell_sound,
             auto_sort: super::menu::AUTO_SORT.load(Relaxed),
             sort_type: super::menu::SORT_TYPE.load(Relaxed),
-            stick_ud_inverted: super::menu::STICK_UD.load(Relaxed),
-            stick_lr_inverted: super::menu::STICK_LR.load(Relaxed),
+            stick: std::array::from_fn(|i| super::menu::STICK[i].load(Relaxed)),
         }
     }
 
@@ -5909,8 +5908,9 @@ impl World {
         self.tell_sound = s.tell_sound;
         super::menu::AUTO_SORT.store(s.auto_sort, Relaxed);
         super::menu::SORT_TYPE.store(s.sort_type % 2, Relaxed);
-        super::menu::STICK_UD.store(s.stick_ud_inverted, Relaxed);
-        super::menu::STICK_LR.store(s.stick_lr_inverted, Relaxed);
+        for (a, &v) in super::menu::STICK.iter().zip(&s.stick) {
+            a.store(v, Relaxed);
+        }
         self.volumes_out();
     }
 
@@ -5961,15 +5961,11 @@ impl World {
         }
     }
 
-    /// Our name known (the zone-in): retail's options for this character. A character with none saved yet starts
-    /// with the first-person up / down from vita.txt's invert_y (retail's defaults are invert_y 1; the third-person
-    /// stick's is settings.txt's, whose default follows invert_y too).
+    /// Our name known (the zone-in): retail's options for this character (the stick's camera senses are
+    /// settings.txt's, their up / down defaults from vita.txt's invert_y).
     fn load_cfg(&mut self, name: &str) {
         let first = !self.gamecfg.characters.contains_key(name);
         self.cfg = self.gamecfg.for_character(Some(name));
-        if first && !self.invert_y {
-            self.cfg.set(0x8e, 1);
-        }
         log::info!("retail config for this character{}", if first { ": none saved yet, defaults" } else { "" });
     }
 
@@ -8219,16 +8215,16 @@ impl World {
     fn turn_camera(&mut self, pad: &Pad, dt: f32) {
         // Config > Mouse/Cam. (retail 0x8b / 0x8c third person, 0x8d / 0x8e first person): a value other than
         // retail's default turns that axis round from the Vita's own sense (right turns right, up lowers the camera).
-        // In third person retail's pair is the keyboard's; the stick has its own (menu::STICK_UD / STICK_LR, user,
-        // 2027-01-02: the two felt opposite under one label), Inverted up / down and Normal left / right being the
-        // Vita's own sense.
+        // Retail's pairs are the keyboard's; the stick has its own (menu::STICK, user, 2027-01-02: the two felt
+        // opposite under one label), Inverted up / down and Normal left / right being the Vita's own sense.
         let (ix, iy) = if self.first_person { (0x8d, 0x8e) } else { (0x8b, 0x8c) };
         let flip = |id: u16| self.cfg.get(id) != crate::gamecfg::def(id).map_or(0, |d| d.default);
-        let (fx, fy) = if self.first_person || pad.right_keys {
+        let (fx, fy) = if pad.right_keys {
             (flip(ix), flip(iy))
         } else {
             use std::sync::atomic::Ordering::Relaxed;
-            (super::menu::STICK_LR.load(Relaxed), !super::menu::STICK_UD.load(Relaxed))
+            let k = if self.first_person { 2 } else { 0 };
+            (super::menu::STICK[k + 1].load(Relaxed), !super::menu::STICK[k].load(Relaxed))
         };
         let x = if fx { -pad.right[0] } else { pad.right[0] };
         let y = if fy { pad.right[1] } else { -pad.right[1] };

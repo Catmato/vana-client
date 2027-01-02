@@ -28,9 +28,8 @@ pub struct Settings {
     /// Items: Auto-sort, Sort type (menu::SORT_TYPE_NAMES index).
     pub auto_sort: bool,
     pub sort_type: u8,
-    /// The third-person stick camera (Config > Mouse/Cam.): up / down, left / right Inverted.
-    pub stick_ud_inverted: bool,
-    pub stick_lr_inverted: bool,
+    /// The stick camera (Config > Mouse/Cam.), menu::STICK's order: Inverted.
+    pub stick: [bool; 4],
 }
 
 fn path(name: &str) -> PathBuf {
@@ -46,6 +45,9 @@ const SCENE: [(&str, u32); 7] =
     [("100", 100), ("85", 85), ("75", 75), ("67", 67), ("50", 50), ("auto67", 1067), ("auto50", 1050)];
 const ICONS: [&str; 4] = ["retail", "debuffs-first", "debuffs-only", "off"];
 const SORTS: [&str; 2] = ["category", "same-items"];
+
+const STICK_KEYS: [&str; 4] =
+    ["stick_camera_up_down", "stick_camera_left_right", "stick_first_person_up_down", "stick_first_person_left_right"];
 
 fn sense(inverted: bool) -> &'static str {
     if inverted { "inverted" } else { "normal" }
@@ -79,10 +81,12 @@ impl Settings {
              # Party member icons: retail, debuffs-first, debuffs-only, off\n\
              party_member_icons = {}\n\
              \n\
-             # -- Camera (the right stick, third person; the keyboard's are in gamecfg.json) --\n\
-             # Stick camera up / down and left / right: normal, inverted\n\
+             # -- Camera (the right stick; the keyboard's are in gamecfg.json) --\n\
+             # Stick camera up / down and left / right, third person then first person: normal, inverted\n\
              stick_camera_up_down = {}\n\
              stick_camera_left_right = {}\n\
+             stick_first_person_up_down = {}\n\
+             stick_first_person_left_right = {}\n\
              \n\
              # -- Items --\n\
              # Auto-sort (the inventory sorts itself when it fills a slot): on, off\n\
@@ -105,8 +109,10 @@ impl Settings {
             on_off(self.near_layer),
             on_off(self.damage_numbers),
             ICONS[self.party_icons as usize % ICONS.len()],
-            sense(self.stick_ud_inverted),
-            sense(self.stick_lr_inverted),
+            sense(self.stick[0]),
+            sense(self.stick[1]),
+            sense(self.stick[2]),
+            sense(self.stick[3]),
             on_off(self.auto_sort),
             SORTS[self.sort_type as usize % SORTS.len()],
             self.music.min(100),
@@ -143,6 +149,14 @@ impl Settings {
                 "off" => Some(false),
                 _ => None,
             };
+            if let Some(i) = STICK_KEYS.iter().position(|k| *k == name) {
+                s.stick[i] = match value.as_str() {
+                    "inverted" => true,
+                    "normal" => false,
+                    _ => return Err(bad()),
+                };
+                continue;
+            }
             match name {
                 "weather_effects" => {
                     s.weather_fx = WEATHER.iter().position(|w| *w == value).ok_or_else(bad)? as u8;
@@ -155,14 +169,6 @@ impl Settings {
                 "auto_sort" => s.auto_sort = flag(&value).ok_or_else(bad)?,
                 "sort_type" => s.sort_type = SORTS.iter().position(|w| *w == value).ok_or_else(bad)? as u8,
                 "tell_notification_sound" => s.tell_sound = flag(&value).ok_or_else(bad)?,
-                "stick_camera_up_down" | "stick_camera_left_right" => {
-                    let inv = match value.as_str() {
-                        "inverted" => true,
-                        "normal" => false,
-                        _ => return Err(bad()),
-                    };
-                    if name == "stick_camera_up_down" { s.stick_ud_inverted = inv } else { s.stick_lr_inverted = inv }
-                }
                 "music_muted" => s.music_muted = flag(&value).ok_or_else(bad)?,
                 "sound_effects_muted" => s.effects_muted = flag(&value).ok_or_else(bad)?,
                 "party_member_icons" => {
@@ -265,8 +271,7 @@ mod tests {
             effects_muted: false,
             auto_sort: false,
             sort_type: 0,
-            stick_ud_inverted: true,
-            stick_lr_inverted: false,
+            stick: [true, false, true, false],
         }
     }
 
@@ -285,8 +290,7 @@ mod tests {
             effects_muted: false,
             auto_sort: true,
             sort_type: 1,
-            stick_ud_inverted: false,
-            stick_lr_inverted: true,
+            stick: [false, true, true, false],
         };
         assert_eq!(Settings::parse(&s.text(), d()), Ok(s));
     }
