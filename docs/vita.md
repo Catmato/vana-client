@@ -85,7 +85,7 @@ All in `ux0:data/vana-client/`:
   | `far` | 200 | Draw distance limit |
   | `fov` | 50 | Field of view, degrees |
   | `vsync` | 1 | 0 lets the frame rate run unsynced |
-  | `invert_y` | 1 | Right stick up looks up (0: the opposite) |
+  | `invert_y` | 1 | The stick camera's up / down until set in Config > Mouse/Cam.: 1 Inverted (stick up looks down), 0 Normal |
 
 - `config.json`: the desktop client's config file, for other server ports or another client version string (its
   server ports and version are read from there). The client keeps its own logins in it too.
@@ -95,7 +95,7 @@ All in `ux0:data/vana-client/`:
 | Button | What it does |
 |---|---|
 | Left stick | Move (pushed far: run) |
-| Right stick | Camera |
+| Right stick | Camera (Config > Mouse/Cam.: the stick's and the keyboard's up / down and left / right are set apart) |
 | D-pad up / down | Zoom |
 | D-pad right / left | Next / previous target (scroll the large chat log while it is open) |
 | CROSS | Talk to an NPC or door; otherwise the action menu (attack, magic, abilities, weapon skills) |
