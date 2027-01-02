@@ -10,8 +10,9 @@
 //!
 //! `vita.txt`, `key=value` lines: `host`, `user`, `password` (kept in plain text: delete the file when done),
 //! `character` (default the first), `auth_port` (default 54231), `far` (draw distance, default 200), `fov` (degrees,
-//! default 50), `vsync` (1 default), `invert_y` (the right stick's up / down, 1 default: up lowers the camera). Without a password there, `login.txt` (the PoC's LOGIN.TXT: host, user and
-//! password lines) gives the login.
+//! default 50), `vsync` (1 default), `invert_y` (the stick camera's up / down until Config sets it: 1
+//! Inverted, the default). Without a password there, an old `login.txt` (host, user and password lines) still gives
+//! the login; the login form's "Remember password" is the way now.
 //!
 //! Pad: left stick moves (pushed past 90% runs, else walks), right stick turns the camera, D-pad up / down zooms
 //! (not while a menu has it), D-pad right / left pick the next / previous target, CIRCLE drops it, CROSS talks to an
@@ -126,7 +127,7 @@ impl Settings {
             }
         }
         if s.password.is_empty() {
-            log::warn!("no password: put password=... in vita.txt, or the PoC's LOGIN.TXT here as login.txt");
+            log::info!("no saved password: the login form asks for it (\"Remember password\" keeps it, sealed)");
         }
         s
     }
