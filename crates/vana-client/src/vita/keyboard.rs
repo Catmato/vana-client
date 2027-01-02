@@ -246,14 +246,17 @@ impl Keyboard {
 
     /// Movement (left) and camera (right) from the keys, where the pad's sticks are idle: numpad / arrows and the
     /// compact keyboard's W / A / S / D and I / J / K / L (Input::axis, down and right positive as the sticks).
-    pub fn sticks(&mut self, left: &mut [f32; 2], right: &mut [f32; 2]) {
+    /// True when the camera's came from the keys.
+    pub fn sticks(&mut self, left: &mut [f32; 2], right: &mut [f32; 2]) -> bool {
         let idle = |s: &[f32; 2]| s[0] == 0.0 && s[1] == 0.0;
         if idle(left) {
             *left = [self.input.axis(4), self.input.axis(5)];
         }
         if idle(right) {
             *right = [self.input.axis(6), self.input.axis(7)];
+            return !idle(right);
         }
+        false
     }
 }
 

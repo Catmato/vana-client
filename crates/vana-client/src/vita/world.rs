@@ -3052,6 +3052,7 @@ pub fn run(
         item_view: Default::default(),
     };
     // The Config menu's settings from settings.txt (vita/settings.rs; made with these defaults when missing).
+    super::menu::STICK_UD.store(w.invert_y, std::sync::atomic::Ordering::Relaxed);
     let (kept, notes) = super::settings::at_start(w.settings());
     w.apply_settings(&kept);
     for n in notes {
@@ -5773,6 +5774,14 @@ impl World {
             Item::Time(h) => {
                 self.set_time(h);
             }
+            Item::StickCam(ud, inverted) => {
+                self.settings_dirty = true;
+                let s = if ud { &super::menu::STICK_UD } else { &super::menu::STICK_LR };
+                s.store(inverted, std::sync::atomic::Ordering::Relaxed);
+                let (axis, sense) =
+                    (if ud { "up / down" } else { "left / right" }, if inverted { "inverted" } else { "normal" });
+                log::info!("stick camera {axis} {sense}");
+            }
             Item::TellSound(on) => {
                 self.settings_dirty = true;
                 self.tell_sound = on;
@@ -5883,6 +5892,8 @@ impl World {
             tell_sound: self.tell_sound,
             auto_sort: super::menu::AUTO_SORT.load(Relaxed),
             sort_type: super::menu::SORT_TYPE.load(Relaxed),
+            stick_ud_inverted: super::menu::STICK_UD.load(Relaxed),
+            stick_lr_inverted: super::menu::STICK_LR.load(Relaxed),
         }
     }
 
@@ -5898,6 +5909,8 @@ impl World {
         self.tell_sound = s.tell_sound;
         super::menu::AUTO_SORT.store(s.auto_sort, Relaxed);
         super::menu::SORT_TYPE.store(s.sort_type % 2, Relaxed);
+        super::menu::STICK_UD.store(s.stick_ud_inverted, Relaxed);
+        super::menu::STICK_LR.store(s.stick_lr_inverted, Relaxed);
         self.volumes_out();
     }
 
@@ -5949,12 +5962,12 @@ impl World {
     }
 
     /// Our name known (the zone-in): retail's options for this character. A character with none saved yet starts
-    /// with the camera's up / down from vita.txt's invert_y (retail's defaults are invert_y 1).
+    /// with the first-person up / down from vita.txt's invert_y (retail's defaults are invert_y 1; the third-person
+    /// stick's is settings.txt's, whose default follows invert_y too).
     fn load_cfg(&mut self, name: &str) {
         let first = !self.gamecfg.characters.contains_key(name);
         self.cfg = self.gamecfg.for_character(Some(name));
         if first && !self.invert_y {
-            self.cfg.set(0x8c, 0);
             self.cfg.set(0x8e, 1);
         }
         log::info!("retail config for this character{}", if first { ": none saved yet, defaults" } else { "" });
@@ -6829,7 +6842,7 @@ impl World {
             || self.focus != 0;
         let k = self.keyboard.frame(dt, &self.cfg, &self.history, can_open, window);
         // While typing the movement keys give nothing (Input: typing), but autorun runs on, as retail's.
-        self.keyboard.sticks(&mut pad.left, &mut pad.right);
+        pad.right_keys = self.keyboard.sticks(&mut pad.left, &mut pad.right);
         let acts = self.keyboard.acts(window);
         self.autorun_frame(pad, acts.autorun, dt);
         // Walking: a third of full speed (move_me's tier 1 / 3; retail caps a walk there).
@@ -8206,10 +8219,19 @@ impl World {
     fn turn_camera(&mut self, pad: &Pad, dt: f32) {
         // Config > Mouse/Cam. (retail 0x8b / 0x8c third person, 0x8d / 0x8e first person): a value other than
         // retail's default turns that axis round from the Vita's own sense (right turns right, up lowers the camera).
+        // In third person retail's pair is the keyboard's; the stick has its own (menu::STICK_UD / STICK_LR, user,
+        // 2027-01-02: the two felt opposite under one label), Inverted up / down and Normal left / right being the
+        // Vita's own sense.
         let (ix, iy) = if self.first_person { (0x8d, 0x8e) } else { (0x8b, 0x8c) };
         let flip = |id: u16| self.cfg.get(id) != crate::gamecfg::def(id).map_or(0, |d| d.default);
-        let x = if flip(ix) { -pad.right[0] } else { pad.right[0] };
-        let y = if flip(iy) { pad.right[1] } else { -pad.right[1] };
+        let (fx, fy) = if self.first_person || pad.right_keys {
+            (flip(ix), flip(iy))
+        } else {
+            use std::sync::atomic::Ordering::Relaxed;
+            (super::menu::STICK_LR.load(Relaxed), !super::menu::STICK_UD.load(Relaxed))
+        };
+        let x = if fx { -pad.right[0] } else { pad.right[0] };
+        let y = if fy { pad.right[1] } else { -pad.right[1] };
         if self.lock.is_some() {
             // The target gone, changed or no longer drawn: the lock ends.
             let t = self.lock.as_ref().map(|l| l.target);

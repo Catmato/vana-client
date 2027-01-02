@@ -88,6 +88,9 @@ pub struct Pad {
     pub buttons: u32,
     pub left: [f32; 2],
     pub right: [f32; 2],
+    /// `right` came from the USB keyboard's camera keys (vita/keyboard.rs), not the stick: the camera takes the
+    /// keyboard's up / down and left / right senses then.
+    pub right_keys: bool,
 }
 
 impl Pad {
@@ -176,7 +179,7 @@ pub fn pad_read() -> Pad {
     } else if unsafe { sceCtrlPeekBufferPositive(0, &mut d, 1) } < 0 {
         return Pad::default();
     }
-    Pad { buttons: d.buttons, left: stick(d.lx, d.ly), right: stick(d.rx, d.ry) }
+    Pad { buttons: d.buttons, left: stick(d.lx, d.ly), right: stick(d.rx, d.ry), right_keys: false }
 }
 
 /// A stick's two bytes (128 centred) as -1..1, with a radial dead zone and the range rescaled past it.
