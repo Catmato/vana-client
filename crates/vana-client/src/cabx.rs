@@ -28,6 +28,12 @@ pub struct Extracted {
     pub name: String,
     pub path: PathBuf,
     pub md5: [u8; 16],
+    // The Vita's install record (vita/install.rs); the desktop's install checks MD5s only.
+    #[cfg_attr(not(target_os = "vita"), allow(dead_code))]
+    pub size: u64,
+    /// The bytes summed as signed (the patch manifest's signature: patch::Sig).
+    #[cfg_attr(not(target_os = "vita"), allow(dead_code))]
+    pub sum: i32,
 }
 
 fn u16le(b: &[u8], o: usize) -> u16 {
@@ -404,14 +410,14 @@ pub fn extract_all<R: Read + Seek>(
             }
         }
         // Every run streamed, wanted or not: where its bytes went and their MD5.
-        let mut stored: HashMap<(u32, u32), Option<(PathBuf, [u8; 16])>> = HashMap::new();
+        let mut stored: HashMap<(u32, u32), Option<(PathBuf, [u8; 16], i32)>> = HashMap::new();
         for (e, dest) in files.iter().zip(dests) {
             let key = (e.folder_offset, e.size);
             if (e.folder_offset as u64) < at {
                 let Some(source) = stored.get(&key) else {
                     bail!("{}: overlaps another file in the cabinet", e.name);
                 };
-                let (Some(path), Some((src, md5))) = (dest, source.clone()) else { continue };
+                let (Some(path), Some((src, md5, sum))) = (dest, source.clone()) else { continue };
                 if path != src {
                     // The copy reads what the writer has written.
                     out.sync()?;
@@ -421,7 +427,7 @@ pub fn extract_all<R: Read + Seek>(
                     fs::copy(&src, &path)?;
                     on_bytes(e.size as u64);
                 }
-                done.push(Extracted { name: e.name.clone(), path, md5 });
+                done.push(Extracted { name: e.name.clone(), path, md5, size: e.size as u64, sum });
                 continue;
             }
             let skip = e.folder_offset as u64 - at;
@@ -436,13 +442,17 @@ pub fn extract_all<R: Read + Seek>(
             };
             out.create(&path)?;
             let mut md5 = Md5::new();
+            let mut sum = 0i32;
             let mut written = 0u64;
             loop {
                 let n = part.read(&mut buf)?;
                 if n == 0 {
                     break;
                 }
-                timed(1, || md5.update(&buf[..n]));
+                timed(1, || {
+                    md5.update(&buf[..n]);
+                    sum = buf[..n].iter().fold(sum, |s, &b| s.wrapping_add(b as i8 as i32));
+                });
                 out.write(&buf[..n])?;
                 written += n as u64;
                 on_bytes(n as u64);
@@ -452,9 +462,9 @@ pub fn extract_all<R: Read + Seek>(
                 bail!("{}: cabinet ended after {written} of {} bytes", e.name, e.size);
             }
             let md5: [u8; 16] = md5.finalize().into();
-            stored.insert(key, Some((path.clone(), md5)));
+            stored.insert(key, Some((path.clone(), md5, sum)));
             if wanted {
-                done.push(Extracted { name: e.name.clone(), path, md5 });
+                done.push(Extracted { name: e.name.clone(), path, md5, size: written, sum });
             }
         }
     }

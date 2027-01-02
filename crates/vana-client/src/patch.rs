@@ -66,9 +66,19 @@ pub static STOP_CHECK: std::sync::atomic::AtomicBool = std::sync::atomic::Atomic
 
 /// A check in progress, for a progress line (the Vita's update screen reads it): manifest files checked, how many
 /// the manifest lists, and the one being read last.
+/// Set for a check that reads every file: no applied version asked with, no install record trusted (the Vita's
+/// "Check every file").
+pub static READ_ALL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The installer's record of what it wrote (not retail): each file's signature, so the first check after an install
+/// reads only the files the update changes. Lines `path \t length \t sum \t md5 (first 4 bytes, hex) \t mtime`,
+/// the path relative to the game folder; a file whose length or time differs from its line is read.
+pub const INSTALL_SIGS: &str = "vana-install.sigs";
+
 pub static CHECKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 pub static CHECK_TOTAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 pub static CHECK_FILE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+static RECORDED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 mod kind {
     pub const HELLO: u32 = 1;
@@ -866,7 +876,8 @@ pub fn plan_viewer(root: &Path, server: ServerVersion) -> Result<Plan> {
 /// The start-up check's quick part (one request): the server's version when it is newer than the one applied
 /// last (retail's version check, states 0x26a .. 0x26e) or the client's FFXiMain.dll lags (`code_lags`), else None.
 pub fn behind(root: &Path) -> Result<Option<ServerVersion>> {
-    let server = ask(applied_version(root))?;
+    let applied = if READ_ALL.load(std::sync::atomic::Ordering::Relaxed) { None } else { applied_version(root) };
+    let server = ask(applied)?;
     let current = server.asked.as_deref().is_some_and(|a| up_to_date(&server.version, a));
     Ok((!current || code_lags(root)).then_some(server))
 }
@@ -911,6 +922,7 @@ fn remove_if_present(path: &Path, what: &str) -> Result<()> {
 /// patch.ver goes as retail drops one it cannot use (states 0x26c / 0x2cf): the Viewer reads the folder again too.
 pub fn forget_applied(root: &Path) -> Result<()> {
     remove_if_present(&root.join(STAMP_FILE), "clearing the applied manifest")?;
+    remove_if_present(&root.join(INSTALL_SIGS), "clearing the install's record")?;
     remove_if_present(&root.join(PATCH_VER), "clearing patch.ver")
 }
 
@@ -928,10 +940,71 @@ pub fn plan(root: &Path, code: bool, full: bool) -> Result<Plan> {
     plan_for(GAME, root, code, ask(if full { None } else { applied_version(root) })?)
 }
 
+/// A path as the install record keys it.
+fn record_key(p: &str) -> String {
+    p.replace('\\', "/").to_ascii_lowercase()
+}
+
+/// A file's length and modification time (seconds), as the install record compares them.
+fn mark(p: &Path) -> Option<(u64, u64)> {
+    let m = std::fs::metadata(p).ok().filter(|m| m.is_file())?;
+    let t = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    Some((m.len(), t))
+}
+
+/// Writes the install record for `files` (path relative to `root`, length, sum, MD5), each file's time read from the
+/// card. A file whose time cannot be read is left out (the check reads it).
+#[cfg_attr(not(target_os = "vita"), allow(dead_code))]
+pub fn record_install(root: &Path, files: impl Iterator<Item = (String, u64, i32, [u8; 16])>) -> Result<usize> {
+    let mut out = String::new();
+    let mut n = 0;
+    for (rel, len, sum, md5) in files {
+        let Some((have, t)) = mark(&root.join(&rel)) else { continue };
+        if have != len {
+            continue;
+        }
+        let md5 = i32::from_le_bytes([md5[0], md5[1], md5[2], md5[3]]);
+        out.push_str(&format!("{}\t{len}\t{sum}\t{:08x}\t{t}\n", record_key(&rel), md5 as u32));
+        n += 1;
+    }
+    write_atomic(&root.join(INSTALL_SIGS), out.as_bytes())?;
+    Ok(n)
+}
+
+/// The install record: key -> (signature, time).
+type Known = std::collections::HashMap<String, (Sig, u64)>;
+
+fn load_known(root: &Path) -> Known {
+    let Ok(text) = std::fs::read_to_string(root.join(INSTALL_SIGS)) else { return Known::new() };
+    text.lines()
+        .filter_map(|l| {
+            let mut f = l.split('\t');
+            let key = f.next()?.to_string();
+            let len = f.next()?.parse().ok()?;
+            let sum = f.next()?.parse().ok()?;
+            let md5 = u32::from_str_radix(f.next()?, 16).ok()? as i32;
+            let t = f.next()?.parse().ok()?;
+            Some((key, (Sig { len, sum, md5 }, t)))
+        })
+        .collect()
+}
+
 /// What one manifest file needs, in retail's order (states 0x385 .. 0x44c): with a version applied, a file with
 /// no newer line is taken as current unread; else the staged `.tmp2` is tried, then the file itself. Also the
 /// staged file when it matches nothing. `lags`: FFXiMain.dll is read anyway (`code_lags`, not retail).
+#[cfg(test)]
 fn check(root: &Path, e: &Entry, applied: Option<&str>, lags: bool) -> Result<((Action, u64), Option<PathBuf>)> {
+    check_known(root, e, applied, lags, &Known::new())
+}
+
+/// [`check`], taking the file's signature from the install record when its length and time still match it.
+fn check_known(
+    root: &Path,
+    e: &Entry,
+    applied: Option<&str>,
+    lags: bool,
+    known: &Known,
+) -> Result<((Action, u64), Option<PathBuf>)> {
     let cur = e.versions.last().expect("entries have versions");
     if let Some(a) = applied
         && !(lags && is_ffximain(&e.path))
@@ -951,7 +1024,18 @@ fn check(root: &Path, e: &Entry, applied: Option<&str>, lags: bool) -> Result<((
             _ => stale = target(root, &e.path).is_ok().then_some(tmp2),
         }
     }
-    let have = sig_of_path(&source(root, &e.path)?)?;
+    let src = source(root, &e.path)?;
+    let recorded = (!is_ffximain(&e.path))
+        .then(|| known.get(&record_key(&e.path)))
+        .flatten()
+        .filter(|(sig, t)| mark(&src) == Some((sig.len, *t)));
+    let have = match recorded {
+        Some((sig, _)) => {
+            RECORDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Some(*sig)
+        }
+        None => sig_of_path(&src)?,
+    };
     if have.is_none() && e.attr == Attr::Option {
         return Ok(((Action::Current, 0), stale));
     }
@@ -982,6 +1066,8 @@ fn plan_for(service: Service, root: &Path, code: bool, server: ServerVersion) ->
     let lags = !service.code && code && code_lags(root);
     let next = std::sync::atomic::AtomicUsize::new(0);
     CHECKED.store(0, std::sync::atomic::Ordering::Relaxed);
+    RECORDED.store(0, std::sync::atomic::Ordering::Relaxed);
+    let known = if READ_ALL.load(std::sync::atomic::Ordering::Relaxed) { Known::new() } else { load_known(root) };
     CHECK_TOTAL.store(entries.len(), std::sync::atomic::Ordering::Relaxed);
     let found: std::sync::Mutex<Vec<(usize, Action, u64)>> = Default::default();
     let stale: std::sync::Mutex<Vec<PathBuf>> = Default::default();
@@ -996,7 +1082,7 @@ fn plan_for(service: Service, root: &Path, code: bool, server: ServerVersion) ->
                         let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let Some(e) = entries.get(i) else { return Ok(()) };
                         e.path.clone_into(&mut CHECK_FILE.lock().unwrap());
-                        let (d, old) = check(root, e, applied, lags)?;
+                        let (d, old) = check_known(root, e, applied, lags, &known)?;
                         CHECKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         found.lock().unwrap().push((i, d.0, d.1));
                         stale.lock().unwrap().extend(old);
@@ -1006,6 +1092,13 @@ fn plan_for(service: Service, root: &Path, code: bool, server: ServerVersion) ->
             .collect();
         workers.into_iter().try_for_each(|w| w.join().map_err(|_| anyhow!("scan thread panicked"))?)
     })?;
+    if !known.is_empty() {
+        log::info!(
+            "update: {} of {} files taken from the install's record, not read",
+            RECORDED.load(std::sync::atomic::Ordering::Relaxed),
+            entries.len()
+        );
+    }
     let mut all = found.into_inner().unwrap();
     all.sort_by_key(|x| x.0);
     let current = all.iter().filter(|x| x.1 == Action::Current).count();
@@ -1379,6 +1472,40 @@ mod tests {
         let m = parse_manifest(&text).unwrap();
         let attrs: Vec<_> = m.iter().map(|e| e.attr).collect();
         assert_eq!(attrs, [Attr::None, Attr::Reset, Attr::Option, Attr::Option, Attr::Reset2, Attr::None]);
+    }
+
+    /// The install record stands in for reading a file while its length and time match; a changed file is read.
+    #[test]
+    fn install_record() {
+        let root = std::env::temp_dir().join(format!("vana-patch-record-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("ROM/1")).unwrap();
+        let (v1, v2) = (b"old content!".to_vec(), b"new content!".to_vec());
+        let line = |stamp: &str, d: &[u8]| {
+            let s = Sig::of(d);
+            format!("{stamp} {} {} {} {stamp}/Direct/ROM/1/2.DAT.slc 90\n", s.len, s.sum, s.md5)
+        };
+        let text = format!("file ROM/1/2.DAT {{\n{}{}}}\nend\n", line("30261006_0", &v1), line("30261102_0", &v2));
+        let m = parse_manifest(&text).unwrap();
+        let file = root.join("ROM/1/2.DAT");
+        std::fs::write(&file, &v1).unwrap();
+        let md5: [u8; 16] = Md5::digest(&v1).into();
+        let sum = v1.iter().fold(0i32, |s, &b| s.wrapping_add(b as i8 as i32));
+        let rec = [("ROM/1/2.DAT".to_string(), v1.len() as u64, sum, md5)];
+        assert_eq!(record_install(&root, rec.into_iter()).unwrap(), 1);
+        let known = load_known(&root);
+        let (sig, t) = known["rom/1/2.dat"];
+        assert_eq!(sig, Sig::of(&v1));
+        // Same answer as reading the file.
+        let read = check(&root, &m[0], None, false).unwrap().0;
+        assert_eq!(read, (Action::Direct, 90));
+        assert_eq!(check_known(&root, &m[0], None, false, &known).unwrap().0, read);
+        // The record is what is used (not the bytes) while length and time match: one naming v2 says current.
+        let v2_rec: Known = [("rom/1/2.dat".to_string(), (Sig::of(&v2), t))].into();
+        assert_eq!(check_known(&root, &m[0], None, false, &v2_rec).unwrap().0, (Action::Current, 0));
+        // A file of another length is read.
+        std::fs::write(&file, b"changed by hand").unwrap();
+        assert_eq!(check_known(&root, &m[0], None, false, &v2_rec).unwrap().0, (Action::Direct, 90));
+        std::fs::remove_dir_all(&root).ok();
     }
 
     /// Retail's order for one file: no newer line = unread; the staged file first; an optional file not fetched.

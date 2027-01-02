@@ -371,6 +371,7 @@ fn from_folder(root: &Path, client: &Client, setup: &Url, st: &mut State, p: &Pr
         )
         .with_context(|| format!("installing from {}", m.cabinet))?;
         check(&db, done.iter().map(|x| (x.name.as_str(), &x.md5, &x.path)), &m.cabinet)?;
+        save_sigs(root, &m.cabinet, &done)?;
         log::info!("install: {} done, {} files in {:.0} s", m.cabinet, done.len(), started.elapsed().as_secs_f64());
         st.done.push(m.cabinet.clone());
         save_state(root, st)?;
@@ -378,6 +379,52 @@ fn from_folder(root: &Path, client: &Client, setup: &Url, st: &mut State, p: &Pr
     let missing: Vec<&PathBuf> = targets.values().map(|t| &t.0).filter(|p| !p.is_file()).collect();
     if let Some(m) = missing.first() {
         bail!("{} files are missing after the install, e.g. {}", missing.len(), m.display());
+    }
+    record(root, &install_root, db.media.iter().map(|m| m.cabinet.as_str()), &targets)
+}
+
+/// A cabinet's files' signatures (key, length, sum, MD5), kept in the staging folder until the install ends: the
+/// install record (patch::record_install) is made from them.
+fn save_sigs(root: &Path, cab: &str, done: &[crate::cabx::Extracted]) -> Result<()> {
+    let list: String =
+        done.iter().map(|x| format!("{}\t{}\t{}\t{}\n", x.name, x.size, x.sum, hex::encode(x.md5))).collect();
+    std::fs::write(staging(root).join(format!("{cab}.sigs")), list).with_context(|| format!("saving {cab}'s record"))
+}
+
+/// The install record for every cabinet's files in their places, so the first update check reads only what it
+/// changes. Without it that check reads every file (an hour from a USB stick on a PS TV): a failure here is logged,
+/// not an install failure.
+fn record<'a>(
+    root: &Path,
+    install_root: &Path,
+    cabs: impl Iterator<Item = &'a str>,
+    targets: &HashMap<String, (PathBuf, u64)>,
+) -> Result<()> {
+    let started = std::time::Instant::now();
+    let mut files = Vec::new();
+    for cab in cabs {
+        let Ok(list) = std::fs::read_to_string(staging(root).join(format!("{cab}.sigs"))) else {
+            log::warn!("install: no record of {cab}'s files: the first update check reads them");
+            continue;
+        };
+        for line in list.lines() {
+            let mut f = line.split('\t');
+            let (Some(key), Some(len), Some(sum), Some(md5)) = (f.next(), f.next(), f.next(), f.next()) else {
+                continue;
+            };
+            let (Some((path, _)), Ok(len), Ok(sum), Ok(md5)) =
+                (targets.get(key), len.parse(), sum.parse(), hex::decode(md5))
+            else {
+                continue;
+            };
+            let (Ok(rel), Ok(md5)) = (path.strip_prefix(install_root), <[u8; 16]>::try_from(md5)) else { continue };
+            let rel = rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
+            files.push((rel, len, sum, md5));
+        }
+    }
+    match crate::patch::record_install(install_root, files.into_iter()) {
+        Ok(n) => log::info!("install: {n} files recorded for the update check in {:.1?}", started.elapsed()),
+        Err(e) => log::warn!("install: the record for the update check: {e:#}"),
     }
     Ok(())
 }
@@ -455,6 +502,7 @@ fn from_volumes(root: &Path, client: &Client, first: &Url, st: &mut State, p: &P
                 .with_context(|| format!("installing from {name}"))?;
                 let list: String = done.iter().map(|x| format!("{} {}\n", x.name, hex::encode(x.md5))).collect();
                 std::fs::write(stage.join(format!("{name}.list")), list)?;
+                save_sigs(root, name, &done)?;
                 log::info!("install: {name} done, {} files in {:.0} s", done.len(), started.elapsed().as_secs_f64());
                 st.done.push(name.to_string());
             } else {
@@ -511,7 +559,13 @@ fn from_volumes(root: &Path, client: &Client, first: &Url, st: &mut State, p: &P
         bail!("{} files are missing after the install, e.g. {}", missing.len(), m.display());
     }
     log::info!("install: {moved} files put in place");
-    Ok(())
+    let cabs: Vec<&str> = db
+        .media
+        .iter()
+        .filter_map(|m| st.done.iter().find(|d| d.eq_ignore_ascii_case(&m.cabinet)))
+        .map(|s| s.as_str())
+        .collect();
+    record(root, &install_root, cabs.into_iter(), &targets)
 }
 
 /// The job on its own thread.

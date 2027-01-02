@@ -65,6 +65,9 @@ enum Screen {
     Failed(String),
 }
 
+/// The choice that reads every file again (a card suspected of damage, files changed by hand).
+const CHECK_ALL: &str = "Check every file";
+
 fn check(game: PathBuf, p: Arc<Progress>) -> (Part, Part) {
     let part = |r: Result<Option<patch::ServerVersion>>, plan: &dyn Fn(patch::ServerVersion) -> Result<Plan>| match r {
         Ok(None) => Part::Current,
@@ -86,7 +89,9 @@ fn check(game: PathBuf, p: Arc<Progress>) -> (Part, Part) {
         // No file count until this part's manifest has come.
         patch::CHECK_TOTAL.store(0, Ordering::Relaxed);
     };
-    set(if patch::applied_version(&game).is_none() {
+    set(if patch::READ_ALL.load(Ordering::Relaxed) {
+        "Checking every game file (each one is read: this takes a while)"
+    } else if patch::applied_version(&game).is_none() && !game.join(patch::INSTALL_SIGS).is_file() {
         "Checking the game files (every file is read once after an install: this takes a while)"
     } else {
         "Checking the game files"
@@ -179,7 +184,8 @@ pub fn run(game: &Path, remote: Option<&Rc<super::remote::Server>>) -> Result<bo
     let mut hud = Hud::new(super::setup::builtin_font())?;
     let progress = Arc::new(Progress::default());
     let started = Instant::now();
-    let mut screen = {
+    // `all`: "Check every file" (patch::READ_ALL: no applied version, no install record).
+    let start = |all: bool| -> Result<Screen> {
         let (tx, rx) = channel();
         let (g, p) = (game.to_path_buf(), progress.clone());
         std::thread::Builder::new().name("update".into()).spawn(move || {
@@ -188,13 +194,16 @@ pub fn run(game: &Path, remote: Option<&Rc<super::remote::Server>>) -> Result<bo
             while patch::STOP_CHECK.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(100));
             }
+            patch::READ_ALL.store(all, Ordering::Relaxed);
             let r = check(g, p);
             // Cleared by the check that ends, stopped or not: none is left running with it set.
             patch::STOP_CHECK.store(false, Ordering::Relaxed);
+            patch::READ_ALL.store(false, Ordering::Relaxed);
             let _ = tx.send(r);
         })?;
-        Screen::Checking(rx)
+        Ok(Screen::Checking(rx))
     };
+    let mut screen = start(false)?;
     let mut cursor = 0usize;
     let mut phase_started = Instant::now();
     let snap = Rc::new(std::cell::RefCell::new(Snap::default()));
@@ -210,7 +219,9 @@ pub fn run(game: &Path, remote: Option<&Rc<super::remote::Server>>) -> Result<bo
         let choices: Vec<String> = match &screen {
             Screen::Ready { game, viewer } => {
                 let n = [game, viewer].iter().filter(|p| matches!(p, Part::Plan(_))).count();
-                if n > 0 { vec!["Update now".into(), "Back".into()] } else { vec!["Back".into()] }
+                let mut c: Vec<String> = if n > 0 { vec!["Update now".into()] } else { Vec::new() };
+                c.extend([CHECK_ALL.into(), "Back".into()]);
+                c
             }
             _ => Vec::new(),
         };
@@ -298,22 +309,29 @@ pub fn run(game: &Path, remote: Option<&Rc<super::remote::Server>>) -> Result<bo
                     if choices[cursor] == "Back" {
                         return Ok(true);
                     }
-                    let mut plans = Vec::new();
-                    for (part, what) in [(g, "the game files"), (v, "the PlayOnline Viewer")] {
-                        if let Part::Plan(_) = part
-                            && let Part::Plan(p) = std::mem::replace(part, Part::Current)
-                        {
-                            plans.push((p, what));
+                    if choices[cursor] == CHECK_ALL {
+                        log::info!("update: checking every file");
+                        cursor = 0;
+                        phase_started = Instant::now();
+                        next = Some(start(true)?);
+                    } else {
+                        let mut plans = Vec::new();
+                        for (part, what) in [(g, "the game files"), (v, "the PlayOnline Viewer")] {
+                            if let Part::Plan(_) = part
+                                && let Part::Plan(p) = std::mem::replace(part, Part::Current)
+                            {
+                                plans.push((p, what));
+                            }
                         }
+                        let (tx, rx) = channel();
+                        let (gd, p) = (game.to_path_buf(), progress.clone());
+                        std::thread::Builder::new().name("update".into()).spawn(move || {
+                            super::sys::pin("update", 0b110);
+                            let _ = tx.send(apply(gd, plans, p));
+                        })?;
+                        phase_started = Instant::now();
+                        next = Some(Screen::Applying(rx));
                     }
-                    let (tx, rx) = channel();
-                    let (gd, p) = (game.to_path_buf(), progress.clone());
-                    std::thread::Builder::new().name("update".into()).spawn(move || {
-                        super::sys::pin("update", 0b110);
-                        let _ = tx.send(apply(gd, plans, p));
-                    })?;
-                    phase_started = Instant::now();
-                    next = Some(Screen::Applying(rx));
                 }
             }
             Screen::Applying(rx) => {
