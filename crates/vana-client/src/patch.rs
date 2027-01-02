@@ -64,6 +64,12 @@ pub const STAMP_FILE: &str = "vana-update.cfg";
 /// the desktop does).
 pub static STOP_CHECK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// A check in progress, for a progress line (the Vita's update screen reads it): manifest files checked, how many
+/// the manifest lists, and the one being read last.
+pub static CHECKED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub static CHECK_TOTAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub static CHECK_FILE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
 mod kind {
     pub const HELLO: u32 = 1;
     pub const MANIFEST: u32 = 2;
@@ -975,6 +981,8 @@ fn plan_for(service: Service, root: &Path, code: bool, server: ServerVersion) ->
     vita_depth(root, &entries)?;
     let lags = !service.code && code && code_lags(root);
     let next = std::sync::atomic::AtomicUsize::new(0);
+    CHECKED.store(0, std::sync::atomic::Ordering::Relaxed);
+    CHECK_TOTAL.store(entries.len(), std::sync::atomic::Ordering::Relaxed);
     let found: std::sync::Mutex<Vec<(usize, Action, u64)>> = Default::default();
     let stale: std::sync::Mutex<Vec<PathBuf>> = Default::default();
     // The Vita: two (its cores are shared with the screen, and the card is the limit).
@@ -987,7 +995,9 @@ fn plan_for(service: Service, root: &Path, code: bool, server: ServerVersion) ->
                     loop {
                         let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let Some(e) = entries.get(i) else { return Ok(()) };
+                        e.path.clone_into(&mut CHECK_FILE.lock().unwrap());
                         let (d, old) = check(root, e, applied, lags)?;
+                        CHECKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         found.lock().unwrap().push((i, d.0, d.1));
                         stale.lock().unwrap().extend(old);
                     }

@@ -81,7 +81,11 @@ fn check(game: PathBuf, p: Arc<Progress>) -> (Part, Part) {
         },
         Err(e) => Part::Failed(format!("{e:#}")),
     };
-    let set = |s: &str| *p.phase.lock().unwrap() = s.to_string();
+    let set = |s: &str| {
+        *p.phase.lock().unwrap() = s.to_string();
+        // No file count until this part's manifest has come.
+        patch::CHECK_TOTAL.store(0, Ordering::Relaxed);
+    };
     set(if patch::applied_version(&game).is_none() {
         "Checking the game files (every file is read once after an install: this takes a while)"
     } else {
@@ -353,6 +357,16 @@ pub fn run(game: &Path, remote: Option<&Rc<super::remote::Server>>) -> Result<bo
                     line(&mut hud, &l, white, &mut y);
                 }
                 y += 16.0;
+                // The manifest's files as they are read (0 of 0 while the manifest itself comes).
+                let (done, total) =
+                    (patch::CHECKED.load(Ordering::Relaxed), patch::CHECK_TOTAL.load(Ordering::Relaxed));
+                if total > 0 {
+                    line(&mut hud, &format!("{done} of {total} files"), grey, &mut y);
+                    let file = patch::CHECK_FILE.lock().unwrap().clone();
+                    for l in super::setup::wrap(&file, 54).into_iter().take(2) {
+                        line(&mut hud, &l, grey, &mut y);
+                    }
+                }
                 line(&mut hud, &elapsed(started), grey, &mut y);
                 hud.say("Please wait...  (CIRCLE stops the check)", 40.0, 500.0, grey);
             }
