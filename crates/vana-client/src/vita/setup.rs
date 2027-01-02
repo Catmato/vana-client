@@ -319,6 +319,11 @@ pub fn run(root: &Path, remote: Option<&Rc<super::remote::Server>>) -> Result<bo
                     );
                     last_rate_log = Instant::now();
                 }
+                // The count starts again at a new stage (the file list, then the cabinets): older readings no longer
+                // apply (they made the rate wrap round).
+                if samples.last().is_some_and(|s| got < s.1) {
+                    samples.clear();
+                }
                 samples.push((Instant::now(), got));
                 samples.retain(|s| s.0.elapsed() < Duration::from_secs(15));
                 if let Some(r) = job.poll() {

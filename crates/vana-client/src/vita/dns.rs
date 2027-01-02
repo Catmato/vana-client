@@ -23,6 +23,10 @@ unsafe extern "C" {
     ) -> i32;
     fn sceNetResolverDestroy(rid: i32) -> i32;
     fn sceNetCtlInetGetInfo(code: i32, info: *mut [u8; 0x100]) -> i32;
+    /// newlib's network start (vitanet.c): loads the NET module, sceNetInit, sceNetCtlInit; once, safe to repeat.
+    /// Sockets and newlib's lookups call it themselves; the resolver calls below don't, so on a fresh install (the
+    /// download's lookup the first network use) the module was not loaded yet and the call jumped to address 0.
+    fn _vita_net_init();
 }
 
 /// The console's DNS servers (Settings > Network), for a lookup that failed: a console set to a dead DNS server
@@ -45,6 +49,7 @@ static CACHE: Mutex<Option<HashMap<String, Ipv4Addr>>> = Mutex::new(None);
 
 /// `host`'s address: a dotted address as it is, else the resolver's answer (kept for the run).
 pub fn resolve(host: &str) -> io::Result<Ipv4Addr> {
+    unsafe { _vita_net_init() };
     if let Ok(a) = host.parse::<Ipv4Addr>() {
         return Ok(a);
     }
