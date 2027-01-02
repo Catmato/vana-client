@@ -205,6 +205,9 @@ pub struct Session {
 /// A download connection idle this long gets a version frame before the next file (FUN_10021f15: 60000 ms).
 const KEEP_ALIVE: Duration = Duration::from_secs(60);
 
+/// The waits before a failed patch connection is tried again (not retail's: it shows the error at once).
+const RETRY_WAITS: [Duration; 3] = [Duration::from_secs(5), Duration::from_secs(15), Duration::from_secs(30)];
+
 /// A connection by name: the Vita's std lookup knows no names (vita/dns.rs, through net::tcp).
 fn connect(host: &str, port: u16) -> std::io::Result<TcpStream> {
     #[cfg(target_os = "vita")]
@@ -225,12 +228,33 @@ impl Session {
     }
 
     /// [`Session::connect_to`] for any service.
+    /// A failed connection is tried again after each of [`RETRY_WAITS`] (a server that timed out once after a
+    /// two-hour game update answered on the next try).
     pub fn open(service: Service, host: Option<&str>, applied: Option<&str>) -> Result<Self> {
         let port = service.port;
-        let named = host.and_then(|h| connect(h, port).ok());
-        let s = match named {
-            Some(s) => s,
-            None => connect(service.host, port).with_context(|| format!("connecting to {}:{port}", service.host))?,
+        let mut tries = 0;
+        let s = loop {
+            let named = host.and_then(|h| connect(h, port).ok());
+            let r = match named {
+                Some(s) => Ok(s),
+                None => connect(service.host, port),
+            };
+            match r {
+                Ok(s) => break s,
+                Err(e) if tries < RETRY_WAITS.len() => {
+                    log::warn!(
+                        "patch: connecting to {}:{port}: {e}; trying again in {} s",
+                        service.host,
+                        RETRY_WAITS[tries].as_secs()
+                    );
+                    std::thread::sleep(RETRY_WAITS[tries]);
+                    tries += 1;
+                }
+                Err(e) => {
+                    return Err(anyhow::Error::from(e))
+                        .with_context(|| format!("connecting to {}:{port} ({} tries)", service.host, tries + 1));
+                }
+            }
         };
         s.set_read_timeout(Some(Duration::from_secs(120)))?;
         s.set_write_timeout(Some(Duration::from_secs(120)))?;
