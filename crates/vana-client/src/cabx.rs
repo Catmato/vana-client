@@ -6,8 +6,10 @@ use anyhow::{Result, bail};
 use md5::{Digest, Md5};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+#[cfg(not(target_os = "vita"))]
+use std::io::BufWriter;
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 
 struct Folder {
     offset: u32,
@@ -144,6 +146,193 @@ fn timed<T>(_slot: usize, f: impl FnOnce() -> T) -> T {
     f()
 }
 
+/// A file being written: on the desktop straight through a buffer.
+#[cfg(not(target_os = "vita"))]
+struct Out {
+    f: Option<BufWriter<fs::File>>,
+}
+
+#[cfg(not(target_os = "vita"))]
+impl Out {
+    fn new() -> Out {
+        Out { f: None }
+    }
+
+    fn create(&mut self, path: &Path) -> io::Result<()> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        self.f = Some(BufWriter::with_capacity(1 << 20, timed(3, || fs::File::create(path))?));
+        Ok(())
+    }
+
+    fn write(&mut self, b: &[u8]) -> io::Result<()> {
+        match self.f.as_mut() {
+            Some(f) => timed(2, || f.write_all(b)),
+            None => Err(io::Error::other("no file open")),
+        }
+    }
+
+    fn close(&mut self) -> io::Result<()> {
+        if let Some(mut f) = self.f.take() {
+            timed(2, || f.flush())?;
+            timed(4, || drop(f));
+        }
+        Ok(())
+    }
+
+    /// Everything written so far is on disk (the desktop writes in place: nothing to wait for).
+    fn sync(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// A file being written: on the Vita by a thread of its own ("cab-write"), in CHUNK pieces, so inflating, the MD5 and
+/// the download go on while the card writes (console, 2027-01-01: writing, creating and closing files took 40-65% of
+/// the install's time, all of it on the one thread). Files are created, written and closed in the order asked; the
+/// writer's first error is answered by the next call.
+#[cfg(target_os = "vita")]
+struct Out {
+    tx: Option<std::sync::mpsc::SyncSender<Msg>>,
+    /// Emptied chunks back from the writer, for reuse.
+    back: std::sync::mpsc::Receiver<Vec<u8>>,
+    err: std::sync::Arc<std::sync::Mutex<Option<io::Error>>>,
+    cur: Vec<u8>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(target_os = "vita")]
+enum Msg {
+    Create(PathBuf),
+    Data(Vec<u8>),
+    Close,
+    Sync(std::sync::mpsc::SyncSender<()>),
+}
+
+/// The writer's piece size, and how many may wait for it (~CHUNK x QUEUE of memory).
+#[cfg(target_os = "vita")]
+const CHUNK: usize = 1 << 20;
+#[cfg(target_os = "vita")]
+const QUEUE: usize = 8;
+
+#[cfg(target_os = "vita")]
+impl Out {
+    fn new() -> Out {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Msg>(QUEUE);
+        let (back_tx, back) = std::sync::mpsc::sync_channel::<Vec<u8>>(QUEUE + 2);
+        let err = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let e2 = err.clone();
+        let thread = std::thread::Builder::new()
+            .name("cab-write".into())
+            .stack_size(64 << 10)
+            .spawn(move || {
+                crate::vita::sys::pin("cab-write", 0b110);
+                let mut file: Option<fs::File> = None;
+                let mut failed = false;
+                let fail = |e: io::Error, failed: &mut bool| {
+                    e2.lock().unwrap().get_or_insert(e);
+                    *failed = true;
+                };
+                for m in rx {
+                    match m {
+                        Msg::Create(path) if !failed => {
+                            let r = path
+                                .parent()
+                                .map_or(Ok(()), fs::create_dir_all)
+                                .and_then(|()| timed(3, || fs::File::create(&path)));
+                            match r {
+                                Ok(f) => file = Some(f),
+                                Err(e) => fail(e, &mut failed),
+                            }
+                        }
+                        Msg::Data(mut b) => {
+                            if !failed {
+                                let r = match file.as_mut() {
+                                    Some(f) => timed(2, || f.write_all(&b)),
+                                    None => Err(io::Error::other("no file open")),
+                                };
+                                if let Err(e) = r {
+                                    fail(e, &mut failed);
+                                }
+                            }
+                            b.clear();
+                            let _ = back_tx.try_send(b);
+                        }
+                        Msg::Close => {
+                            if let Some(f) = file.take() {
+                                timed(4, || drop(f));
+                            }
+                        }
+                        Msg::Sync(done) => {
+                            let _ = done.send(());
+                        }
+                        Msg::Create(_) => {}
+                    }
+                }
+            })
+            .ok();
+        Out { tx: Some(tx), back, err, cur: Vec::new(), thread }
+    }
+
+    fn check(&self) -> io::Result<()> {
+        match self.err.lock().unwrap().take() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    fn send(&mut self, m: Msg) -> io::Result<()> {
+        self.check()?;
+        let tx = self.tx.as_ref().ok_or_else(|| io::Error::other("the writer is gone"))?;
+        if self.thread.is_none() {
+            return Err(io::Error::other("the writer thread did not start"));
+        }
+        tx.send(m).map_err(|_| io::Error::other("the writer stopped"))
+    }
+
+    fn create(&mut self, path: &Path) -> io::Result<()> {
+        self.send(Msg::Create(path.to_path_buf()))
+    }
+
+    fn write(&mut self, b: &[u8]) -> io::Result<()> {
+        if self.cur.capacity() == 0 {
+            self.cur = self.back.try_recv().unwrap_or_else(|_| Vec::with_capacity(CHUNK));
+        }
+        self.cur.extend_from_slice(b);
+        if self.cur.len() >= CHUNK {
+            let full = std::mem::take(&mut self.cur);
+            self.send(Msg::Data(full))?;
+        }
+        Ok(())
+    }
+
+    fn close(&mut self) -> io::Result<()> {
+        if !self.cur.is_empty() {
+            let rest = std::mem::take(&mut self.cur);
+            self.send(Msg::Data(rest))?;
+        }
+        self.send(Msg::Close)
+    }
+
+    /// Waits until everything asked so far is written (and answers the writer's error, if any).
+    fn sync(&mut self) -> io::Result<()> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        self.send(Msg::Sync(tx))?;
+        rx.recv().map_err(|_| io::Error::other("the writer stopped"))?;
+        self.check()
+    }
+}
+
+#[cfg(target_os = "vita")]
+impl Drop for Out {
+    fn drop(&mut self) {
+        self.tx = None;
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 /// Extracts every file `dest_for` maps to a path, reporting uncompressed bytes as they are written.
 pub fn extract_all<R: Read + Seek>(
     reader: R,
@@ -189,6 +378,7 @@ pub fn extract_all<R: Read + Seek>(
 
     let mut done = Vec::new();
     let mut buf = vec![0u8; 1 << 16];
+    let mut out = Out::new();
     for (index, folder) in folders.iter().enumerate() {
         let mut files: Vec<&Entry> = entries.iter().filter(|e| e.folder as usize == index).collect();
         files.sort_by_key(|e| e.folder_offset);
@@ -223,6 +413,8 @@ pub fn extract_all<R: Read + Seek>(
                 };
                 let (Some(path), Some((src, md5))) = (dest, source.clone()) else { continue };
                 if path != src {
+                    // The copy reads what the writer has written.
+                    out.sync()?;
                     if let Some(parent) = path.parent() {
                         fs::create_dir_all(parent)?;
                     }
@@ -242,10 +434,7 @@ pub fn extract_all<R: Read + Seek>(
                 stored.insert(key, None);
                 continue;
             };
-            if let Some(parent) = path.parent() {
-                fs::create_dir_all(parent)?;
-            }
-            let mut out = BufWriter::with_capacity(1 << 20, timed(3, || fs::File::create(&path))?);
+            out.create(&path)?;
             let mut md5 = Md5::new();
             let mut written = 0u64;
             loop {
@@ -254,15 +443,14 @@ pub fn extract_all<R: Read + Seek>(
                     break;
                 }
                 timed(1, || md5.update(&buf[..n]));
-                timed(2, || out.write_all(&buf[..n]))?;
+                out.write(&buf[..n])?;
                 written += n as u64;
                 on_bytes(n as u64);
             }
-            timed(2, || out.flush())?;
+            out.close()?;
             if written != e.size as u64 {
                 bail!("{}: cabinet ended after {written} of {} bytes", e.name, e.size);
             }
-            timed(4, || drop(out));
             let md5: [u8; 16] = md5.finalize().into();
             stored.insert(key, Some((path.clone(), md5)));
             if wanted {
@@ -270,6 +458,8 @@ pub fn extract_all<R: Read + Seek>(
             }
         }
     }
+    // Every file on the card before the caller records the cabinet as done.
+    out.sync()?;
     Ok(done)
 }
 
