@@ -59,6 +59,21 @@ if [ ! -f "$lua_vita/liblua54.a" ]; then
 fi
 export LUA_LIB=$lua_vita LUA_LIB_NAME=lua54 LUA_LINK=static
 
+# The SDK's libarchive (the installer's RAR5 reader, vita/rar5.rs) with its malloc / calloc / realloc / free renamed
+# to vana_c_* (vita/alloc.rs): its 32 MiB dictionary windows then come from the big-block region like Rust's big
+# blocks. newlib's own side holds only what the region leaves (~34 MiB in use at the install screen), so its callocs
+# failed and the first decode answered ARCHIVE_FATAL with no message (emulator runs 341-344). Linked through build.rs's
+# VANA_ARCHIVE_DIR.
+archive_dir=$(dirname "$CARGO_TARGET_DIR")/libarchive-vana
+archive_sdk=$VITASDK/arm-vita-eabi/lib/libarchive.a
+if [ ! -f "$archive_dir/libarchive.a" ] || [ "$archive_sdk" -nt "$archive_dir/libarchive.a" ]; then
+    mkdir -p "$archive_dir"
+    arm-vita-eabi-objcopy --redefine-sym malloc=vana_c_malloc --redefine-sym calloc=vana_c_calloc \
+        --redefine-sym realloc=vana_c_realloc --redefine-sym free=vana_c_free "$archive_sdk" "$archive_dir/libarchive.a.tmp"
+    mv "$archive_dir/libarchive.a.tmp" "$archive_dir/libarchive.a"
+fi
+export VANA_ARCHIVE_DIR=$archive_dir
+
 # vitaGL with its vertex layout cache (HAVE_VERTEX_LAYOUT_CACHE): the SDK's package is built without it, so every
 # draw re-derived its vertex attributes and looked up a patched vertex program (console, 2026-12-14: scenery 8-13%
 # faster, Al'Taieu's open view 12.1 -> 10.8 ms). The same commit and NO_DEBUG as vitasdk's package otherwise; built

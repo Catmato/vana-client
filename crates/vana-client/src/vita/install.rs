@@ -7,7 +7,7 @@
 //!   FINAL_FANTASY_XI/ beside it holds the MSI and the cabinets), one ending in .exe or .rar a copy of the volumes
 //!   (part1 when there are several).
 //!
-//! The volumes' entries are stored, not compressed (vita/rar5.rs), so a cabinet is read from them by byte ranges.
+//! The volumes are decoded as they come (vita/rar5.rs, libarchive): SE's are compressed, split across volumes.
 //! Each file is checked against the MSI's MD5 (MsiFileHash). A stopped install resumes at the cabinet it was in:
 //! `install/state.json` beside the game folder lists the finished ones. The update (patch.rs) is a separate step,
 //! started from the title screen.
@@ -93,11 +93,10 @@ struct State {
     source: String,
     /// Cabinets finished.
     done: Vec<String>,
-    /// The volumes' route: the MSI saved, the next header to read, the bytes received so far, and every volume read.
+    /// The volumes' route: the MSI saved, the bytes received so far, and every volume read. (A resume walks the
+    /// archive from its start again, passing the finished cabinets over by range requests.)
     #[serde(default)]
     msi: bool,
-    #[serde(default)]
-    resume: Option<super::rar5::Place>,
     #[serde(default)]
     got: u64,
     #[serde(default)]
@@ -415,10 +414,13 @@ fn from_volumes(root: &Path, client: &Client, first: &Url, st: &mut State, p: &P
     p.got.store(st.got, Ordering::Relaxed);
     if !st.walked {
         p.phase("Connecting");
-        let mut w = match st.resume {
-            Some(at) => super::rar5::Walker::resume(client, first, at)?,
-            None => super::rar5::Walker::open(client, first)?,
+        // Every read counted; a cancel stops it (not Interrupted: readers retry that, console run 413 spun on it).
+        let meter = |n: usize, us: u64| {
+            p.net_us.fetch_add(us, Ordering::Relaxed);
+            p.got.fetch_add(n as u64, Ordering::Relaxed);
+            !p.cancel.load(Ordering::Relaxed)
         };
+        let mut w = super::rar5::Archive::open(client, first, meter)?;
         while let Some(e) = w.next()? {
             // Entries of the installer's FINAL_FANTASY_XI folder, wherever the archive puts it.
             let lower = e.name.to_ascii_lowercase();
@@ -430,22 +432,19 @@ fn from_volumes(root: &Path, client: &Client, first: &Url, st: &mut State, p: &P
             if e.dir || name.contains('/') {
                 continue;
             }
-            if !e.stored {
-                bail!("{} is compressed in the archive (only stored entries can be streamed)", e.name);
-            }
             let lname = name.to_ascii_lowercase();
             if lname == "final_fantasy_xi.msi" {
                 p.phase("Downloading the installer's file list");
                 let tmp = msi_path.with_extension("part");
                 let mut out = std::fs::File::create(&tmp)?;
-                io::copy(&mut Counted { r: w.data(), p }, &mut out).context("downloading the installer's file list")?;
+                io::copy(&mut w.data(), &mut out).context("downloading the installer's file list")?;
                 drop(out);
                 std::fs::rename(&tmp, &msi_path)?;
                 st.msi = true;
             } else if lname.ends_with(".cab") && !st.done.iter().any(|d| d.eq_ignore_ascii_case(name)) {
                 p.phase(format!("Installing from {name} ({})", gb(e.size)));
                 let started = std::time::Instant::now();
-                let reader = Rewind::new(Counted { r: w.data(), p });
+                let reader = Rewind::new(w.data());
                 let done = crate::cabx::extract_all(
                     reader,
                     |key| Some(raw.join(key)),
@@ -461,13 +460,10 @@ fn from_volumes(root: &Path, client: &Client, first: &Url, st: &mut State, p: &P
             } else {
                 continue;
             }
-            // Past this entry: a resume starts at the next header.
-            w.pass()?;
-            st.resume = Some(w.place());
             st.got = p.got.load(Ordering::Relaxed);
             save_state(root, st)?;
         }
-        log::info!("install: the volumes read ({} requests this time)", w.requests);
+        log::info!("install: the volumes read ({} requests this time)", w.requests());
         st.walked = true;
         save_state(root, st)?;
     }

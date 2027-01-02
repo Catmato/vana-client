@@ -36,6 +36,11 @@ fn vita() {
         "SceSysmem_stub",
         "SceIme_stub",
         "SceHid_stub",
+        // The installer's RAR5 reader (vita/rar5.rs) and what the SDK's libarchive was built with.
+        "archive",
+        "zstd",
+        "bz2",
+        "z",
         "c",
         "m",
     ];
@@ -44,6 +49,12 @@ fn vita() {
     println!("cargo:rerun-if-env-changed=VANA_VITAGL_DIR");
     if let Ok(dir) = std::env::var("VANA_VITAGL_DIR") {
         println!("cargo:rerun-if-changed={dir}/libvitaGL.a");
+        println!("cargo:rustc-link-arg-bins=-L{dir}");
+    }
+    // VANA_ARCHIVE_DIR (vita/build.sh): libarchive with its allocator renamed to vita/alloc.rs's vana_c_*.
+    println!("cargo:rerun-if-env-changed=VANA_ARCHIVE_DIR");
+    if let Ok(dir) = std::env::var("VANA_ARCHIVE_DIR") {
+        println!("cargo:rerun-if-changed={dir}/libarchive.a");
         println!("cargo:rustc-link-arg-bins=-L{dir}");
     }
     println!("cargo:rustc-link-arg-bins=-Wl,--start-group");

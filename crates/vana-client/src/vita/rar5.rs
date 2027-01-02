@@ -1,22 +1,26 @@
 //! The installer's RAR5 archives read over HTTP as one forward stream: SE's FFXIFullSetup_US.part1.exe (a
-//! self-extractor) + part2.rar.., or a single .rar. Every entry in them is STORED (method 0), so an entry's bytes are
-//! plain runs in the volumes, between its headers. `Walker` reads the volumes front to back, one GET each: headers
-//! are parsed from the stream, entries' data handed out (`Walker::data`) or passed over. Passing over a long entry
-//! reopens the volume past it with a range request when the server takes ranges; a stopped install resumes at a
-//! header with one (`Walker::resume`).
+//! self-extractor) + part2.rar.., or a single .rar. libarchive (the SDK's, BSD licence) walks and decodes them: SE's
+//! volumes are COMPRESSED (method 3; checked 2027-01-01), an entry's data split across volumes. It reads the volumes
+//! through our callbacks, one GET each from the front; passing over a long entry reopens the volume past it with a
+//! range request when the server takes ranges. Nothing of the volumes is kept on the card.
 //!
 //! A first version walked the headers with a range request each (~170 in 4 s on SE's volumes): SE's CDN (Akamai)
 //! then refused every request from that address with 403 "Access Denied" (2026-12-30). Keep the requests few.
 
 use super::http::{Body, Client, Url};
 use anyhow::{Result, anyhow, bail};
+use std::ffi::{CStr, c_char, c_int, c_void};
 use std::io::{self, Read};
+use std::time::Instant;
 
 const SIGNATURE: &[u8; 8] = b"Rar!\x1a\x07\x01\x00";
 /// How far into the first volume the archive may start (the self-extractor's stub before it).
 const SFX_SEARCH: usize = 4 << 20;
-/// Data longer than this is passed over by a range request, shorter is read through.
-const JUMP: u64 = 16 << 20;
+/// A skip longer than this is a range request, shorter is read through.
+const JUMP: i64 = 16 << 20;
+/// Volumes offered to libarchive (it opens one only when the archive says more follow).
+const MAX_VOLUMES: usize = 64;
+const READ_BUF: usize = 256 << 10;
 
 /// The volume after `url`: "X.part1.exe" -> "X.part2.rar" (the digits' width kept: part01 -> part02).
 pub fn next_volume(url: &Url, n: usize) -> Option<Url> {
@@ -38,104 +42,66 @@ pub struct Entry {
     pub name: String,
     pub size: u64,
     pub dir: bool,
-    pub stored: bool,
-    /// Where its header starts, for `Walker::resume`.
-    pub at: Place,
 }
 
-/// A place in the archive: a volume and an offset in it.
-pub type Place = (usize, u64);
+#[allow(non_camel_case_types)]
+type archive = c_void;
+const ARCHIVE_OK: c_int = 0;
+const ARCHIVE_EOF: c_int = 1;
+const ARCHIVE_WARN: c_int = -20;
+const AE_IFMT: u32 = 0o170000;
+const AE_IFDIR: u32 = 0o040000;
 
-pub struct Walker {
+type ReadCb = unsafe extern "C" fn(*mut archive, *mut c_void, *mut *const c_void) -> isize;
+type SkipCb = unsafe extern "C" fn(*mut archive, *mut c_void, i64) -> i64;
+type SwitchCb = unsafe extern "C" fn(*mut archive, *mut c_void, *mut c_void) -> c_int;
+
+unsafe extern "C" {
+    fn archive_read_new() -> *mut archive;
+    fn archive_read_support_format_rar5(a: *mut archive) -> c_int;
+    fn archive_read_set_read_callback(a: *mut archive, cb: ReadCb) -> c_int;
+    fn archive_read_set_skip_callback(a: *mut archive, cb: SkipCb) -> c_int;
+    fn archive_read_set_switch_callback(a: *mut archive, cb: SwitchCb) -> c_int;
+    fn archive_read_append_callback_data(a: *mut archive, data: *mut c_void) -> c_int;
+    fn archive_read_open1(a: *mut archive) -> c_int;
+    fn archive_read_next_header(a: *mut archive, entry: *mut *mut c_void) -> c_int;
+    fn archive_read_data(a: *mut archive, buf: *mut c_void, len: usize) -> isize;
+    fn archive_read_free(a: *mut archive) -> c_int;
+    fn archive_error_string(a: *mut archive) -> *const c_char;
+    fn archive_errno(a: *mut archive) -> c_int;
+    fn archive_entry_pathname_utf8(e: *mut c_void) -> *const c_char;
+    fn archive_entry_pathname(e: *mut c_void) -> *const c_char;
+    fn archive_entry_size(e: *mut c_void) -> i64;
+    fn archive_entry_filetype(e: *mut c_void) -> u32;
+}
+
+/// What the callbacks share: the volumes' connection, and the reads' meter (bytes, microseconds; false stops).
+struct Vols<'a> {
     client: Client,
     first: Url,
+    /// The volume open now, its connection, the offset of its next byte, its length, whether it takes ranges.
     vol: usize,
-    /// The offset in `vol` of the next byte read.
-    pos: u64,
     body: Option<Body>,
+    pos: u64,
+    len: Option<u64>,
+    ranges: bool,
     /// Bytes read ahead (the self-extractor search), served first.
     ahead: Vec<u8>,
-    /// The volume can be reopened at an offset (a range answered 206).
-    ranges: bool,
-    /// The current entry's data left in this volume, and whether it goes on in the next.
-    left: u64,
-    split_after: bool,
-    pub requests: u32,
+    buf: Vec<u8>,
+    meter: Box<dyn FnMut(usize, u64) -> bool + 'a>,
+    /// A callback's failure, reported in place of libarchive's own text.
+    err: Option<anyhow::Error>,
+    requests: u32,
 }
 
-fn vint(b: &[u8], p: &mut usize) -> Result<u64> {
-    let mut v = 0u64;
-    for k in 0..10 {
-        let byte = *b.get(*p).ok_or_else(|| anyhow!("header cut short"))?;
-        *p += 1;
-        v |= ((byte & 0x7f) as u64) << (7 * k);
-        if byte & 0x80 == 0 {
-            return Ok(v);
-        }
-    }
-    bail!("a bad number in a header")
+/// One volume's callback data: which volume, and the shared state.
+struct Slot<'a> {
+    vols: *mut Vols<'a>,
+    index: usize,
 }
 
-/// A parsed header: kind, flags, data size, and its bytes with where the common fields end.
-struct Header {
-    kind: u64,
-    flags: u64,
-    data: u64,
-    bytes: Vec<u8>,
-    rest: usize,
-}
-
-impl Walker {
-    /// The archive whose first volume is `first`, from its start.
-    pub fn open(client: &Client, first: &Url) -> Result<Walker> {
-        let mut w = Walker::new(client, first);
-        w.reopen(0, 0)?;
-        // The archive's start: the signature after the self-extractor's code.
-        let mut seen = Vec::new();
-        let mut buf = vec![0u8; 64 << 10];
-        loop {
-            let n = w.raw_read(&mut buf)?;
-            if n == 0 {
-                bail!("{first} is not a RAR5 archive");
-            }
-            seen.extend_from_slice(&buf[..n]);
-            if let Some(i) = memchr::memmem::find(&seen, SIGNATURE) {
-                w.ahead = seen.split_off(i + 8);
-                w.pos = (i + 8) as u64;
-                return Ok(w);
-            }
-            if seen.len() > SFX_SEARCH {
-                bail!("{first} is not a RAR5 archive");
-            }
-        }
-    }
-
-    /// Picks up at a header found before (`Entry::at`, `place`).
-    pub fn resume(client: &Client, first: &Url, at: Place) -> Result<Walker> {
-        let mut w = Walker::new(client, first);
-        w.reopen(at.0, at.1)?;
-        if !w.ranges && at.1 > 0 {
-            bail!("the server does not answer byte ranges, so the install can't resume");
-        }
-        Ok(w)
-    }
-
-    fn new(client: &Client, first: &Url) -> Walker {
-        Walker {
-            client: client.clone(),
-            first: first.clone(),
-            vol: 0,
-            pos: 0,
-            body: None,
-            ahead: Vec::new(),
-            ranges: false,
-            left: 0,
-            split_after: false,
-            requests: 0,
-        }
-    }
-
-    fn volume(&self, v: usize) -> Result<Url> {
+impl Vols<'_> {
+    fn url(&self, v: usize) -> Result<Url> {
         if v == 0 {
             return Ok(self.first.clone());
         }
@@ -143,235 +109,252 @@ impl Walker {
             .ok_or_else(|| anyhow!("{}: more volumes follow, but its name has no .partN", self.first))
     }
 
-    /// Volume `vol` from `pos`. A range is asked for from 0 too ("bytes=0-"): a 206 says later jumps can use them.
-    fn reopen(&mut self, vol: usize, pos: u64) -> Result<()> {
+    /// Volume `vol` from `pos`. A range is asked for from 0 too ("bytes=0-"): a 206 says later skips can use them.
+    fn open(&mut self, vol: usize, pos: u64) -> Result<()> {
         self.body = None;
         self.ahead.clear();
-        let url = self.volume(vol)?;
+        let url = self.url(vol)?;
         let (head, body) = self.client.get(&url, Some((pos, None)))?;
         self.requests += 1;
         self.ranges = head.status == 206;
+        self.len = head.total.or(head.length.map(|l| l + pos));
         self.body = Some(body);
         self.vol = vol;
         self.pos = pos;
+        if vol == 0 && pos == 0 {
+            self.find_signature()?;
+        }
         Ok(())
     }
 
-    fn raw_read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if !self.ahead.is_empty() {
-            let n = buf.len().min(self.ahead.len());
-            buf[..n].copy_from_slice(&self.ahead[..n]);
-            self.ahead.drain(..n);
-            self.pos += n as u64;
-            return Ok(n);
+    /// The first volume's archive start: the signature after the self-extractor's code; what follows it is read
+    /// ahead and served first.
+    fn find_signature(&mut self) -> Result<()> {
+        let mut seen = Vec::new();
+        loop {
+            let n = self.raw_read(READ_BUF)?;
+            if n == 0 {
+                bail!("{} is not a RAR5 archive", self.first);
+            }
+            seen.extend_from_slice(&self.buf[..n]);
+            if let Some(i) = memchr::memmem::find(&seen, SIGNATURE) {
+                self.ahead = seen.split_off(i);
+                return Ok(());
+            }
+            if seen.len() > SFX_SEARCH {
+                bail!("{} is not a RAR5 archive", self.first);
+            }
         }
-        let Some(b) = self.body.as_mut() else { return Ok(0) };
-        let n = b.read(buf)?;
+    }
+
+    /// Up to `max` bytes of the open volume into `buf`.
+    fn raw_read(&mut self, max: usize) -> Result<usize> {
+        self.buf.resize(max.max(1), 0);
+        let body = self.body.as_mut().ok_or_else(|| anyhow!("no volume open"))?;
+        let t = Instant::now();
+        let n = body.read(&mut self.buf[..max])?;
+        if !(self.meter)(n, t.elapsed().as_micros() as u64) {
+            bail!("stopped");
+        }
         self.pos += n as u64;
         Ok(n)
     }
 
-    fn read_exact(&mut self, mut buf: &mut [u8]) -> Result<()> {
-        while !buf.is_empty() {
-            let n = self.raw_read(buf)?;
-            if n == 0 {
-                bail!("the archive ends inside a header");
-            }
-            buf = &mut buf[n..];
+    /// The next bytes of volume `v` (opened if it isn't): the slice's length, 0 at its end.
+    fn next_bytes(&mut self, v: usize) -> Result<usize> {
+        if self.vol != v || self.body.is_none() {
+            self.open(v, 0)?;
         }
-        Ok(())
+        if !self.ahead.is_empty() {
+            self.buf = std::mem::take(&mut self.ahead);
+            return Ok(self.buf.len());
+        }
+        self.raw_read(READ_BUF)
+    }
+}
+
+unsafe extern "C" fn on_read(_a: *mut archive, data: *mut c_void, out: *mut *const c_void) -> isize {
+    let slot = unsafe { &*(data as *const Slot) };
+    let v = unsafe { &mut *slot.vols };
+    match v.next_bytes(slot.index) {
+        Ok(n) => {
+            unsafe { *out = v.buf.as_ptr() as *const c_void };
+            n as isize
+        }
+        Err(e) => {
+            v.err.get_or_insert(e);
+            -1
+        }
+    }
+}
+
+unsafe extern "C" fn on_skip(_a: *mut archive, data: *mut c_void, want: i64) -> i64 {
+    let slot = unsafe { &*(data as *const Slot) };
+    let v = unsafe { &mut *slot.vols };
+    // Short skips, a server without ranges, or bytes still read ahead: libarchive reads through itself.
+    if want < JUMP || !v.ranges || !v.ahead.is_empty() || v.vol != slot.index || v.body.is_none() {
+        return 0;
+    }
+    let room = v.len.map_or(0, |l| l.saturating_sub(v.pos)) as i64;
+    let n = want.min(room);
+    if n < JUMP {
+        return 0;
+    }
+    match v.open(slot.index, v.pos + n as u64) {
+        Ok(()) => n,
+        Err(e) => {
+            v.err.get_or_insert(e);
+            -1
+        }
+    }
+}
+
+unsafe extern "C" fn on_switch(_a: *mut archive, _old: *mut c_void, _new: *mut c_void) -> c_int {
+    // The next volume is opened by its first read.
+    ARCHIVE_OK
+}
+
+/// A RAR5 archive over HTTP, entry by entry.
+pub struct Archive<'a> {
+    a: *mut archive,
+    vols: Box<Vols<'a>>,
+    _slots: Vec<Box<Slot<'a>>>,
+    /// The current entry's data ended or failed; its bytes decoded and reads made so far.
+    done: bool,
+    decoded: u64,
+    reads: u64,
+}
+
+impl<'a> Archive<'a> {
+    /// The archive whose first volume is `first`; `meter` sees every read (bytes, microseconds waited) and stops the
+    /// walk by answering false.
+    pub fn open(client: &Client, first: &Url, meter: impl FnMut(usize, u64) -> bool + 'a) -> Result<Archive<'a>> {
+        let mut vols = Box::new(Vols {
+            client: client.clone(),
+            first: first.clone(),
+            vol: usize::MAX,
+            body: None,
+            pos: 0,
+            len: None,
+            ranges: false,
+            ahead: Vec::new(),
+            buf: Vec::new(),
+            meter: Box::new(meter),
+            err: None,
+            requests: 0,
+        });
+        let count = if next_volume(first, 1).is_some() { MAX_VOLUMES } else { 1 };
+        let ptr: *mut Vols = &mut *vols;
+        let slots: Vec<Box<Slot>> = (0..count).map(|index| Box::new(Slot { vols: ptr, index })).collect();
+        let a = unsafe { archive_read_new() };
+        if a.is_null() {
+            bail!("libarchive: no memory");
+        }
+        let mut ar = Archive { a, vols, _slots: Vec::new(), done: true, decoded: 0, reads: 0 };
+        unsafe {
+            archive_read_support_format_rar5(a);
+            archive_read_set_read_callback(a, on_read);
+            archive_read_set_skip_callback(a, on_skip);
+            archive_read_set_switch_callback(a, on_switch);
+            for s in &slots {
+                archive_read_append_callback_data(a, &**s as *const Slot as *mut c_void);
+            }
+        }
+        ar._slots = slots;
+        let r = unsafe { archive_read_open1(a) };
+        if r != ARCHIVE_OK {
+            return Err(ar.error("opening the archive"));
+        }
+        Ok(ar)
     }
 
-    fn skip(&mut self, n: u64) -> Result<()> {
-        if n > JUMP && self.ranges {
-            let (v, p) = (self.vol, self.pos + n);
-            return self.reopen(v, p);
+    fn error(&mut self, what: &str) -> anyhow::Error {
+        if let Some(e) = self.vols.err.take() {
+            return e.context(what.to_string());
         }
-        let mut left = n;
-        let mut buf = vec![0u8; 64 << 10];
-        while left > 0 {
-            let k = self.raw_read(&mut buf[..left.min(64 << 10) as usize])?;
-            if k == 0 {
-                bail!("the archive ends inside an entry");
-            }
-            left -= k as u64;
-        }
-        Ok(())
-    }
-
-    fn header(&mut self) -> Result<Header> {
-        let mut crc = [0u8; 4];
-        self.read_exact(&mut crc)?;
-        // The header's size (a vint), then that many bytes; the CRC covers both.
-        let mut all = Vec::new();
-        let mut size = 0u64;
-        for k in 0..4 {
-            let mut b = [0u8];
-            self.read_exact(&mut b)?;
-            all.push(b[0]);
-            size |= ((b[0] & 0x7f) as u64) << (7 * k);
-            if b[0] & 0x80 == 0 {
-                break;
-            }
-            if k == 3 {
-                bail!("a header size too large: not a RAR5 archive");
-            }
-        }
-        let at = all.len();
-        all.resize(at + size as usize, 0);
-        self.read_exact(&mut all[at..])?;
-        if crc32(&all) != u32::from_le_bytes(crc) {
-            bail!("a header in {} failed its checksum", self.volume(self.vol)?.file_name());
-        }
-        let bytes = all.split_off(at);
-        let mut p = 0;
-        let kind = vint(&bytes, &mut p)?;
-        let flags = vint(&bytes, &mut p)?;
-        if flags & 1 != 0 {
-            vint(&bytes, &mut p)?;
-        }
-        let data = if flags & 2 != 0 { vint(&bytes, &mut p)? } else { 0 };
-        Ok(Header { kind, flags, data, bytes, rest: p })
-    }
-
-    fn file_fields(h: &Header) -> Result<(String, u64, bool, bool)> {
-        let (b, mut p) = (&h.bytes, h.rest);
-        let file_flags = vint(b, &mut p)?;
-        let size = vint(b, &mut p)?;
-        vint(b, &mut p)?; // attributes
-        if file_flags & 2 != 0 {
-            p += 4;
-        }
-        if file_flags & 4 != 0 {
-            p += 4;
-        }
-        let comp = vint(b, &mut p)?;
-        vint(b, &mut p)?; // host OS
-        let n = vint(b, &mut p)? as usize;
-        let name = String::from_utf8_lossy(b.get(p..p + n).ok_or_else(|| anyhow!("a name past its header"))?)
-            .replace('\\', "/");
-        Ok((name, size, file_flags & 1 != 0, (comp >> 7) & 7 == 0))
-    }
-
-    /// Onto the next volume after an end header that says more follow.
-    fn next_vol(&mut self) -> Result<()> {
-        let v = self.vol + 1;
-        let url = self.volume(v)?;
-        self.reopen(v, 0)?;
-        let mut sig = [0u8; 8];
-        self.read_exact(&mut sig)?;
-        if &sig != SIGNATURE {
-            bail!("{url} is not the next RAR5 volume");
-        }
-        Ok(())
+        let s = unsafe { archive_error_string(self.a) };
+        let text = if s.is_null() {
+            "unknown error".to_string()
+        } else {
+            unsafe { CStr::from_ptr(s) }.to_string_lossy().into_owned()
+        };
+        let errno = unsafe { archive_errno(self.a) };
+        anyhow!("{what}: {text} (errno {errno})")
     }
 
     /// The next file entry (its data then read with `data`, or passed over by the next call), or None at the end.
     pub fn next(&mut self) -> Result<Option<Entry>> {
-        self.pass()?;
-        loop {
-            let at = (self.vol, self.pos);
-            let h = self.header()?;
-            match h.kind {
-                2 => {
-                    if h.flags & 0x8 != 0 {
-                        bail!("an entry continues from a volume that did not start it");
-                    }
-                    let (name, size, dir, stored) = Self::file_fields(&h)?;
-                    self.left = h.data;
-                    self.split_after = h.flags & 0x10 != 0;
-                    return Ok(Some(Entry { name, size, dir, stored, at }));
-                }
-                4 => bail!("the archive is encrypted"),
-                5 => {
-                    let mut p = h.rest;
-                    if vint(&h.bytes, &mut p).unwrap_or(0) & 1 == 0 {
-                        return Ok(None);
-                    }
-                    self.next_vol()?;
-                }
-                _ => self.skip(h.data)?,
-            }
+        let mut e = std::ptr::null_mut();
+        let r = unsafe { archive_read_next_header(self.a, &mut e) };
+        match r {
+            ARCHIVE_EOF => return Ok(None),
+            ARCHIVE_OK | ARCHIVE_WARN => {}
+            _ => return Err(self.error("reading the archive")),
         }
-    }
-
-    /// The current entry's data passed over.
-    pub fn pass(&mut self) -> Result<()> {
-        loop {
-            let n = std::mem::take(&mut self.left);
-            self.skip(n)?;
-            if !self.split_after {
-                return Ok(());
-            }
-            self.continue_entry()?;
+        let mut name = unsafe { archive_entry_pathname_utf8(e) };
+        if name.is_null() {
+            name = unsafe { archive_entry_pathname(e) };
         }
+        let name = if name.is_null() {
+            String::new()
+        } else {
+            unsafe { CStr::from_ptr(name) }.to_string_lossy().replace('\\', "/")
+        };
+        let size = unsafe { archive_entry_size(e) }.max(0) as u64;
+        let dir = unsafe { archive_entry_filetype(e) } & AE_IFMT == AE_IFDIR;
+        self.done = false;
+        (self.decoded, self.reads) = (0, 0);
+        log::info!("rar5: entry {name}, {size} bytes");
+        Ok(Some(Entry { name, size, dir }))
     }
 
-    /// The current entry's next piece, in the next volume.
-    fn continue_entry(&mut self) -> Result<()> {
-        loop {
-            let h = self.header()?;
-            match h.kind {
-                5 => self.next_vol()?,
-                2 if h.flags & 0x8 != 0 => {
-                    self.left = h.data;
-                    self.split_after = h.flags & 0x10 != 0;
-                    return Ok(());
-                }
-                2 => bail!("an entry split across volumes has no continuation"),
-                _ => self.skip(h.data)?,
-            }
-        }
+    /// The current entry's data, decoded.
+    pub fn data(&mut self) -> Data<'_, 'a> {
+        Data { ar: self }
     }
 
-    /// The current entry's data as a stream.
-    pub fn data(&mut self) -> Data<'_> {
-        Data { w: self }
-    }
-
-    /// Where the walk is now: after an entry is read to its end, its next header's place.
-    pub fn place(&self) -> Place {
-        (self.vol, self.pos)
+    /// GET requests made so far.
+    pub fn requests(&self) -> u32 {
+        self.vols.requests
     }
 }
 
-pub struct Data<'a> {
-    w: &'a mut Walker,
+impl Drop for Archive<'_> {
+    fn drop(&mut self) {
+        unsafe { archive_read_free(self.a) };
+    }
 }
 
-impl Read for Data<'_> {
+pub struct Data<'b, 'a> {
+    ar: &'b mut Archive<'a>,
+}
+
+impl Read for Data<'_, '_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        loop {
-            if self.w.left > 0 {
-                let want = buf.len().min(self.w.left as usize);
-                let n = self.w.raw_read(&mut buf[..want])?;
-                if n == 0 {
-                    return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the volume ends inside an entry"));
-                }
-                self.w.left -= n as u64;
-                return Ok(n);
-            }
-            if !self.w.split_after {
-                return Ok(0);
-            }
-            self.w.continue_entry().map_err(|e| io::Error::other(format!("{e:#}")))?;
+        if self.ar.done || buf.is_empty() {
+            return Ok(0);
         }
+        let n = unsafe { archive_read_data(self.ar.a, buf.as_mut_ptr() as *mut c_void, buf.len()) };
+        if n < 0 {
+            self.ar.done = true;
+            let what = format!(
+                "decoding (libarchive answered {n} to read {} of {} bytes, after {} bytes decoded)",
+                self.ar.reads + 1,
+                buf.len(),
+                self.ar.decoded
+            );
+            log::warn!("rar5: decoding failed; {}", super::heap_line());
+            return Err(io::Error::other(format!("{:#}", self.ar.error(&what))));
+        }
+        if n == 0 {
+            self.ar.done = true;
+            // A failed read (the install stopped) can end the data as if it were whole.
+            if let Some(e) = self.ar.vols.err.take() {
+                return Err(io::Error::other(format!("{e:#}")));
+            }
+        }
+        self.ar.reads += 1;
+        self.ar.decoded += n as u64;
+        Ok(n as usize)
     }
-}
-
-/// CRC-32 (IEEE), as RAR5 headers carry.
-fn crc32(b: &[u8]) -> u32 {
-    static TABLE: std::sync::OnceLock<[u32; 256]> = std::sync::OnceLock::new();
-    let t = TABLE.get_or_init(|| {
-        let mut t = [0u32; 256];
-        for (i, e) in t.iter_mut().enumerate() {
-            let mut c = i as u32;
-            for _ in 0..8 {
-                c = if c & 1 != 0 { 0xedb88320 ^ (c >> 1) } else { c >> 1 };
-            }
-            *e = c;
-        }
-        t
-    });
-    !b.iter().fold(!0u32, |c, &x| t[((c ^ x as u32) & 0xff) as usize] ^ (c >> 8))
 }

@@ -22,6 +22,7 @@ unsafe extern "C" {
     fn memalign(align: usize, size: usize) -> *mut u8;
     fn realloc(p: *mut u8, size: usize) -> *mut u8;
     fn free(p: *mut u8);
+    fn malloc_usable_size(p: *mut u8) -> usize;
     fn sceKernelDelayThread(usec: u32) -> i32;
     fn sceKernelGetThreadId() -> i32;
 }
@@ -229,6 +230,78 @@ fn give_back(r: &mut Region, off: u32, units: u32) {
 unsafe fn small_alloc(l: Layout) -> *mut u8 {
     unsafe {
         if l.align() <= 8 && l.align() <= l.size() { malloc(l.size()) } else { memalign(l.align().max(8), l.size()) }
+    }
+}
+
+/// The bytes a region block can hold (from its header).
+unsafe fn region_usable(p: *mut u8) -> usize {
+    let r = unsafe { &*std::ptr::addr_of!(R) };
+    let (off, units) = unsafe { (*((p as usize - 8) as *const u32), *((p as usize - 4) as *const u32)) };
+    r.base + (off + units) as usize * UNIT - p as usize
+}
+
+// C code's allocator: libarchive's malloc / calloc / realloc / free are renamed to these by vita/build.sh, so its big
+// blocks (the RAR5 reader's 32 MiB windows) go to the region too; small ones stay newlib's. A block newlib made for it
+// elsewhere (strdup) is freed by newlib.
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vana_c_malloc(n: usize) -> *mut u8 {
+    let _ = STATE.load(Ordering::Relaxed) == 2 || ready();
+    unsafe {
+        if n >= BIG && !wants_newlib() {
+            let p = region_alloc(Layout::from_size_align_unchecked(n, 8));
+            if !p.is_null() {
+                return p;
+            }
+            SPILLED[0].fetch_add(1, Ordering::Relaxed);
+        }
+        malloc(n)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vana_c_calloc(count: usize, size: usize) -> *mut u8 {
+    let Some(n) = count.checked_mul(size) else { return std::ptr::null_mut() };
+    unsafe {
+        let p = vana_c_malloc(n);
+        if !p.is_null() {
+            std::ptr::write_bytes(p, 0, n);
+        }
+        p
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vana_c_free(p: *mut u8) {
+    if p.is_null() {
+        return;
+    }
+    unsafe { if in_region(p) { region_free(p) } else { free(p) } }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn vana_c_realloc(p: *mut u8, n: usize) -> *mut u8 {
+    unsafe {
+        if p.is_null() {
+            return vana_c_malloc(n);
+        }
+        if n == 0 {
+            vana_c_free(p);
+            return std::ptr::null_mut();
+        }
+        let (inside, old) = if in_region(p) { (true, region_usable(p)) } else { (false, malloc_usable_size(p)) };
+        if inside && region_resize(p, n) {
+            return p;
+        }
+        if !inside && n < BIG {
+            return realloc(p, n);
+        }
+        let q = vana_c_malloc(n);
+        if !q.is_null() {
+            std::ptr::copy_nonoverlapping(p, q, old.min(n));
+            vana_c_free(p);
+        }
+        q
     }
 }
 
